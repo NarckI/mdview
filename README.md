@@ -19,6 +19,9 @@ A small Markdown-only viewer and editor for Debian, built with GTK 3 and WebKitG
   `mdview --convert file.docx` from a terminal. No extra software needed
 - Large-file mode (over ~1 MB): the window opens immediately and the preview fills in progressively
 - Regular-expression find and replace, with `\1` / `\g<name>` group references
+- Copy button on every code block (appears on hover)
+- Update notice: when your mdview repo changes, an **Update available** button appears; click it to restart on the new
+  version with your tabs reopened. Nothing updates by itself (see [Updating without reinstalling](#updating-without-reinstalling))
 
 ## Install
 
@@ -38,6 +41,21 @@ python3 src/mdview path/to/file.md
 ```
 
 On older Debian releases use `gir1.2-webkit2-4.0` instead of `gir1.2-webkit2-4.1`.
+
+## Updating without reinstalling
+
+Tell mdview where your clone lives (once):
+
+```bash
+mdview --set-repo ~/path/to/mdview     # or run it inside the clone: mdview --set-repo
+mdview --unset-repo                    # stop watching
+```
+
+From then on, whenever `src/mdview` in that clone differs from the copy that is running (and still compiles), the
+header bar shows **⬆ Update available**. Click it and mdview restarts from the repo, reopening your tabs (it asks
+about unsaved edits first). Once restarted it keeps running from the repo, so later changes show the button again
+and you do not need to rebuild or reinstall the `.deb`. `MDVIEW_REPO=/path` works instead of `--set-repo`, and
+running `python3 src/mdview` from the clone is watched automatically.
 
 ## Build the .deb
 

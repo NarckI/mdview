@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """mdview - a small Markdown-only viewer with GitHub-style rendering and anchors."""
 import bisect
+import hashlib
 import html as htmlmod
 import json
 import os
@@ -44,6 +45,18 @@ code { background:var(--code); padding:.2em .4em; border-radius:6px; font-size:8
 pre { background:var(--code); padding:16px; overflow:auto; border-radius:6px; line-height:1.45; margin:0 0 16px; }
 pre code { background:none; padding:0; font-size:85%; }
 .codehilite { margin:0 0 16px; } .codehilite pre { margin:0; }
+/* copy button on code blocks (class names avoid the c/k/s/m prefixes used by the token colours) */
+.codehilite, .wrap-code { position:relative; }
+.wrap-code { margin:0 0 16px; } .wrap-code pre { margin:0; }
+.btn-copy { position:absolute; top:8px; right:8px; padding:3px 9px; border-radius:6px; cursor:pointer;
+            font:12px/1.4 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif; color:var(--muted);
+            background:var(--bg); border:1px solid var(--border); opacity:0; transition:opacity .12s;
+            -webkit-user-select:none; user-select:none; }
+.btn-copy::after { content:"Copy"; }   /* generated text: not matched by find, not copied with a selection */
+.codehilite:hover .btn-copy, .wrap-code:hover .btn-copy, .btn-copy:focus, .btn-copy.done { opacity:1; }
+.btn-copy:hover { color:var(--fg); }
+.btn-copy.done { color:var(--t-tag); } .btn-copy.done::after { content:"Copied \\2713"; }
+@media print { .btn-copy { display:none; } }
 blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25em solid var(--border); }
 table { border-collapse:collapse; display:block; overflow:auto; }
 th,td { border:1px solid var(--border); padding:6px 13px; }
@@ -73,6 +86,40 @@ document.addEventListener('click', function (e) {
     if (el) el.scrollIntoView();
   }
 });
+/* Copy buttons: every <pre> gets a button in a wrapper (top-level blocks keep their count, so
+   the scroll-sync block mapping below is unaffected). Re-run after each render / appended chunk. */
+function mdDecorate() {
+  var art = document.querySelector('article'); if (!art) return;
+  var pres = art.querySelectorAll('pre');
+  for (var i = 0; i < pres.length; i++) {
+    var pre = pres[i], box = pre.parentNode, cl = box.classList;
+    if (!(cl && (cl.contains('codehilite') || cl.contains('wrap-code')))) {
+      box = document.createElement('div'); box.className = 'wrap-code';
+      pre.parentNode.insertBefore(box, pre); box.appendChild(pre);
+    }
+    if (box.querySelector('.btn-copy')) continue;
+    var b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn-copy'; b.title = 'Copy code';
+    box.appendChild(b);
+  }
+}
+function mdCopy(t) {
+  var w = window.webkit;
+  if (w && w.messageHandlers && w.messageHandlers.copy) { w.messageHandlers.copy.postMessage(t); return; }
+  var ta = document.createElement('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); } catch (err) {}
+  ta.remove();
+}
+document.addEventListener('click', function (e) {
+  var b = e.target.closest('.btn-copy'); if (!b) return;
+  e.preventDefault();
+  var pre = b.parentNode.querySelector('pre'); if (!pre) return;
+  var code = pre.querySelector('code') || pre;
+  mdCopy(code.textContent.replace(/\\n$/, ''));
+  b.classList.add('done'); clearTimeout(b._t);
+  b._t = setTimeout(function () { b.classList.remove('done'); }, 1500);
+});
 /* Line-based scroll sync. mdTag() pairs top-level blocks (or, failing that, headings) with the
    source line they start on; mdScroll()/the scroll listener interpolate between those anchors. */
 var MD = {els: null, lines: null, total: 0};
@@ -80,6 +127,7 @@ function mdTag(blocks, heads, total) {
   var art = document.querySelector('article');
   MD.els = null; MD.lines = null; MD.total = total || 0;
   if (!art) return;
+  mdDecorate();
   if (blocks && blocks.length && art.children.length === blocks.length) {
     MD.els = Array.prototype.slice.call(art.children); MD.lines = blocks;
   } else if (heads && heads.length) {
@@ -128,6 +176,7 @@ function mdStatus(msg) {
 function mdAppend(html, i, n) {
   var a = document.querySelector('article'); if (!a) return;
   a.insertAdjacentHTML('beforeend', html);
+  mdDecorate();
   mdStatus(i < n ? 'Large file: rendering ' + Math.round(100 * i / n) + '%' : '');
 }
 var ticking = false;
@@ -147,6 +196,52 @@ window.addEventListener('scroll', function () {
 
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "mdview", "theme")
 THEMES = ["auto", "light", "dark"]
+REPO_FILE = os.path.join(os.path.dirname(CONFIG), "repo")   # path of the checkout to watch for updates
+
+
+def repo_source():
+    """src/mdview of the checkout to watch for updates: $MDVIEW_REPO, else the path saved by
+    `mdview --set-repo`, else the checkout this copy is running from. None if there is none."""
+    cands = [os.environ.get("MDVIEW_REPO", "")]
+    try:
+        cands.append(open(REPO_FILE, encoding="utf-8").read().strip())
+    except OSError:
+        pass
+    cands.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    for c in cands:
+        if c:
+            p = os.path.join(os.path.expanduser(c), "src", "mdview")
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def file_digest(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def set_repo_cli(args):
+    """mdview --set-repo [PATH] (default: current directory) / mdview --unset-repo."""
+    if args[:1] == ["--unset"]:
+        try:
+            os.remove(REPO_FILE)
+        except OSError:
+            pass
+        print("mdview: no longer watching a repo for updates")
+        return 0
+    path = os.path.abspath(os.path.expanduser(args[0] if args else "."))
+    if not os.path.isfile(os.path.join(path, "src", "mdview")):
+        sys.stderr.write(f"mdview: {path} has no src/mdview, so it is not the mdview repo\n")
+        return 1
+    os.makedirs(os.path.dirname(REPO_FILE), exist_ok=True)
+    with open(REPO_FILE, "w", encoding="utf-8") as f:
+        f.write(path)
+    print(f"mdview: watching {path} for updates")
+    return 0
 
 
 def gh_slug(text):
@@ -1504,6 +1599,7 @@ def run(argv):
     from gi.repository import Gdk, Gio, GLib, Gtk, Pango, WebKit2
 
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
+    RUNNING = file_digest(os.path.realpath(__file__))   # what this process was started from
     CTRL, SHIFT, ALT = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.MOD1_MASK
 
     def iter_at_line(buf, n):
@@ -1556,6 +1652,8 @@ def run(argv):
             ucm = WebKit2.UserContentManager()
             ucm.register_script_message_handler("scroll")
             ucm.connect("script-message-received::scroll", self.on_preview_scroll)
+            ucm.register_script_message_handler("copy")
+            ucm.connect("script-message-received::copy", self.on_copy)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
             self.view.connect("decide-policy", self.on_policy)
             self.view.connect("load-changed", self.on_load_changed)
@@ -1815,6 +1913,13 @@ def run(argv):
             ratio = min(1.0, max(0.0, adj.get_value() / rng)) if rng > 0 else 0.0
             self.view.run_javascript("mdScroll(%f,%f)" % (self.top_line(), ratio), None, None, None)
 
+        def on_copy(self, ucm, result):   # copy button on a code block
+            val = result.get_js_value() if hasattr(result, "get_js_value") else result
+            try:
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(val.to_string(), -1)
+            except (AttributeError, TypeError):
+                pass
+
         def on_preview_scroll(self, ucm, result):
             if not self.editor_sw.get_visible() or self.locked("editor"):
                 return
@@ -1876,6 +1981,14 @@ def run(argv):
             self.theme_btn.set_tooltip_text("Switch theme: Auto / Light / Dark (Ctrl+D)")
             self.theme_btn.connect("clicked", lambda *a: self.cycle_theme())
             hb.pack_end(self.theme_btn)
+            self.update_btn = Gtk.Button(label="⬆ Update available")
+            self.update_btn.get_style_context().add_class("suggested-action")
+            self.update_btn.set_tooltip_text("mdview changed in your repo. Click to restart with the new version "
+                                             "(open tabs are reopened)")
+            self.update_btn.set_no_show_all(True)
+            self.update_btn.connect("clicked", lambda *a: self.apply_update())
+            hb.pack_end(self.update_btn)
+            self.repo_src, self.update_sig = repo_source(), None
 
             # one notebook page per file; the tab bar only appears once a second file is open
             self.notebook = Gtk.Notebook()
@@ -1907,6 +2020,7 @@ def run(argv):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
             self.sync_theme_ui()
+            self.check_update()
             GLib.timeout_add(1000, self.poll)
             self.connect("key-press-event", self.on_key_press)
             self.connect("key-release-event", self.on_key_release)
@@ -2539,7 +2653,47 @@ def run(argv):
             self.schedule_find_update()
 
         # ---------- background ----------
+        def check_update(self):
+            """Show the update button when the watched repo's src/mdview differs from what is running
+            (and still compiles, so a half-saved edit never offers a broken update)."""
+            src = self.repo_src
+            if not src:
+                return
+            try:
+                st = os.stat(src)
+            except OSError:
+                return
+            sig = (st.st_mtime_ns, st.st_size)
+            if sig == self.update_sig:
+                return
+            self.update_sig = sig
+            avail = False
+            digest = file_digest(src)
+            if digest and digest != RUNNING:
+                try:
+                    with open(src, encoding="utf-8") as f:
+                        compile(f.read(), src, "exec")
+                    avail = True
+                except (SyntaxError, ValueError, OSError):
+                    pass
+            self.update_btn.set_visible(avail)
+
+        def apply_update(self):
+            """Restart on the repo's version, reopening the current tabs. Nothing happens automatically."""
+            src = self.repo_src
+            if not src or not self.confirm_all():
+                return
+            docs = [self.doc_for(self.notebook.get_nth_page(i)) for i in range(self.notebook.get_n_pages())]
+            docs = [d for d in docs if d is not None and d.path]
+            os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
+            try:
+                py = sys.executable or "python3"
+                os.execv(py, [py, src] + [d.path for d in docs])
+            except OSError as e:
+                self.message(f"Could not restart: {e}")
+
         def poll(self):  # auto-reload files that change on disk (never over unsaved edits)
+            self.check_update()
             for d in list(self.docs):
                 try:
                     if d.path and not d.dirty and os.path.getmtime(d.path) != d.mtime:
@@ -2574,12 +2728,22 @@ def run(argv):
         w.open_dialog()
     if not w.docs:
         return
+    try:   # after an in-app update: go back to the tab that was open
+        idx = int(os.environ.pop("MDVIEW_ACTIVE", ""))
+        if 0 <= idx < len(w.docs):
+            w.notebook.set_current_page(idx)
+    except ValueError:
+        pass
     Gtk.main()
 
 
 def main():
     if sys.argv[1:2] in (["--convert"], ["-c"]):   # no window needed
         sys.exit(convert_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["--set-repo"]:
+        sys.exit(set_repo_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["--unset-repo"]:
+        sys.exit(set_repo_cli(["--unset"]))
     try:
         run(sys.argv)
     except Exception:
