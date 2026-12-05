@@ -13,6 +13,8 @@ A small Markdown-only viewer and editor for Debian, built with GTK 3 and WebKitG
 - Relative links to other `.md` files open in the same tab, with back / forward (mouse buttons, `Alt+Left` / `Alt+Right`,
   or the header-bar arrows); middle-click or `Ctrl+click` a link to open it in a new tab. Web links open in your browser
 - Tabs: open several files at once, switch with `Ctrl+Tab` in most-recently-used order (like Alt+Tab)
+- Starts with a blank document when launched without a file. `Ctrl+N` (or **New**) opens another blank tab; the first
+  save asks for a name. `mdview notes.md` starts a new file if `notes.md` does not exist yet (created on first save)
 - Line-accurate scroll sync between the editor and the preview
 - Undo / redo in the editor (`Ctrl+Z`, `Ctrl+Y`), with Markdown syntax colouring
 - Convert Word (`.docx`) and OpenDocument (`.odt`) files to Markdown: just open them (`Ctrl+O`), or run
@@ -67,6 +69,7 @@ running `python3 src/mdview` from the clone is watched automatically.
 
 | Key | Action |
 | --- | --- |
+| `Ctrl+N` | New blank file (in a new tab) |
 | `Ctrl+O` | Open a file (in a new tab) |
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to the previous / next tab in most-recently-used order (hold `Ctrl`, tap `Tab` to go further back, release to switch, `Esc` to cancel) |
