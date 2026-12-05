@@ -637,6 +637,15 @@ def md_spans(text):
 
 # ---------- Word (.docx) / OpenDocument (.odt) -> Markdown ----------
 CONVERT_EXTS = (".docx", ".odt")
+MD_EXTS = (".md", ".markdown", ".mdown")
+
+
+def start_dir():
+    """Folder that new and relative things start in (the shell's folder)."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.path.expanduser("~")
 MAX_XML_BYTES = 200 * 1024 * 1024
 MONO_HINTS = ("courier", "consolas", "menlo", "monaco", "lucida console", "source code", "mono", "fira code",
               "cascadia", "inconsolata", "typewriter", "andale", "terminal", "monospace")
@@ -1620,6 +1629,7 @@ def run(argv):
             self.render_gen, self.shell_ready, self.queue = 0, False, []
             self.back, self.fwd = [], []   # files visited before / after this one in this tab
             self.tab_box = self.tab_label = None
+            self.untitled = "untitled"   # tab name while the document has no file yet
 
             self.editor = Gtk.TextView()
             self.editor.set_monospace(True)
@@ -1662,6 +1672,28 @@ def run(argv):
             self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
             self.paned.pack1(self.editor_sw, True, False)
             self.paned.pack2(self.view, True, True)
+
+        def title(self):
+            return os.path.basename(self.path) if self.path else self.untitled
+
+        def base_uri(self):
+            if self.path:
+                return Gio.File.new_for_path(self.path).get_uri()
+            return Gio.File.new_for_path(start_dir()).get_uri().rstrip("/") + "/"
+
+        def new_blank(self, path=None):
+            """An empty document. Without a path, the first save asks for a name; with one, the file
+            is created on the first save."""
+            self.path = os.path.abspath(path) if path else None
+            self.mtime = 0
+            self.large, self.ready, self.text_cache = False, True, ""
+            self.loading = True
+            self.buffer.set_text("")
+            self.loading = False
+            self.hist.clear()
+            self.dirty = False
+            self.update_label()
+            self.view.load_html(render("", self.title(), self.win.theme), self.base_uri())
 
         def dispose(self):
             for sid in (self.preview_id, self.hl_id):
@@ -1747,8 +1779,14 @@ def run(argv):
             self.win.refresh_tab(self)
 
         def save(self):
-            if not self.path or not self.ready:
+            if not self.ready:
                 return
+            first = not self.path   # untitled: ask for a name
+            if first:
+                dest = self.win.ask_save_name(self)
+                if not dest:
+                    return
+                self.path = dest
             start, end = self.buffer.get_bounds()
             text = self.buffer.get_text(start, end, True)
             try:
@@ -1756,11 +1794,15 @@ def run(argv):
                     f.write(text)
                 self.mtime = os.path.getmtime(self.path)
             except OSError as e:
+                if first:
+                    self.path = None
                 self.win.message(f"Could not save: {e}")
                 return
             self.dirty = False
             self.hist.mark_clean()
             self.update_label()
+            if first:   # it has a folder now, so relative links and images must resolve against it
+                self.view.load_html(render(text, self.title(), self.win.theme), self.base_uri())
             if self.large:
                 self.start_render(text)
 
@@ -1875,7 +1917,7 @@ def run(argv):
             if dtype != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
                 return False
             uri = decision.get_navigation_action().get_request().get_uri()
-            base = Gio.File.new_for_path(self.path).get_uri() if self.path else ""
+            base = self.base_uri()
             if uri.startswith("about:") or uri == base or uri.startswith(base + "#"):
                 return False
             if uri.startswith("file://"):
@@ -1883,7 +1925,7 @@ def run(argv):
                 if p.lower().endswith((".md", ".markdown")):
                     decision.ignore()
                     act = decision.get_navigation_action()
-                    newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL)
+                    newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
                     if newtab:   # middle-click or Ctrl+click
                         self.win.open_path(p)
                     else:
@@ -1953,9 +1995,14 @@ def run(argv):
             self.docs, self.mru, self.doc = [], [], None   # open tabs, most-recently-used order, current
             self.switching, self.sw_list, self.sw_i = False, [], 0
             self.find_idle, self.flash, self._dark = 0, None, None
+            self.untitled_count = 0
 
             hb = Gtk.HeaderBar(show_close_button=True, title="mdview")
             self.set_titlebar(hb)
+            new_btn = Gtk.Button(label="New")
+            new_btn.set_tooltip_text("New blank Markdown file in a new tab (Ctrl+N)")
+            new_btn.connect("clicked", lambda *a: self.new_blank())
+            hb.pack_start(new_btn)
             open_btn = Gtk.Button(label="Open")
             open_btn.set_tooltip_text("Open a file in a new tab (Ctrl+O)")
             open_btn.connect("clicked", lambda *a: self.open_dialog())
@@ -2006,7 +2053,7 @@ def run(argv):
 
             ag = Gtk.AccelGroup()
             self.add_accel_group(ag)
-            shortcuts = (("o", self.open_dialog), ("r", self.reload), ("d", self.cycle_theme), ("s", self.save),
+            shortcuts = (("n", self.new_blank), ("o", self.open_dialog), ("r", self.reload), ("d", self.cycle_theme), ("s", self.save),
                          ("e", lambda: self.edit_btn.set_active(not self.edit_btn.get_active())),
                          ("f", self.open_find), ("h", lambda: self.open_find(True)),
                          ("w", self.close_current), ("q", self.close))
@@ -2086,7 +2133,7 @@ def run(argv):
             d.tab_box.show_all()
 
         def refresh_tab(self, d):
-            name = os.path.basename(d.path) if d.path else "untitled"
+            name = d.title()
             mark = "● " if d.dirty else ""
             if d.tab_label is not None:
                 d.tab_label.set_text(mark + name)
@@ -2191,6 +2238,39 @@ def run(argv):
                 return None
             return self.open_path(dest)
 
+        def new_blank(self, path=None):
+            """Open an empty document in a new tab, ready to type in."""
+            d = self.add_doc()
+            if path is None:
+                self.untitled_count += 1
+                if self.untitled_count > 1:
+                    d.untitled = f"untitled-{self.untitled_count}"
+            d.new_blank(path)
+            self.edit_btn.set_active(True)
+            return d
+
+        def ask_save_name(self, d):
+            """Where to save an untitled document; None if cancelled."""
+            dlg = Gtk.FileChooserDialog(title="Save Markdown as", parent=self, action=Gtk.FileChooserAction.SAVE)
+            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+            dlg.set_do_overwrite_confirmation(True)
+            dlg.set_current_folder(start_dir())
+            dlg.set_current_name(d.untitled + ".md")
+            dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if not dest:
+                return None
+            if not dest.lower().endswith(MD_EXTS):
+                dest += ".md"
+                if os.path.exists(dest):   # the dialog only checked the name as typed
+                    self.message(f"{os.path.basename(dest)} already exists.")
+                    return None
+            real = os.path.realpath(dest)
+            if any(o is not d and o.path and os.path.realpath(o.path) == real for o in self.docs):
+                self.message(f"{os.path.basename(dest)} is already open in another tab.")
+                return None
+            return dest
+
         def close_current(self):
             if self.doc is not None:
                 self.close_doc(self.doc)
@@ -2219,7 +2299,7 @@ def run(argv):
             if not d.dirty:
                 return True
             self.select(d)
-            name = os.path.basename(d.path) if d.path else "untitled"
+            name = d.title()
             dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.QUESTION,
                                     text=f"Save changes to {name}?")
             dlg.format_secondary_text("Your changes will be lost if you don't save them.")
@@ -2278,7 +2358,7 @@ def run(argv):
             lo = max(0, min(self.sw_i - 7, len(self.sw_list) - 15))
             for i in range(lo, min(len(self.sw_list), lo + 15)):
                 d = self.sw_list[i]
-                name = os.path.basename(d.path) if d.path else "untitled"
+                name = d.title()
                 where = os.path.dirname(d.path) if d.path else ""
                 if where.startswith(home):
                     where = "~" + where[len(home):]
@@ -2344,7 +2424,10 @@ def run(argv):
                 d.editor.show()
                 d.editor_sw.show()
                 self.save_btn.show()
-                d.paned.set_position(max(300, self.get_allocated_width() // 2))
+                width = self.get_allocated_width()
+                if width < 400:   # not laid out yet (a blank document opened at startup)
+                    width = self.get_default_size()[0]
+                d.paned.set_position(max(300, width // 2))
                 d.editor.grab_focus()
             else:
                 d.editor_sw.hide()
@@ -2723,9 +2806,13 @@ def run(argv):
     w.show_all()
     if len(argv) > 1:
         for p in argv[1:]:
-            w.open_path(p)
+            ap = os.path.abspath(p)
+            if not os.path.exists(ap) and ap.lower().endswith(MD_EXTS) and os.path.isdir(os.path.dirname(ap)):
+                w.new_blank(ap)   # `mdview notes.md` starts notes.md; it is created on the first save
+            else:
+                w.open_path(p)
     else:
-        w.open_dialog()
+        w.new_blank()
     if not w.docs:
         return
     try:   # after an in-app update: go back to the tab that was open
