@@ -7,6 +7,7 @@ A small Markdown-only viewer and editor for Debian, built with GTK 3 and WebKitG
 - GitHub-style rendering and heading anchors, so `[link](#some-heading)` jumps work
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
 - Light, dark and auto themes (`Ctrl+D`), with GitHub-like syntax colours in code blocks
+- Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
 - Find and replace (`Ctrl+F`, `Ctrl+H`, `F3` / `Shift+F3`)
 - Reloads automatically when the file changes on disk (never over unsaved edits)
@@ -82,6 +83,8 @@ running `python3 src/mdview` from the clone is watched automatically.
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
 | `Ctrl+D` | Cycle theme (Auto, Light, Dark) |
+| `Ctrl+=` / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
+| `Ctrl+0` | Reset zoom to 100% |
 | `Ctrl+R` | Reload from disk |
 | `Ctrl+Q` | Quit |
 
