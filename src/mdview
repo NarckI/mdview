@@ -334,6 +334,26 @@ def split_chunks(text, size=None):
     return [c + "\n\n" + refs for c in chunks] if refs else chunks
 
 
+ZOOM_FILE = os.path.join(os.path.dirname(CONFIG), "zoom")
+ZOOM_LEVELS = [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+
+
+def load_zoom():
+    try:
+        z = float(open(ZOOM_FILE).read().strip())
+        return z if ZOOM_LEVELS[0] <= z <= ZOOM_LEVELS[-1] else 1.0
+    except (OSError, ValueError):
+        return 1.0
+
+
+def save_zoom(z):
+    try:
+        os.makedirs(os.path.dirname(ZOOM_FILE), exist_ok=True)
+        open(ZOOM_FILE, "w").write(str(z))
+    except OSError:
+        pass
+
+
 def load_theme():
     try:
         t = open(CONFIG).read().strip()
@@ -1638,6 +1658,12 @@ def run(argv):
             self.editor.set_right_margin(12)
             self.editor.set_top_margin(10)
             self.editor.set_bottom_margin(10)
+            pt = self.editor.get_pango_context().get_font_description().get_size() / Pango.SCALE
+            self.editor_pt = pt if 6 <= pt <= 30 else 11.0   # editor size at 100% zoom
+            self.zoom_css = Gtk.CssProvider()
+            self.editor.get_style_context().add_provider(self.zoom_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.editor.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+            self.editor.connect("scroll-event", win.on_zoom_scroll)   # Ctrl+scroll zooms
             self.buffer = self.editor.get_buffer()
             for name in SYN_TAGS:
                 self.buffer.create_tag(name)
@@ -1668,10 +1694,22 @@ def run(argv):
             self.view.connect("decide-policy", self.on_policy)
             self.view.connect("load-changed", self.on_load_changed)
             self.view.connect("button-press-event", win.on_mouse)   # mouse back/forward buttons
+            self.view.connect("scroll-event", win.on_zoom_scroll)   # Ctrl+scroll zooms
             self.view.get_find_controller().connect("counted-matches", lambda fc, n: win.on_counted(self, n))
             self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
             self.paned.pack1(self.editor_sw, True, False)
             self.paned.pack2(self.view, True, True)
+            self.apply_zoom()
+
+        def apply_zoom(self):
+            """Zoom the preview and scale the editor text to the window's zoom level."""
+            z = self.win.zoom
+            self.view.set_zoom_level(z)
+            css = "textview, textview text { font-size: %.1fpt; }" % (self.editor_pt * z)
+            try:
+                self.zoom_css.load_from_data(css.encode())
+            except GLib.Error:
+                pass
 
         def title(self):
             return os.path.basename(self.path) if self.path else self.untitled
@@ -1992,6 +2030,7 @@ def run(argv):
             super().__init__(title="mdview")
             self.set_default_size(1100, 800)
             self.theme = load_theme()
+            self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None   # open tabs, most-recently-used order, current
             self.switching, self.sw_list, self.sw_i = False, [], 0
             self.find_idle, self.flash, self._dark = 0, None, None
@@ -2028,6 +2067,10 @@ def run(argv):
             self.theme_btn.set_tooltip_text("Switch theme: Auto / Light / Dark (Ctrl+D)")
             self.theme_btn.connect("clicked", lambda *a: self.cycle_theme())
             hb.pack_end(self.theme_btn)
+            self.zoom_btn = Gtk.Button(label="%d%%" % round(self.zoom * 100))
+            self.zoom_btn.set_tooltip_text("Zoom: Ctrl+= / Ctrl+- / Ctrl+scroll. Click or press Ctrl+0 to reset")
+            self.zoom_btn.connect("clicked", lambda *a: self.zoom_by(0))
+            hb.pack_end(self.zoom_btn)
             self.update_btn = Gtk.Button(label="⬆ Update available")
             self.update_btn.get_style_context().add_class("suggested-action")
             self.update_btn.set_tooltip_text("mdview changed in your repo. Click to restart with the new version "
@@ -2066,6 +2109,11 @@ def run(argv):
             for accel, redo in (("<Control>z", False), ("<Control>y", True), ("<Control><Shift>z", True)):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
+            for accel, step in (("<Control>equal", 1), ("<Control>plus", 1), ("<Control>KP_Add", 1),
+                                ("<Control>minus", -1), ("<Control>KP_Subtract", -1),
+                                ("<Control>0", 0), ("<Control>KP_0", 0)):
+                k, mod = Gtk.accelerator_parse(accel)
+                ag.connect(k, mod, 0, lambda *a, step=step: self.zoom_by(step) or True)
             self.sync_theme_ui()
             self.check_update()
             GLib.timeout_add(1000, self.poll)
@@ -2114,6 +2162,42 @@ def run(argv):
             for d in self.docs:
                 d.view.run_javascript(js, None, None, None)  # no reload: scroll position is kept
             GLib.idle_add(lambda: self.refresh_palette() or False)  # once GTK has restyled
+
+        # ---------- zoom ----------
+        def zoom_by(self, step):
+            """step > 0 zooms in one level, step < 0 zooms out, 0 resets to 100%."""
+            if step == 0:
+                z = 1.0
+            elif step > 0:
+                z = next((l for l in ZOOM_LEVELS if l > self.zoom + 1e-6), ZOOM_LEVELS[-1])
+            else:
+                z = next((l for l in reversed(ZOOM_LEVELS) if l < self.zoom - 1e-6), ZOOM_LEVELS[0])
+            self.set_zoom(z)
+
+        def set_zoom(self, z):
+            self.zoom = z
+            save_zoom(z)
+            self.zoom_btn.set_label("%d%%" % round(z * 100))
+            for d in self.docs:
+                d.apply_zoom()
+
+        def on_zoom_scroll(self, widget, ev):
+            """Ctrl+scroll over the preview or editor zooms; plain scrolling is left alone."""
+            if not ev.state & CTRL:
+                return False
+            if ev.direction == Gdk.ScrollDirection.UP:
+                self.zoom_by(1)
+            elif ev.direction == Gdk.ScrollDirection.DOWN:
+                self.zoom_by(-1)
+            elif ev.direction == Gdk.ScrollDirection.SMOOTH:
+                self.zoom_acc += ev.get_scroll_deltas()[2]   # touchpads send many small steps
+                while self.zoom_acc <= -1:
+                    self.zoom_acc += 1
+                    self.zoom_by(1)
+                while self.zoom_acc >= 1:
+                    self.zoom_acc -= 1
+                    self.zoom_by(-1)
+            return True
 
         # ---------- tabs ----------
         def make_tab_label(self, d):
