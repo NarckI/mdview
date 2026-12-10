@@ -1,0 +1,234 @@
+"""Drive the real mdview window (GTK + WebKit) and check scroll sync, preview regex search,
+undo across reloads and links, and large-file live preview.
+
+    python3 tests/gui_test.py [src/mdview]
+
+Needs an X11 display. The window's contents are rendered in a Gtk.OffscreenWindow, so nothing
+appears on screen. Files are written to a temporary folder."""
+import importlib.util, importlib.machinery, json, os, sys, time, random
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("WebKit2", "4.1")
+from gi.repository import Gtk, GLib
+import tempfile
+SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
+TMP = tempfile.mkdtemp(prefix="mdview-gui-test-")
+os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "cfg")   # zoom/theme files stay out of the real config
+loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
+spec = importlib.util.spec_from_loader("mdview_app", loader); M = importlib.util.module_from_spec(spec); loader.exec_module(M)
+D = os.path.join(TMP, "docs"); os.makedirs(D, exist_ok=True)
+fails = []
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg); (None if cond else fails.append(msg))
+def pump(sec):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        while Gtk.events_pending(): Gtk.main_iteration_do(False)
+        time.sleep(0.01)
+def until(fn, sec=10):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        if fn(): return True
+        pump(0.05)
+    return False
+def js(d, code):
+    box = []
+    def cb(view, res, _):
+        try: box.append(view.run_javascript_finish(res).get_js_value().to_string())
+        except Exception as e: box.append("ERR " + str(e))
+    d.view.run_javascript("JSON.stringify((function(){" + code + "})())", None, cb, None)
+    until(lambda: box, 10)
+    v = box[0] if box else "null"
+    try: return json.loads(v)
+    except ValueError: return v
+def text_of(d): return d.buffer.get_text(*d.buffer.get_bounds(), True)
+
+NESTED = """# Title
+
+Intro paragraph.
+
+> A quote
+>
+> ## Heading in quote
+>
+> - list in quote
+> - second
+
+1. First item
+
+   continued para in item (3 spaces)
+
+2. Second item
+    - nested a
+    - nested b
+
+<div class="note">
+raw <b>html</b>
+
+with a blank line
+</div>
+
+| a | b |
+|---|---|
+| 1 | 2 |
+
+""" + "\n\n".join(f"Paragraph {i} foo fooo bar." for i in range(80)) + "\n\n## End\n\nlast\n"
+
+def main_test(w):
+    # ---------- 1. scroll sync on a document with nested blocks and raw HTML
+    p1 = os.path.join(D, "nested.md"); open(p1, "w").write(NESTED)
+    d = w.open_path(p1); w.edit_btn.set_active(True); pump(1.5)
+    until(lambda: js(d, "return mdAnchors().length") not in (None, 0, "null"))
+    n = js(d, "return mdAnchors().length")
+    lines = js(d, "return mdAnchors().map(a=>a[0])")
+    check(isinstance(n, int) and n > 80, f"anchors on nested doc: {n}")
+    src = NESTED.split("\n")
+    qh = src.index("> ## Heading in quote"); nb = src.index("    - nested b"); para = src.index("Paragraph 40 foo fooo bar.")
+    check(qh in lines and nb in lines and para in lines, f"heading in quote (line {qh}), nested item ({nb}) and paragraph ({para}) are anchors")
+    # scroll the editor so that 'Paragraph 40' is at the top: the preview should put that paragraph at the top
+    buf = d.buffer; itl = buf.get_iter_at_line(para); itl = itl[1] if isinstance(itl, tuple) else itl
+    y, h = d.editor.get_line_yrange(itl)
+    d.editor_sw.get_vadjustment().set_value(y); pump(0.8)
+    off = js(d, "var ps=[...document.querySelectorAll('p')].filter(p=>p.textContent.startsWith('Paragraph 40 ')); return ps[0].getBoundingClientRect().top")
+    check(isinstance(off, (int, float)) and abs(off) < 30, f"editor->preview sync lands on the paragraph (offset {off}px)")
+    # and the other way: scroll preview to the quote heading, the editor should follow to that line
+    d.editor_sw.get_vadjustment().set_value(0); pump(0.6)
+    js(d, "var h=[...document.querySelectorAll('h2')].find(e=>e.textContent==='Heading in quote'); window.scrollTo(0, h.getBoundingClientRect().top + scrollY); return 1")
+    pump(0.8)
+    top = d.top_line()
+    check(abs(top - qh) < 1.5, f"preview->editor sync lands on the quote heading (line {top:.2f}, want {qh})")
+
+    # ---------- 2. regex search in the preview
+    w.edit_btn.set_active(False); pump(0.3)
+    w.open_find(); w.regex_chk.set_active(True)
+    w.find_entry.set_text(r"Paragraph (?P<n>\d)5 fo+"); pump(0.8)
+    marks = js(d, "return document.querySelectorAll('mark.mdfind').length")
+    check(marks == 7, f"regex marks in preview: {marks} (want 7: 15, 25 ... 75)")
+    check(w.count_lbl.get_text().endswith("of 7"), f"count label: {w.count_lbl.get_text()!r}")
+    cur1 = js(d, "return MDF.cur"); w.find_step(False); pump(0.3); cur2 = js(d, "return MDF.cur")
+    check(cur2 == (cur1 + 1) % 7, f"F3 steps to the next match ({cur1} -> {cur2})")
+    w.find_entry.set_text(r"(?i)PARAGRAPH 7\d\Z|^last$"); pump(0.6)
+    check(w.count_lbl.get_text().endswith("of 1"), f"\\Z / (?i) / ^$ translated: {w.count_lbl.get_text()!r}")
+    w.find_entry.set_text(r"(?x) a b"); pump(0.4)
+    check(w.count_lbl.get_text() == "Not supported in the preview", f"verbose regex reported: {w.count_lbl.get_text()!r}")
+    w.find_entry.set_text(r"(unclosed"); pump(0.4)
+    check(w.count_lbl.get_text() == "Invalid regex", f"bad regex reported: {w.count_lbl.get_text()!r}")
+    w.find_entry.set_text(r"fooo"); pump(0.5)
+    before = js(d, "return document.querySelectorAll('mark.mdfind').length")
+    w.close_find(); pump(0.3)
+    after = js(d, "return document.querySelectorAll('mark.mdfind').length + '/' + document.querySelector('article').textContent.includes('Paragraph 3 foo fooo bar.')")
+    check(before == 80 and after == "0/true", f"closing the find bar removes marks cleanly ({before} -> {after})")
+    w.regex_chk.set_active(False)
+
+    # ---------- 3. reload from disk keeps undo
+    w.edit_btn.set_active(True); pump(0.3)
+    orig = text_of(d)
+    open(p1, "w").write(NESTED.replace("Intro paragraph.", "Intro paragraph, changed on disk."))
+    os.utime(p1, (time.time() + 5, time.time() + 5)); pump(1.6)   # poll() runs every second
+    check("changed on disk" in text_of(d), "file change on disk reloaded into the editor")
+    check(not d.dirty, "reloaded doc is clean")
+    sy = js(d, "return document.querySelector('article').textContent.includes('changed on disk')")
+    check(sy is True, "preview updated in place")
+    w.history(False) if d.editor.has_focus() else d.step_history(True)
+    check(text_of(d) == orig and d.dirty, "Ctrl+Z after reload brings back the previous text (and marks it unsaved)")
+    d.step_history(False)
+    check("changed on disk" in text_of(d) and not d.dirty, "Ctrl+Y returns to the disk version, clean again")
+
+    # ---------- 4. undo history survives following a link and coming back
+    p2 = os.path.join(D, "other.md"); open(p2, "w").write("# Other\n\nback\n")
+    buf.insert(buf.get_end_iter(), "\ntyped before leaving\n"); pump(0.4)
+    d.save(); pump(0.3)
+    d.navigate(p2); pump(0.6)
+    check(d.path == p2 and not d.hist.undo, "followed a link to other.md (fresh history)")
+    d.go(True); pump(0.6)
+    check(d.path == p1 and "typed before leaving" in text_of(d), "back to nested.md")
+    d.step_history(True)
+    check("typed before leaving" not in text_of(d), "undo still works after Back")
+
+    # ---------- 5. large file: live preview, colouring and line-accurate sync while editing
+    random.seed(3)
+    parts = []
+    for i in range(12000):
+        k = i % 9
+        if k == 0: parts.append(f"## Section {i}")
+        elif k == 3: parts.append(f"> quoted {i} text\n> more")
+        elif k == 5: parts.append(f"- item {i}\n- item {i}b")
+        elif k == 7: parts.append(f"```\ncode {i} *not italic*\n```")
+        else: parts.append(f"Para {i} with **bold** and a [link](x.md) " + "lorem ipsum dolor " * 6)
+    big = "\n\n".join(parts) + "\n\n[x]: http://example.com\n"
+    p3 = os.path.join(D, "big.md"); open(p3, "w").write(big)
+    check(len(big) > M.LARGE_CHARS, f"big file is {len(big)//1024} KB")
+    d3 = w.open_path(p3)
+    check(until(lambda: not d3.streaming, 60), "large file streamed in")
+    nsec = js(d3, "return document.querySelectorAll('section.mdchunk').length")
+    check(nsec == len(d3.chunks) and nsec > 3, f"{nsec} chunk sections on the page")
+    w.edit_btn.set_active(True); pump(1.0)
+    an = js(d3, "return mdAnchors().length")
+    check(isinstance(an, int) and an > 12000, f"large file has line anchors: {an}")
+    # jump the editor to the middle and type there
+    target = big.split("\n").index("## Section 4500")
+    itl = d3.buffer.get_iter_at_line(target); itl = itl[1] if isinstance(itl, tuple) else itl
+    for _ in range(2):   # GTK only estimates the height of lines it has not laid out yet: jump again
+        y, h = d3.editor.get_line_yrange(itl); d3.editor_sw.get_vadjustment().set_value(y); pump(1.0)
+    check(abs(d3.top_line() - target) < 1, f"editor is at line {d3.top_line():.1f}")
+    off = js(d3, "var h=[...document.querySelectorAll('h2')].find(e=>e.textContent==='Section 4500'); return h.getBoundingClientRect().top")
+    check(isinstance(off, (int, float)) and abs(off) < 40, f"large file: editor->preview sync on Section 4500 (offset {off}px)")
+    tags = [t.get_property("name") for t in itl.get_tags()]
+    check("md-h" in tags, f"large file: visible heading is coloured ({tags})")
+    end_it = d3.buffer.get_iter_at_line(target); end_it = end_it[1] if isinstance(end_it, tuple) else end_it
+    end_it.forward_to_line_end()
+    gen0 = d3.render_gen
+    d3.buffer.insert(end_it, " EDITED-LIVE")
+    check(until(lambda: js(d3, "return document.querySelector('article').textContent.includes('Section 4500 EDITED-LIVE')") is True, 10),
+          "large file: live preview shows the edit")
+    check(d3.render_gen == gen0 + 1, "only one incremental render ran")
+    check("\n".join(d3.chunks) == text_of(d3), "chunk state matches the editor text")
+    nsec2 = js(d3, "return document.querySelectorAll('section.mdchunk').length")
+    check(nsec2 == len(d3.chunks), f"sections still match chunks ({nsec2})")
+    # an edit near the top shifts lines: sync must still land on Section 4500
+    top_it = d3.buffer.get_start_iter(); d3.buffer.insert(top_it, "new line 1\n\nnew line 2\n\n")
+    pump(1.5)
+    target += 4
+    itl = d3.buffer.get_iter_at_line(target); itl = itl[1] if isinstance(itl, tuple) else itl
+    y, h = d3.editor.get_line_yrange(itl); d3.editor_sw.get_vadjustment().set_value(y + 1); pump(0.6)
+    d3.editor_sw.get_vadjustment().set_value(y); pump(1.0)
+    off = js(d3, "var h=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Section 4500')); return h.getBoundingClientRect().top")
+    check(isinstance(off, (int, float)) and abs(off) < 40, f"large file: sync after lines shifted (offset {off}px)")
+    d3.buffer.insert(d3.buffer.get_start_iter(), "see [the ref][x]\n\n")
+    check(until(lambda: js(d3, "return !!document.querySelector('a[href=\"http://example.com\"]')") is True, 10),
+          "large file: reference link resolves against a definition in the last chunk")
+    endi = d3.buffer.get_end_iter(); starti = endi.copy(); starti.backward_line(); starti.backward_line()
+    tail = d3.buffer.get_text(starti, endi, True)
+    d3.buffer.delete(starti, endi); d3.buffer.insert(d3.buffer.get_end_iter(), tail.replace("example.com", "changed.example"))
+    check(until(lambda: js(d3, "return !!document.querySelector('a[href=\"http://changed.example\"]')") is True, 15),
+          "large file: changing the definition updates the link in the first chunk")
+    t0 = time.monotonic(); d3.save(); pump(0.2)
+    check(time.monotonic() - t0 < 1.0, "large file: saving does not re-render everything")
+    # reload of a large file from disk: undoable, preview updated
+    disk = open(p3).read().replace("## Section 9", "## Section 9 FROM-DISK", 1)
+    open(p3, "w").write(disk); os.utime(p3, (time.time() + 9, time.time() + 9))
+    check(until(lambda: "FROM-DISK" in text_of(d3), 5), "large file reloaded from disk")
+    check(until(lambda: js(d3, "return document.querySelector('article').textContent.includes('FROM-DISK')") is True, 10), "large preview updated from disk")
+    d3.step_history(True)
+    check("FROM-DISK" not in text_of(d3), "large file: Ctrl+Z undoes the reload")
+
+def fake_main():
+    w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
+    if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
+        child = w.get_child(); w.remove(child)
+        off = Gtk.OffscreenWindow(); off.set_default_size(1100, 800); off.add(child); off.show_all()
+        w.get_allocated_width = lambda: 1100
+        pump(0.5)
+    try:
+        main_test(w)
+    except Exception:
+        import traceback; traceback.print_exc(); fails.append("exception")
+    print("\n%d failure(s)" % len(fails))
+    for d in w.docs: d.dirty = False
+    import shutil; shutil.rmtree(TMP, ignore_errors=True)
+    sys.exit(1 if fails else 0)
+OFFSCREEN = os.environ.get("GDK_BACKEND") != "broadway"
+if OFFSCREEN:
+    _show = Gtk.Window.show_all
+    Gtk.Window.show_all = lambda self: None if hasattr(self, "docs") else _show(self)
+Gtk.main = fake_main
+M.run(["mdview"])

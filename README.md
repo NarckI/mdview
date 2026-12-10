@@ -10,18 +10,21 @@ A small Markdown-only viewer and editor for Debian, built with GTK 3 and WebKitG
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
 - Find and replace (`Ctrl+F`, `Ctrl+H`, `F3` / `Shift+F3`)
-- Reloads automatically when the file changes on disk (never over unsaved edits)
+- Reloads automatically when the file changes on disk (never over unsaved edits), in place and as one undo step:
+  `Ctrl+Z` brings back the text from before the reload
 - Relative links to other `.md` files open in the same tab, with back / forward (mouse buttons, `Alt+Left` / `Alt+Right`,
   or the header-bar arrows); middle-click or `Ctrl+click` a link to open it in a new tab. Web links open in your browser
 - Tabs: open several files at once, switch with `Ctrl+Tab` in most-recently-used order (like Alt+Tab)
 - Starts with a blank document when launched without a file. `Ctrl+N` (or **New**) opens another blank tab; the first
   save asks for a name. `mdview notes.md` starts a new file if `notes.md` does not exist yet (created on first save)
-- Line-accurate scroll sync between the editor and the preview
+- Line-accurate scroll sync between the editor and the preview, including inside block quotes and list items
 - Undo / redo in the editor (`Ctrl+Z`, `Ctrl+Y`), with Markdown syntax colouring
 - Convert Word (`.docx`) and OpenDocument (`.odt`) files to Markdown: just open them (`Ctrl+O`), or run
   `mdview --convert file.docx` from a terminal. No extra software needed
-- Large-file mode (over ~1 MB): the window opens immediately and the preview fills in progressively
-- Regular-expression find and replace, with `\1` / `\g<name>` group references
+- Large-file mode (over ~1 MB): the window opens immediately and the preview fills in progressively. While
+  editing, only the part of the preview around your edit is rendered again, so live preview, colouring and
+  scroll sync keep working
+- Regular-expression find (in the editor and the preview) and replace, with `\1` / `\g<name>` group references
 - Copy button on every code block (appears on hover)
 - Update notice: when your mdview repo changes, an **Update available** button appears; click it to restart on the new
   version with your tabs reopened. Nothing updates by itself (see [Updating without reinstalling](#updating-without-reinstalling))
@@ -60,6 +63,13 @@ about unsaved edits first). Once restarted it keeps running from the repo, so la
 and you do not need to rebuild or reinstall the `.deb`. `MDVIEW_REPO=/path` works instead of `--set-repo`, and
 running `python3 src/mdview` from the clone is watched automatically.
 
+## Tests
+
+```bash
+python3 -m unittest discover tests     # scanning, chunking, colouring, regex translation, undo
+python3 tests/gui_test.py              # drives the real window off screen (needs an X11 display)
+```
+
 ## Build the .deb
 
 ```bash
@@ -95,15 +105,16 @@ If the app does not start, run it from a terminal (`mdview file.md`). Crashes ar
 
 ## Known limitations
 
-- Scroll sync follows source lines, but falls back to heading-to-heading and then to percentage sync for
-  documents it cannot map (for example headings inside block quotes or lists, or complex raw HTML)
-- Editor colouring is a lightweight approximation of Markdown (headings, emphasis, code, links, quotes, lists)
-  and is skipped for very large files
-- Files over ~1 MB open in large-file mode: rendering happens in the background and takes a while for very
-  big files, the editor text is only loaded when you press Edit, and while editing there is no live preview,
-  colouring or line-accurate scroll sync (saving re-renders the preview)
-- Undo history is per tab and is cleared when a file is reloaded from disk
-- Regular expressions work in the editor's find and replace only; the preview search is plain text
+- Scroll sync pairs each source block with its rendered element. A block it cannot pair (unusual raw HTML,
+  for example) is skipped, and the sync interpolates between its neighbours there
+- Editor colouring follows the preview's block rules, but inline syntax is coloured line by line, so emphasis
+  that spans two lines is not coloured. Files over ~400 KB are coloured around the visible part as you scroll
+- Large files (over ~1 MB) take a while to render the first time, and the editor text is loaded the first
+  time you press Edit. Changing a link definition (`[id]: url`) renders the whole preview again
+- Preview regex search uses the browser's engine: Python syntax is translated, and what has no equivalent
+  (verbose mode `(?x)`, for example) shows "Not supported in the preview". Replace works in the editor only
+- Undo history belongs to the tab: it is kept for files you follow links to and come back to (up to 20), and
+  is lost when the tab is closed
 
 ## License
 
