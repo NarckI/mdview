@@ -1,5 +1,5 @@
 Package: mdview
-Version: 1.9.0
+Version: 1.10.0
 Section: text
 Priority: optional
 Architecture: all
@@ -8,4 +8,5 @@ Maintainer: <classacc7272@gmail.com>
 Description: Minimal Markdown-only viewer
  Opens .md files with GitHub-style rendering and heading anchors,
  light/dark themes, tabs with most-recently-used switching, a live-preview editor with
- undo, regex find and replace, auto-reload, and Markdown file association.
+ undo, regex find and replace (regex search in the preview too), undoable auto-reload,
+ incremental live preview for large files, and Markdown file association.
