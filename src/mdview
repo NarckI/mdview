@@ -58,8 +58,10 @@ pre code { background:none; padding:0; font-size:85%; }
 .btn-copy.done { color:var(--t-tag); } .btn-copy.done::after { content:"Copied \\2713"; }
 @media print { .btn-copy { display:none; } }
 section.mdchunk { display:contents; }   /* large files: render pieces, invisible to the layout */
-mark.mdfind { background:#f2cc60; color:#000; border-radius:2px; }
-mark.mdfind.cur { background:#ff9632; }
+/* find matches; !important beats the code-token colours ([class^="m"] also matches "mdfind") */
+mark.mdfind { background:#ffe14d !important; color:#000 !important; border-radius:2px;
+              box-shadow:0 0 0 1px #c9a400; }
+mark.mdfind.cur { background:#ff7a00 !important; color:#fff !important; box-shadow:0 0 0 2px #c24e00; }
 blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25em solid var(--border); }
 table { border-collapse:collapse; display:block; overflow:auto; }
 th,td { border:1px solid var(--border); padding:6px 13px; }
@@ -262,7 +264,7 @@ function mdSplice(at, del, items, starts, total, msg) {
   mdStatus(msg || '');
   mdFindRefresh();
 }
-/* Regular-expression search in the preview (plain-text search uses WebKit's find controller).
+/* Search in the preview (plain text is sent as an escaped regex).
    Matches are wrapped in <mark class="mdfind">; results go back through the "find" handler. */
 var MDF = {q: null, marks: [], cur: -1, more: false};
 var MDF_BLOCK = /^(P|LI|H[1-6]|PRE|BLOCKQUOTE|TD|TH|TR|DIV|TABLE|UL|OL|HR|DD|DT|DL|SECTION|ARTICLE|BR|DETAILS|SUMMARY|FIGURE|FIGCAPTION)$/;
@@ -2179,7 +2181,8 @@ def run(argv):
             self.buffer.get_tag_table().lookup("md-bold").set_property("weight", Pango.Weight.BOLD)
             self.buffer.get_tag_table().lookup("md-italic").set_property("style", Pango.Style.ITALIC)
             # created last so a find match is drawn on top of the syntax colours
-            self.match_tag = self.buffer.create_tag("match", background="#f2cc60", foreground="#000000")
+            self.match_tag = self.buffer.create_tag("match", background="#ffe14d", foreground="#000000")
+            self.cur_tag = self.buffer.create_tag("match-cur", background="#ff7a00", foreground="#ffffff")
             self.apply_palette(win.is_dark())
             self.buffer.connect("changed", self.on_changed)
             self.buffer.connect("begin-user-action", lambda b: self.hist.begin())
@@ -2204,7 +2207,6 @@ def run(argv):
             self.view.connect("load-changed", self.on_load_changed)
             self.view.connect("button-press-event", win.on_mouse)   # mouse back/forward buttons
             self.view.connect("scroll-event", win.on_zoom_scroll)   # Ctrl+scroll zooms
-            self.view.get_find_controller().connect("counted-matches", lambda fc, n: win.on_counted(self, n))
             self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
             self.paned.pack1(self.editor_sw, True, False)
             self.paned.pack2(self.view, True, True)
@@ -3279,12 +3281,6 @@ def run(argv):
         def case_sensitive(self):
             return self.case_chk.get_active()
 
-        def web_opts(self):
-            o = WebKit2.FindOptions.WRAP_AROUND
-            if not self.case_sensitive():
-                o |= WebKit2.FindOptions.CASE_INSENSITIVE
-            return o
-
         def regex(self):
             return self.regex_chk.get_active()
 
@@ -3330,6 +3326,7 @@ def run(argv):
                 return
             start, end = d.buffer.get_bounds()
             d.buffer.remove_tag(d.match_tag, start, end)
+            d.buffer.remove_tag(d.cur_tag, start, end)
             d.view.get_find_controller().search_finish()
             d.js("mdFindClear(true)")
 
@@ -3369,9 +3366,10 @@ def run(argv):
                 self.count_lbl.set_text("")
                 if not text:
                     return
-                if not self.regex():
-                    fc.search(text, self.web_opts(), 1000)
-                    fc.count_matches(text, self.web_opts(), 1000)
+                if not self.regex():   # own <mark> highlights: WebKit's are just a faint selection
+                    src = re.sub(r"[\\^$.*+?()[\]{}|/-]", r"\\\g<0>", text)
+                    flags = "m" if self.case_sensitive() else "mi"
+                    d.js("mdFind(%s,%s,%d,false)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT))
                     return
                 pat, err = self.compile_find(text)   # Python's verdict on the syntax comes first
                 if err:
@@ -3384,12 +3382,8 @@ def run(argv):
                     return
                 d.js("mdFind(%s,%s,%d,false)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT))
 
-        def on_counted(self, d, n):
-            if d is self.doc and not self.editing() and not self.regex():
-                self.count_lbl.set_text(f"{n} found" if n else "No results")
-
         def on_preview_find(self, d, r):
-            if d is not self.doc or self.editing() or not self.regex() or not self.findbar.get_visible():
+            if d is not self.doc or self.editing() or not self.findbar.get_visible():
                 return
             n = int(r.get("n", 0))
             if r.get("err"):
@@ -3414,6 +3408,7 @@ def run(argv):
             d = self.doc
             start, end = d.buffer.get_bounds()
             d.buffer.remove_tag(d.match_tag, start, end)
+            d.buffer.remove_tag(d.cur_tag, start, end)
             text = self.find_entry.get_text()
             flash, self.flash = self.flash, None  # one-time message such as "Replaced 3"
             if not text:
@@ -3438,11 +3433,7 @@ def run(argv):
             if not text or d is None:
                 return
             if not self.editing():
-                if self.regex():
-                    d.js("mdFindStep(%d)" % (-1 if backwards else 1))
-                    return
-                fc = d.view.get_find_controller()
-                fc.search_previous() if backwards else fc.search_next()
+                d.js("mdFindStep(%d)" % (-1 if backwards else 1))
                 return
             pat, err = self.compile_find(text)
             if err:
@@ -3460,6 +3451,8 @@ def run(argv):
                 span = next_span(body, pat, sel_s if keep else sel_e)
             if span:
                 a, b = buf.get_iter_at_offset(span[0]), buf.get_iter_at_offset(span[1])
+                buf.remove_tag(d.cur_tag, *buf.get_bounds())
+                buf.apply_tag(d.cur_tag, a, b)   # the selection alone is faint while the Find box has focus
                 buf.select_range(b, a)
                 d.editor.scroll_to_iter(a, 0.15, False, 0, 0)
 

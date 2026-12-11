@@ -118,6 +118,22 @@ def main_test(w):
     after = js(d, "return document.querySelectorAll('mark.mdfind').length + '/' + document.querySelector('article').textContent.includes('Paragraph 3 foo fooo bar.')")
     check(before == 80 and after == "0/true", f"closing the find bar removes marks cleanly ({before} -> {after})")
     w.regex_chk.set_active(False)
+    # plain text uses the same <mark> highlights, with regex characters taken literally
+    w.open_find(); w.find_entry.set_text("fooo"); pump(0.6)
+    n_plain = js(d, "return document.querySelectorAll('mark.mdfind').length")
+    cur_bg = js(d, "var m=document.querySelector('mark.mdfind.cur'); return m ? getComputedStyle(m).backgroundColor : ''")
+    check(n_plain == 80 and w.count_lbl.get_text().endswith("of 80") and cur_bg == "rgb(255, 122, 0)",
+          f"plain search marks matches ({n_plain}, {w.count_lbl.get_text()!r}, current {cur_bg})")
+    w.find_entry.set_text("fo+"); pump(0.5)
+    check(w.count_lbl.get_text() == "No results", f"plain search is literal: {w.count_lbl.get_text()!r}")
+    w.close_find(); pump(0.3)
+    # editor: the current match gets its own colour (the selection is faint while the Find box has focus)
+    w.edit_btn.set_active(True); pump(0.3)
+    w.open_find(); w.find_entry.set_text("fooo"); pump(0.4)
+    a, b = d.buffer.get_selection_bounds()
+    check(a.has_tag(d.cur_tag) and d.buffer.get_text(a, b, True) == "fooo", "editor marks the current match")
+    w.close_find(); pump(0.2)
+    check(not d.buffer.get_start_iter().forward_to_tag_toggle(d.cur_tag), "closing find clears the current-match colour")
 
     # ---------- 3. reload from disk keeps undo
     w.edit_btn.set_active(True); pump(0.3)
