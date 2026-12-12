@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 *.deb
 apply_mdview_update.py
+build/
+dist-installer/
+*.spec

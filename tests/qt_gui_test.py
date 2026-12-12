@@ -1,0 +1,250 @@
+"""Drive the Qt version of mdview (the one used on Windows and macOS) and check rendering, the live
+preview, colouring, save/undo/reload, find and replace, the JS bridge (preview find, scroll sync,
+copy buttons), links and back/forward, themes, large files and UTF-16 offsets.
+
+    QT_QPA_PLATFORM=offscreen python3 tests/qt_gui_test.py [src/mdview]
+
+Needs PySide6 (pip install PySide6 markdown pygments). Files are written to a temporary folder.
+On machines whose GPU crashes headless Chromium, add QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+
+SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
+TMP = tempfile.mkdtemp(prefix="mdview-qt-test-")
+os.environ.update(XDG_CONFIG_HOME=os.path.join(TMP, "cfg"), APPDATA=os.path.join(TMP, "cfg"),
+                  MDVIEW_NO_UPDATE_CHECK="1", MDVIEW_QT_NO_EXEC="1")
+loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
+spec = importlib.util.spec_from_loader("mdview_app", loader)
+M = importlib.util.module_from_spec(spec)
+loader.exec_module(M)
+if sys.platform == "darwin":
+    M.CONFIG = os.path.join(TMP, "cfg", "mdview", "theme")
+    M.ZOOM_FILE = os.path.join(TMP, "cfg", "mdview", "zoom")
+
+from PySide6.QtCore import QEvent, QUrl  # noqa: E402
+from PySide6.QtGui import QGuiApplication, QTextCursor  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+D = os.path.join(TMP, "docs")
+os.makedirs(D)
+fails = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        fails.append(msg)
+
+
+def pump(sec):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+
+
+def until(fn, sec=15):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        if fn():
+            return True
+        pump(0.05)
+    return False
+
+
+def js(d, code):
+    box = []
+    d.page.runJavaScript("JSON.stringify((function(){" + code + "})())", 0, lambda v: box.append(v))
+    until(lambda: box, 10)
+    try:
+        return json.loads(box[0]) if box and box[0] else None
+    except (TypeError, ValueError):
+        return None
+
+
+def write(name, text):
+    p = os.path.join(D, name)
+    with open(p, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    return p
+
+
+A = write("a.md", "# Title A\n\nSome *para* text with `code`.\n\n[to b](b.md)\n\n```python\nprint('hi')\n```\n")
+B = write("b.md", "# Title B\n\nback page\n")
+
+w = M.run_qt(["mdview", A])
+d = w.doc
+check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Title A"), "renders the file")
+check(w.windowTitle() == "a.md - mdview", "window title")
+
+# ---- editor, colouring, live preview ----
+w.edit_btn.setChecked(True)
+check(d.editing() and d.text().startswith("# Title A"), "edit shows the text")
+check(until(lambda: d.hl_lines.get(0)), "editor colouring applied")
+check(any(n == "md-h" for _, _, n in d.hl_lines.get(0, [])), "heading coloured as md-h")
+c = d.editor.textCursor()
+c.movePosition(QTextCursor.MoveOperation.End)
+c.insertText("\n## Added here\n")
+d.editor.setTextCursor(c)
+check(until(lambda: js(d, "var h=document.querySelector('h2');return h&&h.textContent") == "Added here"), "live preview updates")
+check(d.dirty and w.tabs.tabText(0).startswith("● ") is False or w.windowTitle().startswith("● "), "dirty mark shown")
+d.save()
+check(open(A, encoding="utf-8").read().endswith("## Added here\n") and not d.dirty, "save writes the file")
+check(not w.windowTitle().startswith("●"), "dirty mark cleared after save")
+
+# ---- reload from disk is one undo step ----
+before = d.text()
+time.sleep(0.05)
+with open(A, "a", encoding="utf-8") as f:
+    f.write("\nexternal line\n")
+os.utime(A, None)
+check(until(lambda: "external line" in d.text(), 5), "auto-reload on outside change")
+check(not d.dirty, "reload leaves the doc clean")
+d.editor.document().undo()
+check(d.text() == before and d.dirty, "undo brings back the text before the reload")
+d.editor.document().redo()
+check(not d.dirty, "redo returns to the clean state")
+
+# ---- find & replace in the editor ----
+w.open_find()
+w.find_entry.setText("para")
+check(until(lambda: w.count_lbl.text() == "1 found"), "editor find counts matches: %r" % w.count_lbl.text())
+check(d.cur_span is not None and len(d.editor.extraSelections()) == 2, "match + current match highlighted")
+w.replace_entry.setText("PARA")
+w.replace_all()
+check("*PARA*" in d.text() and until(lambda: w.count_lbl.text() in ("Replaced 1", "No results")), "replace all")
+d.editor.document().undo()
+check("*para*" in d.text(), "replace all is one undo step")
+w.regex_chk.setChecked(True)
+w.find_entry.setText("(")
+check(until(lambda: w.count_lbl.text() == "Invalid regex"), "bad regex reported")
+w.regex_chk.setChecked(False)
+w.close_find()
+
+# ---- preview find through the JS bridge ----
+w.edit_btn.setChecked(False)
+w.open_find()
+w.find_entry.setText("title")
+check(until(lambda: w.count_lbl.text().startswith("1 of")), "preview find reports via bridge: %r" % w.count_lbl.text())
+check(js(d, "return document.querySelectorAll('mark.mdfind').length") >= 1, "preview marks matches")
+w.close_find()
+check(until(lambda: js(d, "return document.querySelectorAll('mark.mdfind').length") == 0), "closing find clears marks")
+
+# ---- copy button ----
+QGuiApplication.clipboard().setText("")
+js(d, "document.querySelector('.btn-copy').click(); return 1")
+check(until(lambda: QGuiApplication.clipboard().text().strip() == "print('hi')"), "copy button copies code")
+
+# ---- links, back and forward ----
+js(d, "document.querySelector('a[href=\"b.md\"]').click(); return 1")
+check(until(lambda: d.path == B), "clicking a .md link opens it in the tab")
+check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Title B"), "linked page rendered")
+check(w.back_btn.isEnabled(), "back enabled")
+w.nav(True)
+check(until(lambda: d.path == A) and w.fwd_btn.isEnabled(), "back returns to a.md")
+d.on_navigate(QUrl.fromLocalFile(B), True, True)
+check(until(lambda: len(w.docs) == 2 and w.doc.path == B), "Ctrl+click opens a new tab")
+check(not w.tabs.tabBar().isHidden(), "tab bar shows with two tabs")
+w.close_current()
+check(len(w.docs) == 1 and w.doc is d, "closing a tab goes back to the previous one")
+
+# ---- Ctrl+Tab (most recently used order), Ctrl+scroll, mouse back button ----
+from PySide6.QtCore import QPoint, QPointF, Qt   # noqa: E402
+from PySide6.QtGui import QMouseEvent, QWheelEvent  # noqa: E402
+w.open_path(B)
+check(w.doc.path == B, "second tab open")
+w.mru_step(1)
+check(w.switching and w.switcher.isVisible(), "Ctrl+Tab shows the switcher")
+w.mru_commit()
+check(w.doc is d and not w.switcher.isVisible(), "releasing Ctrl switches to the previous tab")
+w.close_doc(w.docs[-1])
+z0 = w.zoom
+ev = QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+                 Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False)
+QApplication.sendEvent(d.editor.viewport(), ev)   # where real wheel events arrive
+check(w.zoom > z0, "Ctrl+scroll over the editor zooms")
+w.zoom_by(0)
+check(d.proxy is not None, "preview input widget watched")
+if d.proxy is not None:
+    QApplication.sendEvent(d.proxy, QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, -120),
+                                                Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+                                                Qt.ScrollPhase.NoScrollPhase, False))
+    check(w.zoom < 1.0, "Ctrl+scroll over the preview zooms")
+w.zoom_by(0)
+d.back.append(B)
+w.update_nav()
+QApplication.sendEvent(d.editor, QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(5, 5), QPointF(5, 5),
+                                             Qt.MouseButton.BackButton, Qt.MouseButton.BackButton,
+                                             Qt.KeyboardModifier.NoModifier))
+check(until(lambda: d.path == B), "mouse back button goes back")
+w.nav(False)
+check(until(lambda: d.path == A), "forward again")
+
+# ---- theme and zoom ----
+w.theme = "light"
+w.cycle_theme()   # -> dark
+check(until(lambda: js(d, "return document.documentElement.getAttribute('data-theme')") == "dark"), "theme switch reaches the page")
+check(w.is_dark() and w.theme_btn.text().endswith("Dark"), "dark theme button")
+w.cycle_theme()   # -> auto
+z = w.zoom
+w.zoom_by(1)
+check(w.zoom > z and abs(d.view.zoomFactor() - w.zoom) < 1e-6, "zoom in")
+w.zoom_by(0)
+check(w.zoom == 1.0, "zoom reset")
+
+# ---- scroll sync ----
+LONG = write("long.md", "\n\n".join("## Section %d\n\n%s" % (i, "word " * 60) for i in range(200)))
+dl = w.open_path(LONG)
+w.edit_btn.setChecked(True)
+w.resize(1100, 800)
+pump(1.5)
+until(lambda: js(dl, "return document.body.scrollHeight") or 0 > 3000)
+js(dl, "window.scrollTo(0, document.body.scrollHeight/2); return 1")
+check(until(lambda: dl.editor.verticalScrollBar().value() > 0, 5), "preview scroll moves the editor")
+line = dl.top_line()
+check(320 < line < 480, "editor follows to about the middle (line %.0f of ~800)" % line)
+
+# ---- UTF-16 offsets, no-break spaces ----
+E = write("emoji.md", "😀😀 find me here\n")
+de = w.open_path(E)
+w.edit_btn.setChecked(True)
+w.open_find()
+w.find_entry.setText("me")
+check(until(lambda: de.editor.textCursor().selectedText() == "me"), "find selects the right text after emoji")
+w.close_find()
+c = de.editor.textCursor()
+c.movePosition(QTextCursor.MoveOperation.End)
+c.insertText("x")
+de.save()
+check(open(E, encoding="utf-8").read() == "😀😀 find me here\nx", "save keeps no-break spaces and emoji")
+
+# ---- large file ----
+BIG = write("big.md", "\n\n".join("## Part %d\n\n%s" % (i, "lorem ipsum " * 80) for i in range(1300)) + "\n\n## The end\n")
+check(os.path.getsize(BIG) > M.LARGE_CHARS, "big file is over the large-file limit")
+db = w.open_path(BIG)
+check(db.large and not db.ready, "large file mode")
+check(until(lambda: not db.streaming, 60), "large file rendered in chunks")
+check(js(db, "var h=document.querySelectorAll('h2');return h[h.length-1].textContent") == "The end", "last chunk on the page")
+w.edit_btn.setChecked(True)
+check(db.ready and db.text().endswith("## The end\n"), "editor gets the large text when Edit is on")
+c = db.editor.textCursor()
+c.movePosition(QTextCursor.MoveOperation.End)
+c.insertText("\n## Really the end\n")
+check(until(lambda: js(db, "var h=document.querySelectorAll('h2');return h[h.length-1].textContent") == "Really the end", 20),
+      "large file live preview")
+db.editor.document().setModified(False)
+
+# ---- new blank document ----
+dn = w.new_blank()
+check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
+
+print("\n%d failure(s)" % len(fails))
+for d in w.docs:
+    d.editor.document().setModified(False)
+w.close()
+sys.exit(1 if fails else 0)

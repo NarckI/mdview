@@ -198,5 +198,41 @@ class FindAndUndo(unittest.TestCase):
         self.assertTrue(h.is_clean())
 
 
+class Updates(unittest.TestCase):
+    REL = {"tag_name": "v1.12.0", "html_url": "https://github.com/NarckI/mdview/releases/tag/v1.12.0",
+           "body": "- Something new", "draft": False, "prerelease": False,
+           "assets": [{"name": "mdview-1.12.0-windows-setup.exe", "browser_download_url": "W"},
+                      {"name": "mdview-1.12.0-macos.dmg", "browser_download_url": "M"},
+                      {"name": "mdview_1.12.0_all.deb", "browser_download_url": "L"}]}
+
+    def test_version_matches_package(self):
+        root = os.path.dirname(SRC)
+        control = open(os.path.join(root, "..", "packaging", "DEBIAN", "control")).read()
+        self.assertIn("Version: %s\n" % M.VERSION, control)
+
+    def test_newer(self):
+        self.assertTrue(M.is_newer("1.10.0", "1.9.9"))
+        self.assertTrue(M.is_newer("v2.0", "1.99.99"))
+        self.assertFalse(M.is_newer("1.11.0", "1.11.0"))
+        self.assertFalse(M.is_newer("1.2.0", "1.10.0"))
+        self.assertFalse(M.is_newer("", "1.0.0"))
+        self.assertFalse(M.is_newer("garbage", "1.0.0"))
+
+    def test_parse_release_picks_platform_download(self):
+        for plat, url in (("windows", "W"), ("macos", "M"), ("linux", "L")):
+            r = M.parse_release(self.REL, plat)
+            self.assertEqual((r["version"], r["download"]), ("1.12.0", url))
+        self.assertEqual(M.parse_release(self.REL, "linux")["notes"], "- Something new")
+
+    def test_parse_release_rejects(self):
+        self.assertIsNone(M.parse_release(dict(self.REL, draft=True)))
+        self.assertIsNone(M.parse_release(dict(self.REL, prerelease=True)))
+        self.assertIsNone(M.parse_release(dict(self.REL, tag_name="nightly")))
+        self.assertIsNone(M.parse_release([]))
+        r = M.parse_release(dict(self.REL, assets=[]), "windows")
+        self.assertIsNone(r["download"])   # falls back to the release page
+        self.assertTrue(r["page"].startswith("https://"))
+
+
 if __name__ == "__main__":
     unittest.main()
