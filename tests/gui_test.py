@@ -13,6 +13,7 @@ import tempfile
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
 TMP = tempfile.mkdtemp(prefix="mdview-gui-test-")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "cfg")   # zoom/theme files stay out of the real config
+os.environ["MDVIEW_NO_UPDATE_CHECK"] = "1"   # no GitHub requests from tests
 loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
 spec = importlib.util.spec_from_loader("mdview_app", loader); M = importlib.util.module_from_spec(spec); loader.exec_module(M)
 D = os.path.join(TMP, "docs"); os.makedirs(D, exist_ok=True)
@@ -236,6 +237,14 @@ def fake_main():
         pump(0.5)
     try:
         main_test(w)
+        # a newer GitHub release shows the update button (when the repo itself has no newer code)
+        w.repo_update = False
+        w.on_release({"version": "99.0.0", "notes": "", "page": "https://example.invalid", "download": None})
+        check(w.update_btn.get_visible() and w.update_btn.get_label() == "⬆ Update to 99.0.0", "GitHub release shows the update button")
+        w.release = None
+        w.on_release({"version": M.VERSION, "notes": "", "page": "", "download": None})
+        w.sync_update_btn()
+        check(not w.update_btn.get_visible(), "same version: no update button")
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

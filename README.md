@@ -1,6 +1,7 @@
 # mdview
 
-A small Markdown-only viewer and editor for Debian, built with GTK 3 and WebKitGTK.
+A small Markdown-only viewer and editor for Linux, Windows and macOS. On Linux it uses GTK 3 and WebKitGTK; on
+Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + QtWebEngine).
 
 ## Features
 
@@ -26,17 +27,43 @@ A small Markdown-only viewer and editor for Debian, built with GTK 3 and WebKitG
   scroll sync keep working
 - Regular-expression find (in the editor and the preview) and replace, with `\1` / `\g<name>` group references
 - Copy button on every code block (appears on hover)
-- Update notice: when your mdview repo changes, an **Update available** button appears; click it to restart on the new
-  version with your tabs reopened. Nothing updates by itself (see [Updating without reinstalling](#updating-without-reinstalling))
+- Update notice: when a new version is released on GitHub, an **⬆ Update to x.y.z** button appears (Windows, macOS
+  and Linux; see [Update notifications](#update-notifications)). On Linux, running from a clone also offers
+  **Update available** whenever your repo changes, and restarts on the new code with your tabs reopened
+  (see [Updating without reinstalling](#updating-without-reinstalling-linux-from-a-clone))
 
 ## Install
 
-Download the `.deb` from the Releases page, then:
+Download from the [latest release](https://github.com/NarckI/mdview/releases/latest):
 
-```bash
-sudo apt install ./mdview_<version>_all.deb
-xdg-mime default mdview.desktop text/markdown   # optional: make it the default for .md files
-```
+- **Windows:** `mdview-<version>-windows-setup.exe`. Run it; it installs for your user without admin rights and can
+  make mdview the app for `.md` files. Windows SmartScreen may warn because the installer is not code-signed: click
+  **More info → Run anyway**.
+- **macOS (Apple silicon):** `mdview-<version>-macos.dmg`. Open it and drag mdview to Applications. The app is not
+  notarized, so the first time right-click it and choose **Open** (or run
+  `xattr -dr com.apple.quarantine /Applications/mdview.app`).
+- **Debian / Ubuntu:**
+
+  ```bash
+  sudo apt install ./mdview_<version>_all.deb
+  xdg-mime default mdview.desktop text/markdown   # optional: make it the default for .md files
+  ```
+
+## Update notifications
+
+mdview checks the GitHub releases when it starts and every 6 hours. When there is a newer version, the toolbar shows
+**⬆ Update to x.y.z**; click it to see what changed and download the installer for your system (install it over the
+old version; your settings stay). Set `MDVIEW_NO_UPDATE_CHECK=1` to turn the check off.
+
+### Publishing a new version (maintainers)
+
+1. Bump `VERSION` at the top of `src/mdview` and `Version:` in `packaging/DEBIAN/control` (they must match).
+2. Commit and push to `main`.
+
+The [Release workflow](.github/workflows/release.yml) then tests the code, builds the Windows installer, the macOS
+disk image and the `.deb`, starts each built app once (`--smoke-test`) to check it renders, and publishes release
+`v<version>` with the commit messages as notes. Running copies of mdview pick it up at their next check. A push that
+doesn't change the version builds nothing.
 
 ## Run from source
 
@@ -48,7 +75,18 @@ python3 src/mdview path/to/file.md
 
 On older Debian releases use `gir1.2-webkit2-4.0` instead of `gir1.2-webkit2-4.1`.
 
-## Updating without reinstalling
+On Windows or macOS (or for the Qt version on Linux):
+
+```bash
+pip install PySide6 markdown pygments
+python3 src/mdview path/to/file.md            # Windows/macOS use Qt automatically
+python3 src/mdview --qt path/to/file.md       # force the Qt version on Linux (or MDVIEW_UI=qt)
+```
+
+On macOS the Qt version uses Cmd for the shortcuts below. Ctrl+Tab stays Ctrl+Tab, Back/Forward are Cmd+[ / Cmd+],
+Replace is Cmd+Option+F, and Alt+1..9 becomes Cmd+1..9.
+
+## Updating without reinstalling (Linux, from a clone)
 
 Tell mdview where your clone lives (once):
 
@@ -68,6 +106,8 @@ running `python3 src/mdview` from the clone is watched automatically.
 ```bash
 python3 -m unittest discover tests     # scanning, chunking, colouring, regex translation, undo
 python3 tests/gui_test.py              # drives the real window off screen (needs an X11 display)
+QT_QPA_PLATFORM=offscreen python3 tests/qt_gui_test.py   # the same for the Qt (Windows/macOS) version
+python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window, exit code 0 = OK
 ```
 
 ## Build the .deb

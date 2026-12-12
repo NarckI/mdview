@@ -1,0 +1,157 @@
+# Builds mdview for Windows, macOS and Linux and publishes a GitHub release whenever a push to main
+# carries a version (VERSION in src/mdview) that has no release yet. Running copies of mdview check
+# the latest release and show an "Update to x.y.z" button.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' src/mdview)
+          deb=$(sed -n 's/^Version: //p' packaging/DEBIAN/control)
+          if [ -z "$ver" ] || [ "$ver" != "$deb" ]; then
+            echo "::error::VERSION in src/mdview ($ver) must match packaging/DEBIAN/control ($deb)"; exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if gh release view "v$ver" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"; echo "v$ver is already released: nothing to build"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"; echo "v$ver is new: building"
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: |
+          pip install markdown pygments
+          python -m unittest discover tests
+
+  windows:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "pyside6>=6.8" markdown pygments pyinstaller pillow
+      - name: Build the app
+        shell: bash
+        run: |
+          mkdir -p build && cp src/mdview build/mdview.py
+          pyinstaller --noconfirm --windowed --name mdview --icon packaging/mdview.png \
+            --add-data "packaging/mdview.png:." --collect-submodules markdown \
+            --exclude-module gi --exclude-module tkinter build/mdview.py
+          python packaging/prune_bundle.py dist/mdview
+      - name: Smoke test (renders a page in the built app)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_CHROMIUM_FLAGS: --disable-gpu
+          MDVIEW_NO_UPDATE_CHECK: "1"
+        run: |
+          $p = Start-Process -FilePath dist\mdview\mdview.exe -ArgumentList "--smoke-test" -Wait -PassThru
+          Get-ChildItem $env:TEMP -Filter "mdview-smoke-*" | ForEach-Object { Get-Content "$($_.FullName)\result.txt" -ErrorAction SilentlyContinue }
+          if ($p.ExitCode -ne 0) { Write-Error "smoke test failed ($($p.ExitCode))"; exit 1 }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc "/DMyVersion=${{ needs.check.outputs.version }}" packaging\windows\mdview.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist-installer/*.exe
+
+  macos:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "pyside6>=6.8" markdown pygments pyinstaller pillow
+      - name: Build the app
+        run: |
+          mkdir -p build && cp src/mdview build/mdview.py
+          pyinstaller --noconfirm --windowed --name mdview --icon packaging/mdview.png \
+            --add-data "packaging/mdview.png:." --collect-submodules markdown \
+            --exclude-module gi --exclude-module tkinter \
+            --osx-bundle-identifier io.github.narcki.mdview build/mdview.py
+          python packaging/prune_bundle.py dist/mdview.app
+          python packaging/macos/patch_plist.py dist/mdview.app/Contents/Info.plist "${{ needs.check.outputs.version }}"
+          codesign --force --deep --sign - dist/mdview.app
+      - name: Smoke test (renders a page in the built app)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_CHROMIUM_FLAGS: --disable-gpu
+          MDVIEW_NO_UPDATE_CHECK: "1"
+        run: dist/mdview.app/Contents/MacOS/mdview --smoke-test
+      - name: Build the disk image
+        run: |
+          mkdir -p dmg && cp -R dist/mdview.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname mdview -srcfolder dmg -ov -format UDZO "mdview-${{ needs.check.outputs.version }}-macos.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: "*.dmg"
+
+  linux:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.deb
+
+  release:
+    needs: [check, windows, macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${{ needs.check.outputs.version }}"
+          prev=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$prev" ]; then git log --no-merges --format='- %s' "$prev..HEAD" > notes.md
+          else git log -1 --format='- %s' > notes.md; fi
+          gh release create "v$ver" out/* --title "mdview $ver" --notes-file notes.md --target "$GITHUB_SHA"

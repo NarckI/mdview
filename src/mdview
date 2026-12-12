@@ -360,7 +360,23 @@ window.addEventListener('scroll', function () {
 });
 """
 
-CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "mdview", "theme")
+VERSION = "1.11.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+                     # publishes a release (.github/workflows/release.yml) and running apps offer it.
+GITHUB_REPO = "NarckI/mdview"
+RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+UPDATE_EVERY = 6 * 3600   # seconds between checks for a new release
+
+
+def config_home():
+    if sys.platform == "win32":
+        return os.environ.get("APPDATA") or os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support")
+    return os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+
+
+CONFIG = os.path.join(config_home(), "mdview", "theme")
 THEMES = ["auto", "light", "dark"]
 REPO_FILE = os.path.join(os.path.dirname(CONFIG), "repo")   # path of the checkout to watch for updates
 
@@ -380,6 +396,55 @@ def repo_source():
             if os.path.isfile(p):
                 return p
     return None
+
+
+def version_tuple(v):
+    return tuple(int(n) for n in re.findall(r"\d+", v or "")[:4])
+
+
+def is_newer(latest, current=VERSION):
+    return bool(version_tuple(latest)) and version_tuple(latest) > version_tuple(current)
+
+
+def platform_key():
+    return "windows" if sys.platform == "win32" else "macos" if sys.platform == "darwin" else "linux"
+
+
+def parse_release(data, plat=None):
+    """{'version', 'page', 'notes', 'download'} from GitHub's releases/latest JSON (download: this
+    platform's installer, or None), or None if it is not a usable release."""
+    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+        return None
+    ver = str(data.get("tag_name") or "").lstrip("vV")
+    if not version_tuple(ver):
+        return None
+    ext = {"windows": ".exe", "macos": ".dmg", "linux": ".deb"}[plat or platform_key()]
+    dl = next((a.get("browser_download_url") for a in data.get("assets") or []
+               if isinstance(a, dict) and str(a.get("name", "")).lower().endswith(ext)), None)
+    return {"version": ver, "page": data.get("html_url") or RELEASES_PAGE,
+            "notes": str(data.get("body") or "").strip(), "download": dl}
+
+
+def update_check_enabled():
+    """MDVIEW_NO_UPDATE_CHECK=1 turns the GitHub release check off."""
+    return os.environ.get("MDVIEW_NO_UPDATE_CHECK", "") in ("", "0")
+
+
+def fetch_release(timeout=15):
+    """The latest GitHub release (see parse_release). Raises OSError/ValueError on failure."""
+    import urllib.request
+    req = urllib.request.Request(RELEASE_API, headers={"Accept": "application/vnd.github+json",
+                                                       "User-Agent": "mdview/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return parse_release(json.loads(r.read().decode("utf-8")))
+
+
+def app_icon_path():
+    """mdview.png from the app bundle (PyInstaller) or the repo's packaging folder."""
+    here = getattr(sys, "_MEIPASS", None)
+    cands = [os.path.join(here, "mdview.png")] if here else []
+    cands.append(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "packaging", "mdview.png"))
+    return next((c for c in cands if os.path.isfile(c)), None)
 
 
 def file_digest(path):
@@ -1165,7 +1230,10 @@ MD_EXTS = (".md", ".markdown", ".mdown")
 
 
 def start_dir():
-    """Folder that new and relative things start in (the shell's folder)."""
+    """Folder that new and relative things start in (the shell's folder; home for the packaged
+    Windows/macOS app, which starts in its install folder)."""
+    if getattr(sys, "frozen", False):
+        return os.path.expanduser("~")
     try:
         return os.getcwd()
     except OSError:
@@ -2753,12 +2821,11 @@ def run(argv):
             hb.pack_end(self.zoom_btn)
             self.update_btn = Gtk.Button(label="⬆ Update available")
             self.update_btn.get_style_context().add_class("suggested-action")
-            self.update_btn.set_tooltip_text("mdview changed in your repo. Click to restart with the new version "
-                                             "(open tabs are reopened)")
             self.update_btn.set_no_show_all(True)
             self.update_btn.connect("clicked", lambda *a: self.apply_update())
             hb.pack_end(self.update_btn)
             self.repo_src, self.update_sig = repo_source(), None
+            self.repo_update, self.release = False, None   # newer code in the watched repo / on GitHub
 
             # one notebook page per file; the tab bar only appears once a second file is open
             self.notebook = Gtk.Notebook()
@@ -2797,6 +2864,9 @@ def run(argv):
             self.sync_theme_ui()
             self.check_update()
             GLib.timeout_add(1000, self.poll)
+            if update_check_enabled():
+                GLib.timeout_add_seconds(3, lambda: self.check_release() and False)
+                GLib.timeout_add_seconds(UPDATE_EVERY, self.check_release)
             self.connect("key-press-event", self.on_key_press)
             self.connect("key-release-event", self.on_key_release)
             self.connect("button-press-event", self.on_mouse)
@@ -3538,10 +3608,61 @@ def run(argv):
                     avail = True
                 except (SyntaxError, ValueError, OSError):
                     pass
-            self.update_btn.set_visible(avail)
+            self.repo_update = avail
+            self.sync_update_btn()
+
+        def sync_update_btn(self):
+            if self.repo_update:
+                self.update_btn.set_label("⬆ Update available")
+                self.update_btn.set_tooltip_text("mdview changed in your repo. Click to restart with the new version "
+                                                 "(open tabs are reopened)")
+            elif self.release:
+                self.update_btn.set_label("⬆ Update to " + self.release["version"])
+                self.update_btn.set_tooltip_text(f"mdview {self.release['version']} is out on GitHub "
+                                                 f"(you have {VERSION}). Click for details.")
+            self.update_btn.set_visible(bool(self.repo_update or self.release))
+
+        def check_release(self):
+            """Ask GitHub for the latest release in a worker thread; returns True to keep the timer."""
+            def work():
+                try:
+                    rel = fetch_release()
+                except Exception:
+                    rel = None
+                GLib.idle_add(self.on_release, rel)
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        def on_release(self, rel):
+            if rel and is_newer(rel["version"]):
+                self.release = rel
+                self.sync_update_btn()
+            return False
+
+        def show_release(self):
+            rel = self.release
+            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                    text=f"mdview {rel['version']} is available. You have {VERSION}.")
+            notes = rel["notes"]
+            dlg.format_secondary_text((notes[:900] + ("..." if len(notes) > 900 else "")) if notes else
+                                      "Download the new version and install it over this one.")
+            dlg.add_buttons("Later", Gtk.ResponseType.CANCEL, "Release page", Gtk.ResponseType.HELP,
+                            "Download", Gtk.ResponseType.OK)
+            dlg.set_default_response(Gtk.ResponseType.OK)
+            r = dlg.run()
+            dlg.destroy()
+            if r == Gtk.ResponseType.OK:
+                Gio.AppInfo.launch_default_for_uri(rel["download"] or rel["page"], None)
+            elif r == Gtk.ResponseType.HELP:
+                Gio.AppInfo.launch_default_for_uri(rel["page"], None)
 
         def apply_update(self):
-            """Restart on the repo's version, reopening the current tabs. Nothing happens automatically."""
+            """Restart on the repo's version, reopening the current tabs (or, with no newer repo code,
+            offer the newer GitHub release). Nothing happens automatically."""
+            if not self.repo_update:
+                if self.release:
+                    self.show_release()
+                return
             src = self.repo_src
             if not src or not self.confirm_all():
                 return
@@ -3603,15 +3724,1740 @@ def run(argv):
     Gtk.main()
 
 
+def run_qt(argv):
+    """The same app on Qt (PySide6 + QtWebEngine): used on Windows and macOS, where GTK's WebKit is not
+    available, and on Linux with --qt. Everything below the window (rendering, scroll-sync tree, find,
+    conversion) is shared with the GTK version above."""
+    from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl, Signal, Slot
+    from PySide6.QtGui import (QColor, QDesktopServices, QFontDatabase, QGuiApplication, QIcon, QKeySequence,
+                               QPalette, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+                               QTextDocument, QTextOption)
+    from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+                                   QMainWindow, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
+                                   QPushButton, QSizePolicy, QSplitter, QStyleFactory, QTabBar, QTabWidget, QTextEdit,
+                                   QToolBar, QVBoxLayout, QWidget)
+
+    MAC = sys.platform == "darwin"
+    LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
+    # JS posts to window.webkit.messageHandlers.* (the GTK API). Here that object is a shim that
+    # writes "__mdview__:<name>:<data>" to the console, which Page.javaScriptConsoleMessage reads.
+    TAG = "__mdview__:"
+    BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
+              " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find')}}; })();")
+    ASTRAL = re.compile("[\U00010000-\U0010ffff]")
+    HTML_LIMIT = 1800000   # setHtml() refuses pages over 2 MB: bigger ones get their body by script
+
+    class OffMap:
+        """Python string offsets <-> Qt (UTF-16) positions, which differ after emoji and other
+        characters outside the Basic Multilingual Plane."""
+
+        def __init__(self, text):
+            self.ast = [m.start() for m in ASTRAL.finditer(text)]
+            self.u16 = [p + i for i, p in enumerate(self.ast)]
+
+        def to16(self, o):
+            return o + bisect.bisect_left(self.ast, o) if self.ast else o
+
+        def from16(self, u):
+            return u - bisect.bisect_left(self.u16, u) if self.ast else u
+
+    def spans_by_line(text, spans, base_off, base_line):
+        """Colour spans (name, a, b) over `text` (which starts at offset base_off, line base_line)
+        -> {line: [(start, end, name)]} in UTF-16 columns, split at line ends."""
+        starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        ends = [s - 1 for s in starts[1:]] + [len(text)]
+        out = {}
+        for name, a, b in spans:
+            a, b = a - base_off, b - base_off
+            if b <= a:
+                continue
+            la = bisect.bisect_right(starts, a) - 1
+            lb = bisect.bisect_right(starts, b - 1) - 1
+            for ln in range(max(la, 0), lb + 1):
+                s, e = max(a, starts[ln]) - starts[ln], min(b, ends[ln]) - starts[ln]
+                if e > s:
+                    out.setdefault(ln, []).append((s, e, name))
+        res = {}
+        for ln, lst in out.items():
+            line = text[starts[ln]:ends[ln]]
+            if ASTRAL.search(line):
+                om = OffMap(line)
+                lst = [(om.to16(s), om.to16(e), n) for s, e, n in lst]
+            res[base_line + ln] = lst
+        return res
+
+    class Relay(QObject):
+        """Runs a function on the GUI thread (worker threads hand their results over with it)."""
+        call = Signal(object)
+
+        def __init__(self):
+            super().__init__()
+            self.call.connect(self.run, Qt.ConnectionType.QueuedConnection)
+
+        @Slot(object)
+        def run(self, fn):
+            fn()
+
+    class Highlighter(QSyntaxHighlighter):
+        """Applies the colour spans Doc.run_highlight worked out (Doc.hl_lines), merging overlapping
+        ones the way GTK tags combine: later names in SYN_TAGS win."""
+
+        def __init__(self, owner):
+            super().__init__(None)
+            self.owner = owner
+            self.cache = {}
+
+        def merged(self, names):
+            fmt = self.cache.get(names)
+            if fmt is None:
+                fmt = QTextCharFormat()
+                for n in SYN_TAGS:
+                    if n in names:
+                        fmt.merge(self.owner.formats[n])
+                self.cache[names] = fmt
+            return fmt
+
+        def highlightBlock(self, text):
+            spans = self.owner.hl_lines.get(self.currentBlock().blockNumber())
+            if not spans:
+                return
+            if len(spans) == 1:
+                s, e, n = spans[0]
+                self.setFormat(s, e - s, self.owner.formats[n])
+                return
+            pts = sorted({p for s, e, _ in spans for p in (s, e)})
+            for x, y in zip(pts, pts[1:]):
+                names = frozenset(n for s, e, n in spans if s <= x and e >= y)
+                if names:
+                    self.setFormat(x, y - x, self.merged(names))
+
+    class Editor(QPlainTextEdit):
+        def __init__(self, win):
+            super().__init__()
+            self.win = win
+            self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+            self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+            self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+
+        def wheelEvent(self, ev):   # Ctrl+scroll zooms
+            if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.win.on_wheel_zoom(ev.angleDelta().y())
+                ev.accept()
+                return
+            super().wheelEvent(ev)
+
+        def mousePressEvent(self, ev):
+            if self.win.mouse_nav(ev.button()):
+                return
+            super().mousePressEvent(ev)
+
+    class ViewInput(QObject):
+        """Ctrl+scroll and the mouse's back/forward buttons over the preview. Installed on each web
+        view's input widget only (an application-wide Python event filter can crash PySide)."""
+
+        def __init__(self, win):
+            super().__init__(win)
+            self.win = win
+
+        def eventFilter(self, obj, ev):
+            t = ev.type()
+            if t == QEvent.Type.Wheel and ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.win.on_wheel_zoom(ev.angleDelta().y())
+                return True
+            if t == QEvent.Type.MouseButtonPress and self.win.mouse_nav(ev.button()):
+                return True
+            return False
+
+    class TabBar(QTabBar):
+        def tabSizeHint(self, i):   # long file names are elided rather than widening the tab
+            sz = super().tabSizeHint(i)
+            sz.setWidth(min(sz.width(), 240))
+            return sz
+
+    class Page(QWebEnginePage):
+        def __init__(self, doc, parent):
+            super().__init__(parent)
+            self.doc = doc
+
+        def javaScriptConsoleMessage(self, level, msg, line, source):
+            if msg.startswith(TAG):
+                name, _, data = msg[len(TAG):].partition(":")
+                self.doc.on_message(name, data)
+
+        def acceptNavigationRequest(self, url, ntype, main):
+            if not main:
+                return True
+            return self.doc.on_navigate(url, ntype == QWebEnginePage.NavigationType.NavigationTypeLinkClicked, False)
+
+        def createWindow(self, wtype):   # Ctrl+click, middle-click, target=_blank: a new tab
+            return LinkCatcher(self.doc)
+
+    class LinkCatcher(QWebEnginePage):
+        """A page that only exists to learn which link should open in a new tab."""
+
+        def __init__(self, doc):
+            super().__init__(doc.view)
+            self.doc = doc
+
+        def acceptNavigationRequest(self, url, ntype, main):
+            self.doc.on_navigate(url, True, True)
+            self.deleteLater()
+            return False
+
+    class Doc:
+        """One open file: its editor, live preview, undo history and scroll-sync state."""
+
+        def __init__(self, win):
+            self.win = win
+            self.path, self.mtime = None, 0
+            self.loading = self.closed = False
+            self.lock, self.lock_until = None, 0.0
+            self.large, self.ready, self.text_cache = False, True, ""   # large-file mode: buffer loads on demand
+            self.render_gen, self.shell_ready, self.queue = 0, False, []
+            self.chunks, self.refs = [], ""   # large files: the chunks on screen (see update_large)
+            self.streaming = self.stale = False
+            self.fences = self.fence_ends = self.line_starts = None   # caches for windowed colouring
+            self.shown = None                 # the path whose page the preview holds
+            self.saved = {}                   # path -> (QTextDocument with its undo history, text) of files left by a link
+            self.back, self.fwd = [], []      # files visited before / after this one in this tab
+            self.untitled = "untitled"
+            self.pending_text = None          # body to put in by script once a page over HTML_LIMIT has loaded
+            self.hl_lines, self.formats, self.hl_blocks = {}, {}, 1
+            self.match_spans, self.cur_span = [], None   # find matches in the editor (UTF-16)
+
+            self.editor = Editor(win)
+            self.proxy = None   # the web view's input widget, once it exists (see watch_input)
+            self.editor_pt = self.editor.font().pointSizeF()
+            if not 6 <= self.editor_pt <= 30:
+                self.editor_pt = 11.0
+            self.highlighter = Highlighter(self)
+            self.set_document(self.make_document())
+            self.apply_palette(win.is_dark())
+            self.editor.verticalScrollBar().valueChanged.connect(self.on_editor_scroll)
+            self.editor.hide()
+
+            self.view = QWebEngineView()
+            self.page = Page(self, self.view)
+            s = self.page.settings()
+            s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+            s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            script = QWebEngineScript()
+            script.setName("mdview-bridge")
+            script.setSourceCode(BRIDGE)
+            script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+            script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            script.setRunsOnSubFrames(False)
+            self.page.scripts().insert(script)
+            self.view.setPage(self.page)
+            self.page.loadFinished.connect(self.on_load_finished)
+            self.page.setBackgroundColor(QColor("#0d1117" if win.is_dark() else "#ffffff"))
+
+            self.splitter = QSplitter(Qt.Orientation.Horizontal)
+            self.splitter.addWidget(self.editor)
+            self.splitter.addWidget(self.view)
+            self.splitter.setStretchFactor(0, 1)
+            self.splitter.setStretchFactor(1, 1)
+
+            self.preview_timer = QTimer(self.splitter, singleShot=True)
+            self.preview_timer.timeout.connect(self.on_preview_timer)
+            self.hl_timer = QTimer(self.splitter, singleShot=True)
+            self.hl_timer.timeout.connect(self.run_highlight)
+            self.apply_zoom()
+
+        # ---------- documents (each keeps its own undo history) ----------
+        def make_document(self):
+            doc = QTextDocument(self.editor)
+            doc.setDocumentLayout(QPlainTextDocumentLayout(doc))
+            doc.setDocumentMargin(10)
+            doc.contentsChange.connect(lambda pos, rem, add, doc=doc: self.on_changed(doc, pos, rem, add))
+            doc.modificationChanged.connect(lambda *a, doc=doc: doc is self.editor.document() and self.update_label())
+            return doc
+
+        def set_document(self, doc):
+            self.hl_lines, self.hl_blocks = {}, doc.blockCount()
+            self.match_spans, self.cur_span = [], None
+            self.editor.setDocument(doc)
+            self.highlighter.setDocument(doc)
+            self.editor.setExtraSelections([])
+            self.apply_zoom()
+
+        def text(self):
+            # toPlainText() would turn no-break spaces into plain ones
+            return self.editor.document().toRawText().replace(" ", "\n")
+
+        def set_text(self, text):
+            """Replace the editor's text without undo history (a file just loaded)."""
+            self.loading = True
+            self.editor.setPlainText(text)
+            self.loading = False
+            self.editor.document().setModified(False)
+            self.hl_lines, self.hl_blocks = {}, self.editor.document().blockCount()
+            self.fences = self.line_starts = None
+
+        @property
+        def dirty(self):
+            return self.ready and self.editor.document().isModified()
+
+        def editing(self):
+            return not self.editor.isHidden()
+
+        def apply_zoom(self):
+            z = self.win.zoom
+            if hasattr(self, "view"):
+                self.view.setZoomFactor(z)
+            f = self.editor.font()
+            f.setPointSizeF(self.editor_pt * z)
+            self.editor.setFont(f)
+            self.editor.document().setDefaultFont(f)
+
+        def title(self):
+            return os.path.basename(self.path) if self.path else self.untitled
+
+        def base_url(self):
+            if self.path:
+                return QUrl.fromLocalFile(self.path)
+            return QUrl.fromLocalFile(os.path.join(start_dir(), ""))
+
+        def load_html(self, text, title):
+            """Show `text` rendered as a whole page."""
+            html = render(text, title, self.win.page_theme())
+            self.pending_text = None
+            if len(html) > HTML_LIMIT:
+                self.pending_text = text
+                html = render("", title, self.win.page_theme())
+            self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
+            self.view.setHtml(html, self.base_url())
+
+        def new_blank(self, path=None):
+            self.path = os.path.abspath(path) if path else None
+            self.mtime = 0
+            self.large, self.ready, self.text_cache = False, True, ""
+            self.set_text("")
+            self.update_label()
+            self.shown = self.path
+            self.load_html("", self.title())
+
+        def js(self, code):
+            self.page.runJavaScript(code)
+
+        def dispose(self):
+            self.closed = True   # documents still signal while they are torn down
+            self.preview_timer.stop()
+            self.hl_timer.stop()
+            self.render_gen += 1   # stops a background render of a large file
+
+        # ---------- editor colouring ----------
+        def apply_palette(self, dark):
+            self.formats = {}
+            for name in SYN_TAGS:
+                f = QTextCharFormat()
+                if name in PALETTE[dark]:
+                    f.setForeground(QColor(PALETTE[dark][name]))
+                if name in ("md-h", "md-marker", "md-bold"):
+                    f.setFontWeight(700)
+                if name == "md-italic":
+                    f.setFontItalic(True)
+                self.formats[name] = f
+            self.highlighter.cache = {}
+            self.highlighter.rehighlight()
+
+        def apply_hl(self, new, lo, hi):
+            """Store the spans for lines lo..hi-1 and recolour only the lines that changed."""
+            doc = self.editor.document()
+            hi = min(hi, doc.blockCount())
+            for k in [k for k in self.hl_lines if k >= doc.blockCount()]:
+                del self.hl_lines[k]
+            for ln in range(lo, hi):
+                spans = new.get(ln)
+                if spans != self.hl_lines.get(ln):
+                    if spans:
+                        self.hl_lines[ln] = spans
+                    else:
+                        self.hl_lines.pop(ln, None)
+                    self.highlighter.rehighlightBlock(doc.findBlockByNumber(ln))
+
+        def run_highlight(self):
+            if not self.ready:
+                return
+            text = self.text()
+            if len(text) > HL_MAX_CHARS:
+                return self.highlight_window(text)
+            self.apply_hl(spans_by_line(text, md_spans(text)[:30000], 0, 0), 0, self.editor.document().blockCount())
+
+        def highlight_window(self, text=None):
+            """Long documents: colour only the lines around the visible part (again on scroll)."""
+            doc, ed = self.editor.document(), self.editor
+            if self.fences is None or self.line_starts is None:
+                text = text if text is not None else self.text()
+                self.fences = fence_ranges(text)
+                self.fence_ends = [e for _, e in self.fences]
+                self.line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+            top = ed.firstVisibleBlock().blockNumber()
+            bot = ed.cursorForPosition(QPoint(0, max(0, ed.viewport().height() - 1))).blockNumber()
+            a = max(0, top - HL_MARGIN_LINES)
+            b = min(doc.blockCount() - 1, bot + HL_MARGIN_LINES)
+            lines, blk = [], doc.findBlockByNumber(a)
+            while blk.isValid() and blk.blockNumber() <= b:
+                lines.append(blk.text())
+                blk = blk.next()
+            wtext = "\n".join(lines)
+            ws = self.line_starts[a] if a < len(self.line_starts) else 0
+            spans = window_spans(wtext, ws, self.fences, self.fence_ends)[:30000]
+            self.apply_hl(spans_by_line(wtext, spans, ws, a), a, b + 1)
+
+        def schedule_highlight(self, ms):
+            self.hl_timer.start(ms)
+
+        # ---------- editing ----------
+        def on_changed(self, doc, pos, removed, added):
+            if self.closed or doc is not self.editor.document():
+                return
+            self.fences = self.line_starts = None
+            n = doc.blockCount()
+            if n != self.hl_blocks:   # lines were added or removed: move the stored colours with them
+                line, delta = doc.findBlock(pos).blockNumber(), n - self.hl_blocks
+                self.hl_lines = {(k if k <= line else k + delta): v for k, v in self.hl_lines.items()
+                                 if k <= line or k + delta > line}
+                self.hl_blocks = n
+            if self.loading:
+                return
+            self.update_label()
+            self.win.on_doc_edited(self)
+            self.preview_timer.start(400 if self.large else 250)
+            self.schedule_highlight(150)
+
+        def on_preview_timer(self):
+            if self.large:
+                self.update_large()
+            else:
+                self.live_preview()
+
+        def live_preview(self, text=None):  # swap the rendered body in place so scroll position is kept
+            self.preview_timer.stop()
+            text = self.text() if text is None else text
+            self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
+                    % (json.dumps(render_body(text)), tag_call(text)))
+
+        def replace_text(self, text):
+            """Change the editor's text to `text` as one undoable step (a reload from disk), touching
+            only the part that differs so the cursor and scroll position stay put."""
+            old = self.text()
+            if old == text:
+                return
+            off, removed, inserted = text_change(old, text)
+            om = OffMap(old)
+            c = QTextCursor(self.editor.document())
+            self.loading = True
+            try:
+                c.beginEditBlock()
+                c.setPosition(om.to16(off))
+                c.setPosition(om.to16(off + len(removed)), QTextCursor.MoveMode.KeepAnchor)
+                c.insertText(inserted)
+                c.endEditBlock()
+            finally:
+                self.loading = False
+
+        def update_label(self):
+            self.win.refresh_tab(self)
+
+        def save(self):
+            if not self.ready:
+                return
+            first = not self.path   # untitled: ask for a name
+            if first:
+                dest = self.win.ask_save_name(self)
+                if not dest:
+                    return
+                self.path = dest
+            text = self.text()
+            try:
+                with open(self.path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                self.mtime = os.path.getmtime(self.path)
+            except OSError as e:
+                if first:
+                    self.path = None
+                self.win.message(f"Could not save: {e}")
+                return
+            self.editor.document().setModified(False)
+            self.update_label()
+            if first:   # it has a folder now, so relative links and images must resolve against it
+                self.shown = self.path
+                self.load_html(text, self.title())
+            if self.large and self.preview_timer.isActive():   # bring the preview up to date now
+                self.preview_timer.stop()
+                self.update_large()
+
+        # ---------- loading ----------
+        def load(self, path):
+            path = os.path.abspath(path)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                mtime = os.path.getmtime(path)
+            except OSError as e:
+                text, mtime = f"# Cannot open file\n\n{e}", 0
+            self.preview_timer.stop()
+            self.hl_timer.stop()
+            self.mtime = mtime
+            if path == self.path and self.shown == path:
+                return self.reload(text)
+            self.path = path
+            self.shown = path
+            self.large = len(text) > LARGE_CHARS
+            saved = self.saved.pop(path, None)
+            if self.large:   # keep the text aside; the editor only gets it if Edit is switched on
+                self.set_text("")
+                self.text_cache, self.ready = text, False
+                self.update_label()
+                self.start_render(text)
+                if self.editing():
+                    self.ensure_buffer()
+                return
+            self.text_cache, self.ready = "", True
+            if saved:   # back to a file visited earlier in this tab: its undo history comes back too
+                self.set_document(saved[0])
+                self.replace_text(text)
+                self.editor.document().setModified(False)
+                self.editor.ensureCursorVisible()
+            else:
+                self.set_text(text)
+            self.update_label()
+            self.load_html(text, os.path.basename(path))
+            self.run_highlight()
+
+        def reload(self, text):
+            """The file on screen changed on disk (or Ctrl+R): update the editor as one undoable
+            step, so Ctrl+Z brings the previous text back, and the preview in place."""
+            large = len(text) > LARGE_CHARS
+            if self.ready:
+                self.replace_text(text)
+                self.editor.document().setModified(False)
+            else:
+                self.text_cache = text
+            self.update_label()
+            self.win.on_doc_edited(self)
+            if large != self.large:   # crossed the large-file threshold: lay the page out afresh
+                self.large = large
+                if large:
+                    self.start_render(text)
+                else:
+                    if not self.ready:
+                        self.ensure_buffer()
+                    self.load_html(text, self.title())
+            elif large:
+                self.update_large()
+            else:
+                self.live_preview(text)
+            if self.ready:
+                self.run_highlight()
+
+        def stash(self):
+            """Keep this file's undo history while a link takes the tab elsewhere (see load)."""
+            doc = self.editor.document()
+            if self.path and self.ready and not self.large and (doc.isUndoAvailable() or doc.isRedoAvailable()):
+                self.saved.pop(self.path, None)
+                self.saved[self.path] = (doc, self.text())
+                while len(self.saved) > 20:
+                    old = self.saved.pop(next(iter(self.saved)))[0]
+                    old.deleteLater()
+                self.set_document(self.make_document())
+
+        def ensure_buffer(self):
+            """Large files: put the text into the editor the first time it is needed."""
+            if self.ready:
+                return
+            text = self.text_cache
+            self.ready, self.text_cache = True, ""
+            self.set_text(text)
+            self.update_label()
+            self.schedule_highlight(100)   # once the editor is laid out, so the visible lines are known
+
+        # ---------- large files: rendered in chunks, updated piece by piece ----------
+        @staticmethod
+        def render_chunk(chunk, refs, line):
+            try:
+                body = render_body(chunk + "\n\n" + refs if refs else chunk)
+            except Exception as e:   # keep going rather than leave the page half empty
+                body = "<pre>%s</pre>" % htmlmod.escape(str(e))
+            return [body, scan_tree(chunk)[0], line]
+
+        def start_render(self, text):
+            """Render in a worker thread, one chunk at a time, so the window stays usable."""
+            self.render_gen += 1
+            gen = self.render_gen
+            self.shell_ready, self.queue = False, []
+            self.chunks, self.refs = [], doc_refs(text)
+            self.streaming, self.stale = True, False
+            self.pending_text = None
+            self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme()), self.base_url())
+            chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
+
+            def work():
+                line = 0
+                for i, chunk in enumerate(chunks, 1):
+                    if gen != self.render_gen:
+                        return
+                    item = self.render_chunk(chunk, refs, line)
+                    RELAY.call.emit(lambda a=(gen, chunk, item, i, len(chunks), total): self.on_chunk(*a))
+                    line += chunk.count("\n") + 1
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_chunk(self, gen, chunk, item, i, n, total):
+            if gen == self.render_gen:
+                self.queue.append((chunk, item, i, n, total))
+                self.flush_chunks()
+
+        def flush_chunks(self):
+            if not self.shell_ready:
+                return
+            for chunk, item, i, n, total in self.queue:
+                msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
+                self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(msg)))
+                self.chunks.append(chunk)
+                if i == n:
+                    self.streaming = False
+                    if self.stale:   # edited while the first render was still running
+                        self.stale = False
+                        self.update_large()
+            self.queue = []
+
+        def update_large(self):
+            """Live preview for large files: render again only the chunks the edits touched."""
+            self.preview_timer.stop()
+            if self.streaming or not self.shell_ready:
+                self.stale = True
+                return
+            text = self.text() if self.ready else self.text_cache
+            old, refs = self.chunks, self.refs
+            p, q, mid = chunk_diff(old, text)
+            if doc_refs("\n".join(old[p:len(old) - q])) != doc_refs("\n".join(mid)):
+                refs = doc_refs(text)
+                p, q, mid = 0, 0, split_chunks(text)
+            dele = len(old) - p - q
+            if not dele and not mid:
+                return
+            final = old[:p] + mid + old[len(old) - q:]
+            starts, line = [], 0
+            for chunk in final:
+                starts.append(line)
+                line += chunk.count("\n") + 1
+            self.render_gen += 1
+            gen = self.render_gen
+            if len(mid) > 2:
+                self.js("mdStatus('Updating preview...')")
+
+            def work():
+                items = []
+                for k, chunk in enumerate(mid):
+                    if gen != self.render_gen:
+                        return
+                    items.append(self.render_chunk(chunk, refs, starts[p + k]))
+                RELAY.call.emit(lambda: self.apply_large(gen, p, dele, items, starts, line, final, refs))
+            threading.Thread(target=work, daemon=True).start()
+
+        def apply_large(self, gen, at, dele, items, starts, total, final, refs):
+            if gen == self.render_gen:
+                self.js("mdSplice(%d,%d,%s,%s,%d,'')" % (at, dele, json.dumps(items), json.dumps(starts), total))
+                self.chunks, self.refs = final, refs
+
+        def watch_input(self):
+            fp = self.view.focusProxy()
+            if fp is not None and fp is not self.proxy:
+                fp.installEventFilter(self.win.view_input)
+                self.proxy = fp
+
+        def on_load_finished(self, ok):
+            self.watch_input()
+            if not ok:
+                return
+            if self.pending_text is not None:
+                text, self.pending_text = self.pending_text, None
+                self.live_preview(text)
+            if self.large and not self.shell_ready:
+                self.shell_ready = True
+                self.flush_chunks()
+
+        def navigate(self, path):
+            """Follow a link inside this tab, remembering where we came from."""
+            if not self.win.confirm_discard(self):
+                return
+            if self.path:
+                self.back.append(self.path)
+            self.fwd = []
+            self.stash()
+            self.load(path)
+            self.win.update_nav()
+
+        def go(self, back):
+            """Back / forward through the files visited in this tab."""
+            stack, other = (self.back, self.fwd) if back else (self.fwd, self.back)
+            if not stack or not self.win.confirm_discard(self):
+                return
+            other.append(self.path)
+            self.stash()
+            self.load(stack.pop())
+            self.win.update_nav()
+
+        def on_navigate(self, url, clicked, newtab):
+            """Links: Markdown files open in mdview, anything else in the default app."""
+            if url.scheme() in ("data", "about"):
+                return True
+            if not clicked:   # our own setHtml() loads come as data: URLs; stop anything else
+                return False
+            if url.isLocalFile():
+                p = url.toLocalFile()
+                if p.lower().endswith((".md", ".markdown")):
+                    if newtab or not self.path:
+                        QTimer.singleShot(0, lambda: self.win.open_path(p))
+                    else:
+                        QTimer.singleShot(0, lambda: self.navigate(p))
+                    return False
+            QDesktopServices.openUrl(url)
+            return False
+
+        # ---------- synchronized scrolling (line based, see mdTag/mdScroll in JS) ----------
+        def locked(self, who):  # ignore the echo of a scroll we just caused ourselves
+            return self.lock == who and time.monotonic() < self.lock_until
+
+        def top_line(self):
+            ed = self.editor
+            b = ed.firstVisibleBlock()
+            g = ed.blockBoundingGeometry(b).translated(ed.contentOffset())
+            frac = min(1.0, max(0.0, -g.top() / g.height())) if g.height() > 0 else 0.0
+            return b.blockNumber() + frac
+
+        def on_editor_scroll(self, value):
+            if self.ready and not self.hl_timer.isActive() and self.editor.document().characterCount() > HL_MAX_CHARS:
+                self.hl_timer.start(60)   # colour what scrolls into view
+            if not self.editing() or self.locked("preview"):
+                return
+            self.lock, self.lock_until = "editor", time.monotonic() + 0.25
+            sb = self.editor.verticalScrollBar()
+            ratio = min(1.0, max(0.0, sb.value() / sb.maximum())) if sb.maximum() > 0 else 0.0
+            self.js("mdScroll(%f,%f)" % (self.top_line(), ratio))
+
+        def on_message(self, name, data):
+            if name == "copy":   # copy button on a code block
+                QGuiApplication.clipboard().setText(data)
+            elif name == "find":
+                try:
+                    self.win.on_preview_find(self, json.loads(data))
+                except ValueError:
+                    pass
+            elif name == "scroll":
+                self.on_preview_scroll(data)
+
+        def on_preview_scroll(self, data):
+            if not self.editing() or self.locked("editor"):
+                return
+            try:
+                data = json.loads(data)
+                ratio = min(1.0, max(0.0, float(data.get("ratio", 0))))
+                line = max(0.0, float(data.get("line", 0)))
+            except (ValueError, TypeError, AttributeError):
+                return
+            sb = self.editor.verticalScrollBar()
+            rng = sb.maximum()
+            if rng <= 0:
+                return
+            y = ratio * rng
+            if data.get("ok"):
+                doc = self.editor.document()
+                ln = int(line)
+                last = doc.blockCount() - 1
+                frac = line - ln if ln <= last else 0.0
+                b = doc.findBlockByNumber(min(ln, last))
+                ly, lh = b.firstLineNumber(), max(1, b.lineCount())
+                w = max(0.0, min(1.0, (ratio - 0.9) * 10 + 1e-9))   # glide to the true end of the editor
+                y = (ly + frac * lh) * (1 - w) + y * w
+            self.lock, self.lock_until = "preview", time.monotonic() + 0.25
+            sb.setValue(int(round(max(0.0, min(rng, y)))))
+
+        # ---------- find matches in the editor ----------
+        def refresh_selections(self):
+            sels = []
+            doc = self.editor.document()
+            for (a, b), cur in [(s, False) for s in self.match_spans] + ([(self.cur_span, True)] if self.cur_span else []):
+                sel = QTextEdit.ExtraSelection()
+                c = QTextCursor(doc)
+                c.setPosition(min(a, doc.characterCount() - 1))
+                c.setPosition(min(b, doc.characterCount() - 1), QTextCursor.MoveMode.KeepAnchor)
+                sel.cursor = c
+                sel.format.setBackground(QColor("#ff7a00" if cur else "#ffe14d"))
+                sel.format.setForeground(QColor("#ffffff" if cur else "#000000"))
+                sels.append(sel)
+            self.editor.setExtraSelections(sels)
+
+    class Viewer(QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("mdview")
+            self.resize(1100, 800)
+            self.theme = load_theme()
+            self.zoom, self.zoom_acc = load_zoom(), 0.0
+            self.docs, self.mru, self.doc = [], [], None
+            self.switching, self.sw_list, self.sw_i = False, [], 0
+            self.flash, self._dark, self.custom_palette = None, None, False
+            self.untitled_count = 0
+            self.release = None
+            self.setUnifiedTitleAndToolBarOnMac(True)
+
+            tb = QToolBar("Main")
+            tb.setMovable(False)
+            tb.setFloatable(False)
+            self.addToolBar(tb)
+
+            def button(label, tip, fn, checkable=False):
+                b = QPushButton(label)
+                b.setToolTip(tip)
+                b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                b.setCheckable(checkable)
+                (b.toggled if checkable else b.clicked).connect(fn)
+                return b
+
+            mod = "Cmd" if MAC else "Ctrl"
+            back_key = "Cmd+[" if MAC else "Alt+Left"
+            fwd_key = "Cmd+]" if MAC else "Alt+Right"
+            tb.addWidget(button("New", f"New blank Markdown file in a new tab ({mod}+N)", lambda: self.new_blank()))
+            tb.addWidget(button("Open", f"Open a file in a new tab ({mod}+O)", lambda: self.open_dialog()))
+            self.back_btn = button("◀", f"Back ({back_key} or mouse back button)", lambda: self.nav(True))
+            self.fwd_btn = button("▶", f"Forward ({fwd_key} or mouse forward button)", lambda: self.nav(False))
+            tb.addWidget(self.back_btn)
+            tb.addWidget(self.fwd_btn)
+            self.edit_btn = button("✎ Edit", f"Edit this file with live preview ({mod}+E)", self.on_edit_toggled, True)
+            tb.addWidget(self.edit_btn)
+            self.save_btn = button("💾 Save", f"Save ({mod}+S)", lambda: self.save())
+            self.save_act = tb.addWidget(self.save_btn)
+            self.save_act.setVisible(False)
+            spacer = QWidget()
+            spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            tb.addWidget(spacer)
+            self.update_btn = button("⬆ Update available", "", lambda: self.show_update())
+            self.update_btn.setStyleSheet("QPushButton { background:#1f883d; color:white; border-radius:4px;"
+                                          " padding:3px 10px; } QPushButton:hover { background:#1a7f37; }")
+            self.update_act = tb.addWidget(self.update_btn)
+            self.update_act.setVisible(False)
+            self.zoom_btn = button("%d%%" % round(self.zoom * 100),
+                                   f"Zoom: {mod}+= / {mod}+- / {mod}+scroll. Click or press {mod}+0 to reset",
+                                   lambda: self.zoom_by(0))
+            tb.addWidget(self.zoom_btn)
+            self.theme_btn = button("", f"Switch theme: Auto / Light / Dark ({mod}+D)", lambda: self.cycle_theme())
+            tb.addWidget(self.theme_btn)
+
+            # one tab per file; the tab bar only appears once a second file is open
+            self.tabs = QTabWidget()
+            self.tabs.setTabBar(TabBar())
+            self.tabs.setDocumentMode(True)
+            self.tabs.setMovable(True)
+            self.tabs.setTabsClosable(True)
+            self.tabs.setElideMode(Qt.TextElideMode.ElideRight)
+            self.tabs.setUsesScrollButtons(True)
+            self.tabs.tabBar().setAutoHide(True)
+            self.tabs.currentChanged.connect(self.on_switch_page)
+            self.tabs.tabCloseRequested.connect(lambda i: self.close_doc(self.doc_for(self.tabs.widget(i))))
+
+            central = QWidget()
+            box = QVBoxLayout(central)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(0)
+            box.addWidget(self.tabs, 1)
+            box.addWidget(self.build_findbar())
+            self.setCentralWidget(central)
+            self.switcher = QLabel(central)
+            self.switcher.setTextFormat(Qt.TextFormat.RichText)
+            self.switcher.setStyleSheet("QLabel { background: rgba(32,34,38,0.95); color: #ffffff;"
+                                        " border-radius: 8px; padding: 8px; }")
+            self.switcher.hide()
+
+            def key(seq, fn):
+                for s in ([seq] if isinstance(seq, (str, QKeySequence.StandardKey)) else seq):
+                    sc = QShortcut(QKeySequence(s), self)
+                    sc.setContext(Qt.ShortcutContext.WindowShortcut)
+                    sc.activated.connect(fn)
+
+            key("Ctrl+N", self.new_blank)
+            key("Ctrl+O", self.open_dialog)
+            key("Ctrl+R", self.reload)
+            key("Ctrl+D", self.cycle_theme)
+            key("Ctrl+S", self.save)
+            key("Ctrl+E", lambda: self.edit_btn.toggle())
+            key("Ctrl+F", self.open_find)
+            key(["Ctrl+Alt+F"] if MAC else ["Ctrl+H"], lambda: self.open_find(True))
+            key("Ctrl+W", self.close_current)
+            key("Ctrl+Q", self.close)
+            key(["F3", "Ctrl+G"], lambda: self.find_step(False))
+            key(["Shift+F3", "Ctrl+Shift+G"], lambda: self.find_step(True))
+            key(["Ctrl+=", "Ctrl++"], lambda: self.zoom_by(1))
+            key("Ctrl+-", lambda: self.zoom_by(-1))
+            key("Ctrl+0", lambda: self.zoom_by(0))
+            key("Ctrl+PgDown", lambda: self.step_tab(1))
+            key("Ctrl+PgUp", lambda: self.step_tab(-1))
+            key(back_key, lambda: self.nav(True))
+            key(fwd_key, lambda: self.nav(False))
+            for n in range(9):
+                key(("Ctrl+%d" if MAC else "Alt+%d") % (n + 1), lambda n=n: n < self.tabs.count() and self.tabs.setCurrentIndex(n))
+            tab = "Meta" if MAC else "Ctrl"   # on macOS Qt's "Ctrl" is Cmd, and Cmd+Tab belongs to the system
+            key(["%s+Tab" % tab], lambda: self.mru_step(1))
+            key(["%s+Shift+Tab" % tab, "%s+Backtab" % tab, "%s+Shift+Backtab" % tab], lambda: self.mru_step(-1))
+            self.esc = QShortcut(QKeySequence("Escape"), self)
+            self.esc.setEnabled(False)
+            self.esc.activated.connect(self.mru_cancel)
+            self.mod_timer = QTimer(self)   # nothing is switched until Ctrl is let go
+            self.mod_timer.timeout.connect(self.mru_watch)
+            self.view_input = ViewInput(self)
+
+            hints = QGuiApplication.styleHints()
+            if hasattr(hints, "colorSchemeChanged"):
+                hints.colorSchemeChanged.connect(lambda *a: QTimer.singleShot(0, self.on_scheme_changed))
+            self.sync_theme_ui()
+            self.poll_timer = QTimer(self)
+            self.poll_timer.timeout.connect(self.poll)
+            self.poll_timer.start(1000)
+            self.net = QNetworkAccessManager(self)
+            if update_check_enabled():
+                QTimer.singleShot(3000, self.check_release)
+                self.release_timer = QTimer(self)
+                self.release_timer.timeout.connect(self.check_release)
+                self.release_timer.start(UPDATE_EVERY * 1000)
+
+        # ---------- theme ----------
+        def is_dark(self):
+            if self.theme != "auto":
+                return self.theme == "dark"
+            hints = QGuiApplication.styleHints()
+            if hasattr(hints, "colorScheme"):
+                s = hints.colorScheme()
+                if s == Qt.ColorScheme.Dark:
+                    return True
+                if s == Qt.ColorScheme.Light:
+                    return False
+            return QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+        def page_theme(self):
+            return "dark" if self.is_dark() else "light"
+
+        def sync_theme_ui(self):
+            self.theme_btn.setText(LABELS[self.theme])
+            hints = QGuiApplication.styleHints()
+            if hasattr(hints, "setColorScheme"):   # Qt 6.8+
+                if self.theme == "auto":
+                    hints.unsetColorScheme()
+                else:
+                    hints.setColorScheme(Qt.ColorScheme.Dark if self.theme == "dark" else Qt.ColorScheme.Light)
+            self.fix_palette()
+
+        def fix_palette(self):
+            """Where the platform style ignores the colour scheme, set a Fusion palette by hand."""
+            app = QApplication.instance()
+            want = self.is_dark()
+            if self.custom_palette:
+                app.setPalette(app.style().standardPalette())
+                self.custom_palette = False
+            if (app.palette().color(QPalette.ColorRole.Window).lightness() < 128) == want:
+                return
+            app.setStyle(QStyleFactory.create("Fusion"))
+            p = QPalette()
+            if want:
+                for role, c in ((QPalette.ColorRole.Window, "#202326"), (QPalette.ColorRole.WindowText, "#e6edf3"),
+                                (QPalette.ColorRole.Base, "#0d1117"), (QPalette.ColorRole.AlternateBase, "#151b23"),
+                                (QPalette.ColorRole.Text, "#e6edf3"), (QPalette.ColorRole.Button, "#2b2f33"),
+                                (QPalette.ColorRole.ButtonText, "#e6edf3"), (QPalette.ColorRole.Highlight, "#1f6feb"),
+                                (QPalette.ColorRole.HighlightedText, "#ffffff"), (QPalette.ColorRole.ToolTipBase, "#2b2f33"),
+                                (QPalette.ColorRole.ToolTipText, "#e6edf3"), (QPalette.ColorRole.PlaceholderText, "#9198a1")):
+                    p.setColor(role, QColor(c))
+            else:
+                p = app.style().standardPalette()
+            app.setPalette(p)
+            self.custom_palette = True
+
+        def on_scheme_changed(self):
+            if self.theme == "auto":
+                self.fix_palette()
+                self.apply_page_theme()
+            self.refresh_palette()
+
+        def refresh_palette(self):
+            dark = self.is_dark()
+            if dark != self._dark:
+                self._dark = dark
+                for d in self.docs:
+                    d.apply_palette(dark)
+
+        def apply_page_theme(self):
+            js = "document.documentElement.setAttribute('data-theme','%s')" % self.page_theme()
+            for d in self.docs:
+                d.page.setBackgroundColor(QColor("#0d1117" if self.is_dark() else "#ffffff"))
+                d.js(js)   # no reload: scroll position is kept
+
+        def cycle_theme(self):
+            self.theme = THEMES[(THEMES.index(self.theme) + 1) % len(THEMES)]
+            save_theme(self.theme)
+            self.sync_theme_ui()
+            self.apply_page_theme()
+            QTimer.singleShot(0, self.refresh_palette)
+
+        # ---------- zoom ----------
+        def zoom_by(self, step):
+            if step == 0:
+                z = 1.0
+            elif step > 0:
+                z = next((l for l in ZOOM_LEVELS if l > self.zoom + 1e-6), ZOOM_LEVELS[-1])
+            else:
+                z = next((l for l in reversed(ZOOM_LEVELS) if l < self.zoom - 1e-6), ZOOM_LEVELS[0])
+            self.zoom = z
+            save_zoom(z)
+            self.zoom_btn.setText("%d%%" % round(z * 100))
+            for d in self.docs:
+                d.apply_zoom()
+
+        def on_wheel_zoom(self, dy):
+            self.zoom_acc += dy / 120.0
+            while self.zoom_acc >= 1:
+                self.zoom_acc -= 1
+                self.zoom_by(1)
+            while self.zoom_acc <= -1:
+                self.zoom_acc += 1
+                self.zoom_by(-1)
+
+        # ---------- tabs ----------
+        def refresh_tab(self, d):
+            name = d.title()
+            mark = "● " if d.dirty else ""
+            i = self.tabs.indexOf(d.splitter)
+            if i >= 0:
+                self.tabs.setTabText(i, (mark + name).replace("&", "&&"))
+                self.tabs.setTabToolTip(i, d.path or name)
+            if d is self.doc:
+                self.setWindowTitle(f"{mark}{name} - mdview")
+
+        def doc_for(self, page):
+            for d in self.docs:
+                if d.splitter is page:
+                    return d
+            return None
+
+        def add_doc(self):
+            d = Doc(self)
+            self.docs.append(d)
+            self.tabs.addTab(d.splitter, d.title())
+            self.select(d)
+            if self.doc is not d:
+                self.on_switch_page(self.tabs.indexOf(d.splitter))
+            return d
+
+        def select(self, d):
+            self.tabs.setCurrentWidget(d.splitter)
+
+        def touch(self, d):
+            if d in self.mru:
+                self.mru.remove(d)
+            self.mru.insert(0, d)
+
+        def on_switch_page(self, index):
+            d = self.doc_for(self.tabs.widget(index))
+            if d is None or d is self.doc:
+                return
+            if self.doc is not None:
+                self.clear_matches(self.doc)
+            self.doc = d
+            self.touch(d)
+            self.sync_chrome()
+
+        def sync_chrome(self):
+            d = self.doc
+            self.edit_btn.blockSignals(True)
+            self.edit_btn.setChecked(d.editing())
+            self.edit_btn.blockSignals(False)
+            self.save_act.setVisible(d.editing())
+            self.refresh_tab(d)
+            self.update_nav()
+            self.refresh_find_context()
+
+        def update_nav(self):
+            d = self.doc
+            self.back_btn.setEnabled(bool(d and d.back))
+            self.fwd_btn.setEnabled(bool(d and d.fwd))
+
+        def nav(self, back):
+            if self.doc is not None:
+                self.doc.go(back)
+
+        def open_path(self, path):
+            if path.lower().endswith(CONVERT_EXTS):   # Word / OpenDocument: convert, then open the result
+                return self.convert_and_open(path)
+            path = os.path.realpath(path)
+            for d in self.docs:
+                if d.path and os.path.realpath(d.path) == path:
+                    self.select(d)
+                    return d
+            d = self.add_doc()
+            d.load(path)
+            return d
+
+        def convert_and_open(self, src):
+            start = os.path.join(os.path.dirname(os.path.abspath(src)), os.path.splitext(os.path.basename(src))[0] + ".md")
+            dest, _ = QFileDialog.getSaveFileName(self, "Convert to Markdown: save as", start, "Markdown (*.md)")
+            if not dest:
+                return None
+            if not dest.lower().endswith(MD_EXTS):
+                dest += ".md"
+            try:
+                dest, _ = convert_file(src, dest)
+            except ConvertError as e:
+                self.message(f"Could not convert {os.path.basename(src)}:\n{e}")
+                return None
+            return self.open_path(dest)
+
+        def new_blank(self, path=None):
+            d = self.add_doc()
+            if path is None:
+                self.untitled_count += 1
+                if self.untitled_count > 1:
+                    d.untitled = f"untitled-{self.untitled_count}"
+            d.new_blank(path)
+            self.edit_btn.setChecked(True)
+            return d
+
+        def ask_save_name(self, d):
+            dest, _ = QFileDialog.getSaveFileName(self, "Save Markdown as", os.path.join(start_dir(), d.untitled + ".md"),
+                                                  "Markdown (*.md *.markdown *.mdown)")
+            if not dest:
+                return None
+            if not dest.lower().endswith(MD_EXTS):
+                dest += ".md"
+                if os.path.exists(dest):   # the dialog only checked the name as typed
+                    self.message(f"{os.path.basename(dest)} already exists.")
+                    return None
+            real = os.path.realpath(dest)
+            if any(o is not d and o.path and os.path.realpath(o.path) == real for o in self.docs):
+                self.message(f"{os.path.basename(dest)} is already open in another tab.")
+                return None
+            return dest
+
+        def close_current(self):
+            if self.doc is not None:
+                self.close_doc(self.doc)
+
+        def close_doc(self, d):
+            if d is None or not self.confirm_discard(d):
+                return
+            if len(self.docs) == 1:
+                self.docs.remove(d)   # already confirmed: closeEvent must not ask again
+                self.close()
+                return
+            self.docs.remove(d)
+            self.mru.remove(d)
+            if d is self.doc:
+                self.select(self.mru[0])
+            self.tabs.removeTab(self.tabs.indexOf(d.splitter))
+            d.dispose()
+            d.splitter.deleteLater()
+
+        def step_tab(self, delta):
+            n = self.tabs.count()
+            if n > 1:
+                self.tabs.setCurrentIndex((self.tabs.currentIndex() + delta) % n)
+
+        def confirm_discard(self, d):
+            if not d.dirty:
+                return True
+            self.select(d)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(f"Save changes to {d.title()}?")
+            box.setInformativeText("Your changes will be lost if you don't save them.")
+            box.setStandardButtons(QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+                                   | QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Save)
+            r = box.exec()
+            if r == QMessageBox.StandardButton.Save:
+                d.save()
+                return not d.dirty
+            return r == QMessageBox.StandardButton.Discard
+
+        def confirm_all(self):
+            return all(self.confirm_discard(d) for d in list(self.docs))
+
+        def closeEvent(self, ev):
+            if not self.confirm_all():
+                ev.ignore()
+                return
+            for d in self.docs:
+                d.dispose()
+            ev.accept()
+
+        def message(self, text):
+            QMessageBox.critical(self, "mdview", text)
+
+        # ---------- most-recently-used tab switching (Ctrl+Tab) ----------
+        def mru_step(self, delta):
+            if len(self.mru) < 2:
+                return
+            if not self.switching:
+                self.switching, self.sw_list, self.sw_i = True, list(self.mru), 0
+                self.esc.setEnabled(True)
+                self.mod_timer.start(40)
+            self.sw_i = (self.sw_i + delta) % len(self.sw_list)
+            self.mru_show()
+
+        def mru_watch(self):
+            mods = QGuiApplication.queryKeyboardModifiers()
+            if not mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+                self.mru_commit()
+
+        def mru_show(self):
+            home = os.path.expanduser("~")
+            rows = []
+            lo = max(0, min(self.sw_i - 7, len(self.sw_list) - 15))
+            for i in range(lo, min(len(self.sw_list), lo + 15)):
+                d = self.sw_list[i]
+                where = os.path.dirname(d.path) if d.path else ""
+                if where.startswith(home):
+                    where = "~" + where[len(home):]
+                style = "background:#0969da;" if i == self.sw_i else ""
+                rows.append("<tr><td style='padding:4px 14px;%s'>%s%s &nbsp; <small>%s</small></td></tr>"
+                            % (style, "● " if d.dirty else "", htmlmod.escape(d.title()), htmlmod.escape(where)))
+            self.switcher.setText("<table cellspacing='2'>%s</table>" % "".join(rows))
+            self.switcher.adjustSize()
+            par = self.switcher.parentWidget()
+            self.switcher.move((par.width() - self.switcher.width()) // 2, (par.height() - self.switcher.height()) // 2)
+            self.switcher.raise_()
+            self.switcher.show()
+
+        def mru_commit(self):
+            if not self.switching:
+                return
+            self.mru_cancel()
+            target = self.sw_list[self.sw_i]
+            if target in self.docs and target is not self.doc:
+                self.select(target)
+
+        def mru_cancel(self):
+            self.switching = False
+            self.switcher.hide()
+            self.esc.setEnabled(False)
+            self.mod_timer.stop()
+
+        def mouse_nav(self, button):
+            """The mouse's back / forward buttons; True if handled."""
+            if button in (Qt.MouseButton.BackButton, Qt.MouseButton.ForwardButton):
+                self.nav(button == Qt.MouseButton.BackButton)
+                return True
+            return False
+
+        def mousePressEvent(self, ev):
+            if not self.mouse_nav(ev.button()):
+                super().mousePressEvent(ev)
+
+        def open_from_os(self, path):
+            """A file opened from Finder: replaces the untouched blank tab shown at startup."""
+            blank = self.docs[0] if len(self.docs) == 1 else None
+            d = self.open_path(path)
+            if blank and d is not blank and not blank.path and not blank.dirty and not blank.text():
+                self.close_doc(blank)
+
+        def changeEvent(self, ev):
+            if ev.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+                self.mru_commit()
+            super().changeEvent(ev)
+
+        # ---------- editing ----------
+        def on_edit_toggled(self, on):
+            d = self.doc
+            if d is None:
+                return
+            if on:
+                d.ensure_buffer()
+                d.editor.show()
+                self.save_act.setVisible(True)
+                w = max(600, d.splitter.width() or self.width())
+                d.splitter.setSizes([w // 2, w - w // 2])
+                d.editor.setFocus()
+                if d.ready and not d.hl_lines:
+                    d.schedule_highlight(50)
+            else:
+                d.editor.hide()
+                self.save_act.setVisible(False)
+            self.refresh_find_context()
+
+        def editing(self):
+            return self.edit_btn.isChecked()
+
+        def save(self):
+            if self.doc is not None:
+                self.doc.save()
+
+        def reload(self):
+            if self.doc is not None and self.doc.path:
+                self.doc.load(self.doc.path)
+
+        def on_doc_edited(self, d):
+            if d is self.doc and self.findbar.isVisible() and self.editing():
+                self.find_update_timer.start(0)
+
+        # ---------- find & replace ----------
+        def build_findbar(self):
+            self.findbar = QWidget()
+            col = QVBoxLayout(self.findbar)
+            col.setContentsMargins(6, 6, 6, 6)
+            col.setSpacing(4)
+            row1 = QHBoxLayout()
+            self.find_entry = QLineEdit()
+            self.find_entry.setPlaceholderText("Find")
+            self.find_entry.setClearButtonEnabled(True)
+            self.find_entry.setMinimumWidth(260)
+            self.find_entry.textChanged.connect(lambda *a: self.on_find_changed())
+            self.find_entry.installEventFilter(self)
+            prev_btn = QPushButton("▲")
+            prev_btn.setToolTip("Previous match (Shift+F3 / Shift+Enter)")
+            prev_btn.clicked.connect(lambda: self.find_step(True))
+            next_btn = QPushButton("▼")
+            next_btn.setToolTip("Next match (F3 / Enter)")
+            next_btn.clicked.connect(lambda: self.find_step(False))
+            self.case_chk = QCheckBox("Match case")
+            self.case_chk.toggled.connect(lambda *a: self.on_find_changed())
+            self.regex_chk = QCheckBox("Regex")
+            self.regex_chk.setToolTip("Regular expression (Python syntax, in the editor and the preview). "
+                                      "In Replace, \\1 and \\g<name> refer to groups and \\n is a newline.")
+            self.regex_chk.toggled.connect(lambda *a: self.on_find_changed())
+            self.count_lbl = QLabel("")
+            close_btn = QPushButton("✕")
+            close_btn.setFlat(True)
+            close_btn.clicked.connect(self.close_find)
+            for w in (self.find_entry, prev_btn, next_btn, self.case_chk, self.regex_chk, self.count_lbl):
+                row1.addWidget(w)
+            row1.addStretch(1)
+            row1.addWidget(close_btn)
+            self.replace_row = QWidget()
+            row2 = QHBoxLayout(self.replace_row)
+            row2.setContentsMargins(0, 0, 0, 0)
+            self.replace_entry = QLineEdit()
+            self.replace_entry.setPlaceholderText("Replace with")
+            self.replace_entry.setMinimumWidth(260)
+            self.replace_entry.installEventFilter(self)
+            rep_btn = QPushButton("Replace")
+            rep_btn.clicked.connect(self.replace_current)
+            all_btn = QPushButton("Replace All")
+            all_btn.clicked.connect(self.replace_all)
+            for w in (self.replace_entry, rep_btn, all_btn):
+                row2.addWidget(w)
+            row2.addStretch(1)
+            col.addLayout(row1)
+            col.addWidget(self.replace_row)
+            self.replace_row.hide()
+            self.findbar.hide()
+            self.find_update_timer = QTimer(self, singleShot=True)
+            self.find_update_timer.timeout.connect(self.do_find_update)
+            return self.findbar
+
+        def eventFilter(self, obj, ev):   # keys in the Find / Replace boxes
+            if ev.type() == QEvent.Type.KeyPress and obj in (self.find_entry, self.replace_entry):
+                k = ev.key()
+                if k == Qt.Key.Key_Escape:
+                    self.close_find()
+                    return True
+                if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    if obj is self.replace_entry:
+                        self.replace_current()
+                    else:
+                        self.find_step(bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+                    return True
+            return super().eventFilter(obj, ev)
+
+        def compile_find(self, text):
+            try:
+                return compile_query(text, self.regex_chk.isChecked(), self.case_chk.isChecked()), None
+            except re.error:
+                return None, "Invalid regex"
+
+        def open_find(self, replace=False):
+            d = self.doc
+            if d is None:
+                return
+            if replace and not self.editing():
+                self.edit_btn.setChecked(True)
+            self.findbar.show()
+            if self.editing():
+                self.replace_row.show()
+                sel = d.editor.textCursor().selectedText()
+                if sel and " " not in sel:
+                    self.find_entry.setText(sel)
+            else:
+                self.replace_row.hide()
+            self.find_entry.setFocus()
+            self.find_entry.selectAll()
+            self.on_find_changed()
+
+        def close_find(self):
+            self.findbar.hide()
+            self.clear_matches()
+            if self.editing() and self.doc is not None:
+                self.doc.editor.setFocus()
+
+        def clear_matches(self, d=None):
+            d = d or self.doc
+            if d is None:
+                return
+            d.match_spans, d.cur_span = [], None
+            d.refresh_selections()
+            d.js("mdFindClear(true)")
+
+        def refresh_find_context(self):
+            if not self.findbar.isVisible() or self.doc is None:
+                return
+            self.replace_row.setVisible(self.editing())
+            self.clear_matches()
+            self.on_find_changed()
+
+        def on_find_changed(self):
+            d = self.doc
+            if d is None:
+                return
+            text = self.find_entry.text()
+            if self.editing():
+                self.update_editor_matches()
+                if text:
+                    self.find_step(False, keep=True)
+                return
+            d.js("mdFindClear(true)")
+            self.count_lbl.setText("")
+            if not text:
+                return
+            if not self.regex_chk.isChecked():
+                src = re.sub(r"[\\^$.*+?()[\]{}|/-]", r"\\\g<0>", text)
+                flags = "m" if self.case_chk.isChecked() else "mi"
+                d.js("mdFind(%s,%s,%d,false)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT))
+                return
+            pat, err = self.compile_find(text)
+            if err:
+                self.count_lbl.setText(err)
+                return
+            try:
+                src, flags = js_regex(text, self.case_chk.isChecked())
+            except ValueError:
+                self.count_lbl.setText("Not supported in the preview")
+                return
+            d.js("mdFind(%s,%s,%d,false)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT))
+
+        def on_preview_find(self, d, r):
+            if d is not self.doc or self.editing() or not self.findbar.isVisible():
+                return
+            n = int(r.get("n", 0))
+            if r.get("err"):
+                self.count_lbl.setText(r["err"])
+            elif not n:
+                self.count_lbl.setText("No results" if self.find_entry.text() else "")
+            else:
+                more = "+" if r.get("more") else ""
+                self.count_lbl.setText(f"{int(r.get('cur', 0)) + 1} of {n}{more}")
+
+        def do_find_update(self):
+            if self.doc is not None and self.findbar.isVisible() and self.editing():
+                self.update_editor_matches()
+
+        def update_editor_matches(self):
+            d = self.doc
+            d.match_spans, d.cur_span = [], None
+            text = self.find_entry.text()
+            flash, self.flash = self.flash, None
+            if not text:
+                d.refresh_selections()
+                self.count_lbl.setText(flash or "")
+                return
+            pat, err = self.compile_find(text)
+            if err:
+                d.refresh_selections()
+                self.count_lbl.setText(err)
+                return
+            body = d.text()
+            om = OffMap(body)
+            spans = find_spans(body, pat, MATCH_LIMIT + 1)
+            d.match_spans = [(om.to16(a), om.to16(b)) for a, b in spans[:MATCH_LIMIT]]
+            d.refresh_selections()
+            if len(spans) > MATCH_LIMIT:
+                summary = f"{MATCH_LIMIT}+ found"
+            else:
+                summary = f"{len(spans)} found" if spans else "No results"
+            self.count_lbl.setText(flash or summary)
+
+        def find_step(self, backwards=False, keep=False):
+            text = self.find_entry.text()
+            d = self.doc
+            if not text or d is None:
+                return
+            if not self.editing():
+                d.js("mdFindStep(%d)" % (-1 if backwards else 1))
+                return
+            pat, err = self.compile_find(text)
+            if err:
+                self.count_lbl.setText(err)
+                return
+            body = d.text()
+            om = OffMap(body)
+            c = d.editor.textCursor()
+            sel_s, sel_e = om.from16(c.selectionStart()), om.from16(c.selectionEnd())
+            span = prev_span(body, pat, sel_s) if backwards else next_span(body, pat, sel_s if keep else sel_e)
+            if span:
+                a, b = om.to16(span[0]), om.to16(span[1])
+                d.cur_span = (a, b)   # the selection alone is faint while the Find box has focus
+                d.refresh_selections()
+                c.setPosition(a)
+                c.setPosition(b, QTextCursor.MoveMode.KeepAnchor)
+                d.editor.setTextCursor(c)
+                d.editor.ensureCursorVisible()
+
+        def replace_current(self):
+            d = self.doc
+            if d is None or not self.editing():
+                return
+            text = self.find_entry.text()
+            if not text:
+                return
+            pat, err = self.compile_find(text)
+            if err:
+                self.count_lbl.setText(err)
+                return
+            c = d.editor.textCursor()
+            if c.hasSelection():
+                body = d.text()
+                om = OffMap(body)
+                so, eo = om.from16(c.selectionStart()), om.from16(c.selectionEnd())
+                m = pat.match(body, so)
+                if m and m.end() == eo and eo > so:   # the selection is exactly a match
+                    try:
+                        new = expand(m, self.replace_entry.text(), self.regex_chk.isChecked())
+                    except (re.error, IndexError):
+                        self.count_lbl.setText("Invalid replacement")
+                        return
+                    c.insertText(new)
+                    d.editor.setTextCursor(c)
+            self.find_step(False)
+            self.find_update_timer.start(0)
+
+        def replace_all(self):
+            d = self.doc
+            if d is None or not self.editing():
+                return
+            text = self.find_entry.text()
+            if not text:
+                return
+            pat, err = self.compile_find(text)
+            if err:
+                self.count_lbl.setText(err)
+                return
+            body = d.text()
+            try:
+                plan = replace_plan(body, pat, self.replace_entry.text(), self.regex_chk.isChecked())
+            except (re.error, IndexError):
+                self.count_lbl.setText("Invalid replacement")
+                return
+            if not plan:
+                self.count_lbl.setText("No results")
+                return
+            om = OffMap(body)
+            c = QTextCursor(d.editor.document())
+            c.beginEditBlock()
+            for so, eo, new in reversed(plan):  # back to front so earlier offsets stay valid
+                c.setPosition(om.to16(so))
+                c.setPosition(om.to16(eo), QTextCursor.MoveMode.KeepAnchor)
+                c.insertText(new)
+            c.endEditBlock()
+            self.flash = f"Replaced {len(plan)}"
+            self.find_update_timer.start(0)
+
+        # ---------- updates from GitHub releases ----------
+        def check_release(self):
+            req = QNetworkRequest(QUrl(RELEASE_API))
+            req.setRawHeader(b"Accept", b"application/vnd.github+json")
+            req.setRawHeader(b"User-Agent", ("mdview/" + VERSION).encode())
+            reply = self.net.get(req)
+            reply.finished.connect(lambda: self.on_release_reply(reply))
+
+        def on_release_reply(self, reply):
+            try:
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    return
+                rel = parse_release(json.loads(bytes(reply.readAll()).decode("utf-8")))
+            except ValueError:
+                return
+            finally:
+                reply.deleteLater()
+            if rel and is_newer(rel["version"]):
+                self.release = rel
+                self.update_btn.setText("⬆ Update to " + rel["version"])
+                self.update_btn.setToolTip(f"mdview {rel['version']} is out (you have {VERSION}). Click for details.")
+                self.update_act.setVisible(True)
+
+        def show_update(self):
+            rel = self.release
+            if not rel:
+                return
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("Update available")
+            box.setText(f"mdview {rel['version']} is available. You have {VERSION}.")
+            notes = rel["notes"]
+            box.setInformativeText((notes[:900] + ("..." if len(notes) > 900 else "")) if notes else
+                                   "Download the new version and install it over this one.")
+            dl = box.addButton("Download", QMessageBox.ButtonRole.AcceptRole)
+            page = box.addButton("Release page", QMessageBox.ButtonRole.HelpRole)
+            box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(dl)
+            box.exec()
+            if box.clickedButton() is dl:
+                QDesktopServices.openUrl(QUrl(rel["download"] or rel["page"]))
+            elif box.clickedButton() is page:
+                QDesktopServices.openUrl(QUrl(rel["page"]))
+
+        # ---------- background ----------
+        def poll(self):  # auto-reload files that change on disk (never over unsaved edits)
+            for d in list(self.docs):
+                try:
+                    if d.path and not d.dirty and os.path.getmtime(d.path) != d.mtime:
+                        d.load(d.path)
+                except OSError:
+                    pass
+
+        def open_dialog(self):
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Open Markdown", start_dir(),
+                "Markdown, Word and OpenDocument (*.md *.markdown *.mdown *.docx *.odt);;"
+                "Markdown (*.md *.markdown *.mdown);;Word / OpenDocument (converted to Markdown) (*.docx *.odt)")
+            for p in paths:
+                self.open_path(p)
+
+    class App(QApplication):
+        win = None
+        pending = []
+
+        def event(self, ev):
+            if ev.type() == QEvent.Type.FileOpen:   # macOS: a file opened from Finder / Open With
+                if self.win is not None:
+                    self.win.open_from_os(ev.file())
+                else:
+                    self.pending.append(ev.file())
+                return True
+            return super().event(ev)
+
+    def smoke_test(w):
+        """--smoke-test: render a sample page in the real window and quit with 0 if it worked, 1 if
+        not. The release workflow runs it on every built app, so a bundle missing a library or a
+        Markdown extension never gets published."""
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="mdview-smoke-")
+        sample = os.path.join(tmp, "smoke.md")
+        with open(sample, "w", encoding="utf-8") as f:
+            f.write("# Smoke test\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nprint('ok')\n```\n")
+        d = w.open_path(sample)
+        w.edit_btn.setChecked(True)
+        probe = ("JSON.stringify({h: (document.querySelector('h1') || {}).textContent, "
+                 "code: !!document.querySelector('.codehilite .nb'), table: !!document.querySelector('table'), "
+                 "bridge: !!(window.webkit && window.webkit.messageHandlers)})")
+        start = time.monotonic()
+
+        def finish(ok, info):
+            log = "mdview %s smoke test %s: %s\n" % (VERSION, "OK" if ok else "FAILED", info)
+            for stream in (sys.stderr, sys.stdout):
+                if stream:
+                    stream.write(log)
+                    stream.flush()
+            try:
+                with open(os.path.join(tmp, "result.txt"), "w") as f:
+                    f.write(log)
+            except OSError:
+                pass
+            for x in w.docs:
+                x.editor.document().setModified(False)
+            QApplication.instance().exit(0 if ok else 1)
+
+        def got(v):
+            try:
+                r = json.loads(v or "{}")
+            except ValueError:
+                r = {}
+            if r.get("h") == "Smoke test" and r.get("code") and r.get("table") and r.get("bridge") and d.hl_lines:
+                finish(True, v)
+            elif time.monotonic() - start > 90:
+                finish(False, v)
+            else:
+                QTimer.singleShot(500, poll)
+
+        def poll():
+            d.page.runJavaScript(probe, 0, got)
+        QTimer.singleShot(500, poll)
+
+    smoke = "--smoke-test" in argv
+    argv = [a for a in argv if a != "--smoke-test"]
+    app = QApplication.instance() or App(argv[:1])
+    app.setApplicationName("mdview")
+    app.setApplicationDisplayName("mdview")
+    app.setApplicationVersion(VERSION)
+    icon = app_icon_path()
+    if icon:
+        app.setWindowIcon(QIcon(icon))
+    RELAY = Relay()
+    w = Viewer()
+    app.win = w
+    w.show()
+    files = [a for a in argv[1:] if not a.startswith("-psn_")]   # macOS adds -psn_... when started from Finder
+    if files:
+        for p in files:
+            ap = os.path.abspath(p)
+            if not os.path.exists(ap) and ap.lower().endswith(MD_EXTS) and os.path.isdir(os.path.dirname(ap)):
+                w.new_blank(ap)   # `mdview notes.md` starts notes.md; it is created on the first save
+            else:
+                w.open_path(p)
+    elif not getattr(app, "pending", None):
+        w.new_blank()
+    for p in getattr(app, "pending", []):
+        w.open_path(p)
+    w.refresh_palette()
+    if smoke:
+        smoke_test(w)
+    if os.environ.get("MDVIEW_QT_NO_EXEC"):   # tests drive the event loop themselves
+        return w
+    return app.exec()
+
+
 def main():
+    for name in ("stdout", "stderr"):   # a windowed (no console) Windows build has neither
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w"))
     if sys.argv[1:2] in (["--convert"], ["-c"]):   # no window needed
         sys.exit(convert_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--set-repo"]:
         sys.exit(set_repo_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--unset-repo"]:
         sys.exit(set_repo_cli(["--unset"]))
+    if sys.argv[1:2] in (["--version"], ["-V"]):
+        print("mdview " + VERSION)
+        sys.exit(0)
+    argv = list(sys.argv)
+    ui = os.environ.get("MDVIEW_UI", "")
+    if "--qt" in argv[1:]:
+        argv.remove("--qt")
+        ui = "qt"
     try:
-        run(sys.argv)
+        if ui != "qt" and sys.platform.startswith("linux"):
+            try:   # GTK + WebKit where available (Linux); Qt everywhere else
+                import gi
+                gi.require_version("Gtk", "3.0")
+                try:
+                    gi.require_version("WebKit2", "4.1")
+                except ValueError:
+                    gi.require_version("WebKit2", "4.0")
+            except (ImportError, ValueError):
+                ui = "qt"
+        if ui == "qt" or not sys.platform.startswith("linux"):
+            rc = run_qt(argv)
+            sys.exit(rc if isinstance(rc, int) else 0)
+        else:
+            run(argv)
     except Exception:
         import traceback
         err = traceback.format_exc()
