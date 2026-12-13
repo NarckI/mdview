@@ -54,6 +54,12 @@ pre code { background:none; padding:0; font-size:85%; }
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:85%; white-space:pre-wrap; }
 .math-display, .math-block { display:block; overflow-x:auto; overflow-y:hidden; }
 .math-block { margin:0 0 16px; } .math-error { color:#cf222e; }
+/* mermaid: the source (monospace) until the diagram is drawn, or with the error if it can't be */
+.mermaid-block { margin:0 0 16px; overflow-x:auto; text-align:center; }
+.mermaid-block:not(.mermaid-done), .mermaid-error { text-align:left; white-space:pre-wrap; background:var(--code);
+  padding:16px; border-radius:6px; font:85%/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+.mermaid-block svg { max-width:100%; height:auto; }
+.mermaid-msg { color:#cf222e; margin-top:8px; white-space:pre-wrap; }
 /* copy button on code blocks (class names avoid the c/k/s/m prefixes used by the token colours) */
 .codehilite, .wrap-code { position:relative; }
 .wrap-code { margin:0 0 16px; } .wrap-code pre { margin:0; }
@@ -109,7 +115,7 @@ document.addEventListener('click', function (e) {
    the scroll-sync block mapping below is unaffected). Re-run after each render / appended chunk. */
 function mdDecorate() {
   var art = document.querySelector('article'); if (!art) return;
-  mdMath();
+  mdMath(); mdMermaid();
   var pres = art.querySelectorAll('pre');
   for (var i = 0; i < pres.length; i++) {
     var pre = pres[i], box = pre.parentNode, cl = box.classList;
@@ -126,6 +132,9 @@ function mdDecorate() {
 /* Libraries (KaTeX) aren't in the page: when it has math, it asks Python once through the "lib" handler,
    which runs the library and then mdMath() again (code run from Python isn't subject to the page's CSP). */
 var MDLIB = {};
+/* the library object, or null. Not just window[name]: an element with id="mermaid" (a "# Mermaid" heading) is
+   window.mermaid too. */
+function mdLib(name) { var l = window[name]; return l && typeof l.render === 'function' ? l : null; }
 function mdNeed(name) {
   if (MDLIB[name]) return; MDLIB[name] = 1;
   var w = window.webkit;
@@ -134,7 +143,7 @@ function mdNeed(name) {
 function mdMath() {
   var els = document.querySelectorAll('.math-inline:not(.math-done), .math-display:not(.math-done), .math-block:not(.math-done)');
   if (!els.length) return;
-  if (!window.katex) { mdNeed('katex'); return; }
+  var katex = mdLib('katex'); if (!katex) { mdNeed('katex'); return; }
   for (var i = 0; i < els.length; i++) {
     var el = els[i], tex = el.textContent;
     el.classList.add('math-done'); el.title = tex;
@@ -144,6 +153,50 @@ function mdMath() {
     } catch (err) { el.textContent = tex; el.classList.add('math-error'); }
   }
   MD.pts = null;
+}
+/* Mermaid diagrams: each one drawn on its own, so a broken one shows its source and the error. Drawn SVGs
+   are kept by source + theme, so re-rendering while typing doesn't flash the source. redo: theme changed. */
+var MDMM = {n: 0, theme: null, svg: {}, keys: []};
+function mdDark() {
+  var t = document.documentElement.getAttribute('data-theme');
+  return t ? t === 'dark' : !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+}
+function mdMermaid(redo) {
+  var els = document.querySelectorAll(redo ? '.mermaid-block' : '.mermaid-block:not(.mermaid-done)');
+  if (!els.length) return;
+  var mermaid = mdLib('mermaid'); if (!mermaid) { mdNeed('mermaid'); return; }
+  var theme = mdDark() ? 'dark' : 'default';
+  if (MDMM.theme !== theme) {
+    MDMM.theme = theme;
+    mermaid.initialize({startOnLoad: false, securityLevel: 'strict', theme: theme, suppressErrorRendering: true,
+                        fontFamily: '-apple-system,"Segoe UI",Helvetica,Arial,sans-serif'});
+  }
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (el.mdSrc == null) el.mdSrc = el.textContent;
+    el.classList.add('mermaid-done');
+    var key = theme + '\\n' + el.mdSrc;
+    if (MDMM.svg[key]) { el.innerHTML = MDMM.svg[key]; el.classList.remove('mermaid-error'); continue; }
+    (function (el, key) {
+      mermaid.render('mdmm' + (++MDMM.n), el.mdSrc).then(function (r) {
+        if (MDMM.keys.push(key) > 60) delete MDMM.svg[MDMM.keys.shift()];
+        MDMM.svg[key] = r.svg;
+        if (MDMM.theme + '\\n' + el.mdSrc !== key) return;   /* the theme changed meanwhile */
+        el.innerHTML = r.svg; el.classList.remove('mermaid-error'); MD.pts = null;
+      }, function (err) {
+        el.textContent = el.mdSrc; el.classList.add('mermaid-error');
+        var m = document.createElement('div'); m.className = 'mermaid-msg';
+        m.textContent = String((err && err.message) || err).split('\\n').slice(0, 4).join('\\n');
+        el.appendChild(m); MD.pts = null;
+      });
+    })(el, key);
+  }
+}
+new MutationObserver(function () { mdMermaid(1); })
+  .observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
+if (window.matchMedia) {
+  var mdMq = matchMedia('(prefers-color-scheme: dark)');
+  if (mdMq.addEventListener) mdMq.addEventListener('change', function () { mdMermaid(1); });
 }
 function mdCopy(t) {
   var w = window.webkit;
@@ -176,7 +229,7 @@ function mdKind(el, k) {
     case 'p': return t === 'P';
     case 'h': return t.length === 2 && t.charAt(0) === 'H' && t.charAt(1) >= '1' && t.charAt(1) <= '6';
     case 'hr': return t === 'HR';
-    case 'code': return t === 'PRE' || (t === 'DIV' && (mdHas(el, 'codehilite') || mdHas(el, 'wrap-code') || mdHas(el, 'math-block')));
+    case 'code': return t === 'PRE' || (t === 'DIV' && (mdHas(el, 'codehilite') || mdHas(el, 'wrap-code') || mdHas(el, 'math-block') || mdHas(el, 'mermaid-block')));
     case 'quote': return t === 'BLOCKQUOTE';
     case 'ul': return t === 'UL';
     case 'ol': return t === 'OL';
@@ -336,7 +389,10 @@ function mdFind(src, flags, limit, keep) {
   catch (e) { mdFindPost({err: 'Not supported in the preview'}); return; }
   MDF.q = [src, flags, limit];
   var art = document.querySelector('article'); if (!art) { mdFindPost(); return; }
-  var walker = document.createTreeWalker(art, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  /* skip a diagram's <style> and its SVG <text> (a <mark> there would hide the text); HTML labels stay findable */
+  var walker = document.createTreeWalker(art, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
+    return n.nodeType === 1 && /^(style|script|text)$/i.test(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+  }});
   var text = '', nodes = [], starts = [], n;
   while ((n = walker.nextNode())) {
     if (n.nodeType === 1) {
@@ -402,7 +458,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.18.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.19.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -867,10 +923,11 @@ def _math_spans(s, items):
 
 
 def math_extract(text):
-    """(text with math replaced by MATH_TOKENs, [(kind, tex, source)]). kind: inline, display, or
-    block (a ```math fence). Math must be taken out before Markdown runs, or its _ and * would
-    become emphasis; math_restore puts it back as elements the page renders with KaTeX."""
-    if "$" not in text and "```math" not in text and "~~~math" not in text:
+    """(text with math replaced by MATH_TOKENs, [(kind, tex, source)]). kind: inline, display,
+    block (a ```math fence) or mermaid (a ```mermaid fence: a diagram, not math, but it goes the
+    same way). Math must be taken out before Markdown runs, or its _ and * would become emphasis;
+    math_restore puts it back as elements the page renders with KaTeX / mermaid."""
+    if "$" not in text and "math" not in text and "mermaid" not in text:
         return text, []
     items, out, part = [], [], []
     lines = text.split("\n")
@@ -891,8 +948,9 @@ def math_extract(text):
                              and lines[j].strip().strip(fence[0]) == ""):
             j += 1
         block = lines[i:j + 1]
-        if ln.strip()[len(fence):].strip().lower() == "math":
-            items.append(("block", "\n".join(lines[i + 1:j]), "\n".join(block)))
+        lang = ln.strip()[len(fence):].strip().lower()
+        if lang in ("math", "mermaid"):
+            items.append(("block" if lang == "math" else "mermaid", "\n".join(lines[i + 1:j]), "\n".join(block)))
             out.append("\n" + MATH_TOKEN % (len(items) - 1) + "\n")
         else:
             out.append("\n".join(block))
@@ -916,6 +974,8 @@ def math_restore(body, items):
         alone = m.group(1) is not None
         kind, tex, _ = items[int(m.group(1) or m.group(2))]
         tex = htmlmod.escape(tex, False)
+        if kind == "mermaid":   # the page draws it (mdMermaid); a fence that ended up mid-paragraph stays code
+            return ('<div class="mermaid-block">%s</div>' if alone else "<code>%s</code>") % tex
         if kind == "block" and alone:
             return '<div class="math-block">%s</div>' % tex
         el = '<span class="math-%s">%s</span>' % ("inline" if kind == "inline" else "display", tex)
@@ -924,7 +984,7 @@ def math_restore(body, items):
 
 
 def vendor_dirs():
-    """Where the bundled libraries (KaTeX) may be: next to the script (a checkout: src/vendor), in a
+    """Where the bundled libraries (KaTeX, mermaid) may be: next to the script (a checkout: src/vendor), in a
     PyInstaller bundle, or where the .deb puts them."""
     here = os.path.dirname(os.path.realpath(__file__))
     dirs = [os.path.join(here, "vendor")]
@@ -966,6 +1026,16 @@ def lib_js(name):
             js = ("(function(){%s\n}).call(window);"
                   "(function(){var s=document.createElement('style');s.textContent=%s;document.head.appendChild(s);})();"
                   "if(window.mdMath)mdMath();" % (code, json.dumps(css)))
+            break
+    elif name == "mermaid":
+        for d in vendor_dirs():
+            try:
+                with open(os.path.join(d, "mermaid", "mermaid.min.js"), encoding="utf-8") as f:
+                    code = f.read()
+            except OSError:
+                continue
+            # not wrapped in a function: the bundle's top-level var must stay global (its last line reads it)
+            js = "%s\n;if(window.mdMermaid)mdMermaid();" % code
             break
     _libs[name] = js
     return js
@@ -7566,12 +7636,12 @@ def run_qt(argv):
         tmp = tempfile.mkdtemp(prefix="mdview-smoke-")
         sample = os.path.join(tmp, "smoke.md")
         with open(sample, "w", encoding="utf-8") as f:
-            f.write("# Smoke test\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nprint('ok')\n```\n\nMath: $x^2$\n")
+            f.write("# Smoke test\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nprint('ok')\n```\n\nMath: $x^2$\n\n```mermaid\ngraph LR\n  A --> B\n```\n")
         d = w.open_path(sample)
         w.edit_btn.setChecked(True)
         probe = ("JSON.stringify({h: (document.querySelector('h1') || {}).textContent, "
                  "code: !!document.querySelector('.codehilite .nb'), table: !!document.querySelector('table'), "
-                 "math: !!document.querySelector('.katex'), "
+                 "math: !!document.querySelector('.katex'), mermaid: !!document.querySelector('.mermaid-block svg'), "
                  "bridge: !!(window.webkit && window.webkit.messageHandlers)})")
         start = time.monotonic()
 
@@ -7595,7 +7665,7 @@ def run_qt(argv):
                 r = json.loads(v or "{}")
             except ValueError:
                 r = {}
-            if r.get("h") == "Smoke test" and r.get("code") and r.get("table") and r.get("bridge") and r.get("math") and d.hl_lines:
+            if r.get("h") == "Smoke test" and r.get("code") and r.get("table") and r.get("bridge") and r.get("math") and r.get("mermaid") and d.hl_lines:
                 finish(True, v)
             elif time.monotonic() - start > 90:
                 finish(False, v)

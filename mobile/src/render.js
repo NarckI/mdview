@@ -153,8 +153,10 @@ md.core.ruler.push("data_line", (state) => {
 const fence = md.renderer.rules.fence;
 md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
   const line = tokens[idx].attrGet("data-line");
-  if (tokens[idx].info.trim().toLowerCase() === "math") {   // ```math: a display formula (see app.js renderMath)
-    return `<div class="math-block"${line !== null ? ` data-line="${line}"` : ""}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;
+  const lang = tokens[idx].info.trim().toLowerCase();
+  if (lang === "math" || lang === "mermaid") {   // a display formula / a diagram (see app.js renderMath, renderMermaid)
+    const cls = lang === "math" ? "math-block" : "mermaid-block";
+    return `<div class="${cls}"${line !== null ? ` data-line="${line}"` : ""}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;
   }
   const html = fence(tokens, idx, opts, env, self);
   return `<div class="wrap-code"${line !== null ? ` data-line="${line}"` : ""}>${html.replace(/ data-line="\d+"/, "")}</div>\n`;

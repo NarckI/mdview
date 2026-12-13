@@ -16,6 +16,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   matter shown as a small table
 - Math with KaTeX (bundled, works offline), following GitHub's rules: `$x^2$` and `` $`x^2`$ `` inline, `$$...$$`
   and ` ```math ` blocks for display. Dollar amounts such as "$5 and $10" stay text; write `\$` for a plain dollar
+- Mermaid diagrams in ` ```mermaid ` blocks (bundled, works offline; flowcharts, sequence, class, state, pie,
+  Gantt and more). They follow the light/dark theme. A diagram with an error shows its source and the error
+  message. The library loads only for documents that have a diagram
 - Light, dark and auto themes (`Ctrl+D`), with GitHub-like syntax colours in code blocks
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
@@ -152,7 +155,7 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Open `.md` files from the file manager (**Open with → mdview**), from **Share**, or with **☰ → Open**. Files opened
   with ☰ → Open stay in **Recent**; files from other apps usually can't be reopened later (Android only lends them).
 - GitHub-style preview (light/dark/auto theme, text size, syntax colours, task lists, strikethrough, bare links,
-  footnotes, front matter as a table, math, copy buttons on code blocks).
+  footnotes, front matter as a table, math, Mermaid diagrams, copy buttons on code blocks).
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
@@ -253,12 +256,15 @@ on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is s
 - In large-file mode a footnote only resolves when its `[^label]:` text is in the same piece as the reference
 - Inline `$...$` math must start and end on the same line (`$$...$$` may span lines); a formula with a `|` inside
   a table cell splits the cell, as on GitHub
+- Mermaid diagrams are drawn in strict mode: `click` callbacks and links inside diagrams don't work. Text inside a
+  diagram's shapes is only found by the preview search where Mermaid draws it as HTML (most flowchart labels)
 - Undo histories are kept for up to 20 files until the window is closed (not across restarts), and not for
   files in large-file mode
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Bundled: [KaTeX](https://katex.org) (MIT, `src/vendor/katex/LICENSE`).
+MIT, see [LICENSE](LICENSE). Bundled: [KaTeX](https://katex.org) (MIT, `src/vendor/katex/LICENSE`) and
+[Mermaid](https://mermaid.js.org) (MIT, `src/vendor/mermaid/LICENSE`).
 
 ## Converting Word and OpenDocument files
 

@@ -181,3 +181,10 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
 .markdown .math-display, .markdown .math-block { display: block; overflow-x: auto; overflow-y: hidden; }
 .markdown .math-block { margin: 0 0 16px; }
 .markdown .math-error { color: #cf222e; font-family: ui-monospace, monospace; }
+.markdown .mermaid-block { margin: 0 0 16px; overflow-x: auto; text-align: center; }
+.markdown .mermaid-block:not(.mermaid-done), .markdown .mermaid-error { text-align: left; white-space: pre-wrap;
+  background: var(--code); padding: 16px; border-radius: 6px; font: 85%/1.45 ui-monospace, monospace; }
+/* undo the icon rule above (svg { 24px; fill: none; stroke }) for diagrams */
+.markdown .mermaid-block svg { width: 100%; max-width: 100%; height: auto; fill: initial; stroke: initial;
+  stroke-width: initial; stroke-linecap: initial; stroke-linejoin: initial; }
+.markdown .mermaid-msg { color: #cf222e; margin-top: 8px; white-space: pre-wrap; }

@@ -497,6 +497,49 @@ def math_test(w):
     check(isinstance(fonts, int) and fonts > 0, "math: KaTeX fonts load (%r)" % fonts)
     d.dirty = False
 
+MERMAID = ("# Diagrams\n\n```mermaid\ngraph TD\n  Start --> Finish\n```\n\n"
+           "```mermaid\ngraph TD\n  A -->\n```\n\nAfter Start.\n")
+
+def mermaid_test(w):
+    """Mermaid diagrams render (library loaded on demand), a broken one shows its source and the error,
+    find skips the SVG's style and text, and a theme change redraws them."""
+    p = os.path.join(D, "mermaid.md"); open(p, "w").write("# Mermaid\n\nNo diagram yet.\n")
+    w.open_path(p); d = w.doc
+    check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Mermaid"), "mermaid: page loaded")
+    check(js(d, "return !!mdLib('mermaid') || typeof mdLib") == "function",
+          "mermaid: library not loaded for a page without diagrams (its '# Mermaid' heading is window.mermaid)")
+    d.buffer.set_text(MERMAID); d.live_preview()
+    check(until(lambda: js(d, "return document.querySelectorAll('.mermaid-block svg').length") == 1, 20),
+          "mermaid: live preview draws the diagram (%r)" % js(d, "return document.querySelectorAll('.mermaid-block svg').length"))
+    check(until(lambda: js(d, "return document.querySelectorAll('.mermaid-error').length") == 1, 10),
+          "mermaid: the broken diagram is marked as an error")
+    err = js(d, "var e=document.querySelector('.mermaid-error');return e&&e.textContent") or ""
+    check(err.startswith("graph TD\n  A -->") and js(d, "return !!document.querySelector('.mermaid-error .mermaid-msg')"),
+          "mermaid: broken diagram keeps its source plus a message (%r)" % err[:80])
+    check("Finish" in (js(d, "return document.querySelector('.mermaid-block svg').textContent") or ""), "mermaid: labels drawn")
+    check(js(d, "return document.querySelectorAll('body > svg, body > div[id^=dmdmm]').length") == 0,
+          "mermaid: no leftover render elements outside the article")
+    h = js(d, "return document.querySelector('.mermaid-block').getBoundingClientRect().height")
+    check(isinstance(h, (int, float)) and h > 40, "mermaid: diagram has a height (%r)" % h)
+    js(d, "mdFind('Start', 'i', 100); return 1")
+    n = js(d, "return document.querySelectorAll('mark.mdfind').length")
+    inside = js(d, "return document.querySelectorAll('svg text mark, svg style mark').length")
+    check(n >= 1 and inside == 0, "mermaid: find works and leaves SVG text/style alone (%r, %r)" % (n, inside))
+    js(d, "mdFindClear(true); return 1")
+    before = js(d, "return document.querySelector('.mermaid-block svg').outerHTML.length")
+    d.buffer.set_text(MERMAID + "\nMore text.\n"); d.live_preview()
+    check(until(lambda: "More text" in (js(d, "return document.querySelector('article').textContent") or "")),
+          "mermaid: edit re-rendered")
+    check(js(d, "return !!document.querySelector('.mermaid-block svg')"), "mermaid: cached SVG shown straight away after an edit")
+    old = w.theme
+    w.set_theme("dark" if old != "dark" else "light")
+    check(until(lambda: js(d, "return MDMM.theme") == ("dark" if old != "dark" else "default"), 10),
+          "mermaid: theme change redraws (%r)" % js(d, "return MDMM.theme"))
+    check(until(lambda: js(d, "return document.querySelectorAll('.mermaid-block svg').length") == 1, 10),
+          "mermaid: redrawn diagram present")
+    w.set_theme(old)
+    d.dirty = False
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
@@ -518,6 +561,7 @@ def fake_main():
         update_test(w)
         safety_test(w)
         math_test(w)
+        mermaid_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

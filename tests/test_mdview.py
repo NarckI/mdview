@@ -208,6 +208,28 @@ class Math(unittest.TestCase):
         self.assertIsNone(M.lib_js("nope"))
 
 
+class Mermaid(unittest.TestCase):
+    def test_block(self):
+        body = M.render_body("Text\n\n```mermaid\ngraph TD\n  A-->B & C<D\n```\n\n~~~ Mermaid\npie\n~~~\n")
+        self.assertIn('<div class="mermaid-block">graph TD\n  A--&gt;B &amp; C&lt;D</div>', body)
+        self.assertIn('<div class="mermaid-block">pie</div>', body)
+        self.assertNotIn("codehilite", body)
+
+    def test_not_mermaid(self):
+        for src in ("```text\nmermaid\n```\n", "a `mermaid` b\n", "    ```mermaid\n    x\n    ```\n"):
+            self.assertNotIn("mermaid-block", M.render_body(src), src)
+
+    def test_scroll_keys(self):
+        tree, _ = M.scan_tree("Para\n\n```mermaid\ngraph TD\n```\n\nEnd\n")
+        self.assertEqual([b[1] for b in tree], ["p", "code", "p"])
+
+    def test_bundle(self):
+        js = M.lib_js("mermaid")
+        self.assertIsNotNone(js, "src/vendor/mermaid missing")
+        self.assertIn("mdMermaid()", js)
+        self.assertNotIn("new Function(", js)
+
+
 class Chunks(unittest.TestCase):
     def test_split_round_trip(self):
         text = "\n\n".join("para %d " % i * 5 for i in range(400))

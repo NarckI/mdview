@@ -32,5 +32,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   for (const f of readdirSync(new URL("fonts/", kd))) {
     if (f.endsWith(".woff2")) copyFileSync(new URL("fonts/" + f, kd), new URL("fonts/" + f, out));
   }
+  // mermaid for app.js renderMermaid: a separate file, loaded only when a document has a diagram
+  mkdirSync(new URL("www/mermaid/", import.meta.url), { recursive: true });
+  copyFileSync(new URL("node_modules/mermaid/dist/mermaid.min.js", import.meta.url), new URL("www/mermaid/mermaid.min.js", import.meta.url));
   console.log(`built www/app.js (mdview ${version})`);
 }

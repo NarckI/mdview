@@ -366,6 +366,22 @@ check(msgs == ["mdview is up to date"], "check for updates: up to date")
 for k, v in M.DEFAULT_SETTINGS.items():
     w.set_setting(k, v)
 
+# ---- mermaid: drawn on demand, a broken diagram keeps its source, theme change redraws ----
+mm = write("mermaid.md", "# Mermaid\n\n```mermaid\ngraph TD\n  Start --> Finish\n```\n\n```mermaid\ngraph TD\n  A -->\n```\n")
+w.open_path(mm)
+dm = w.doc
+check(until(lambda: js(dm, "return document.querySelectorAll('.mermaid-block svg').length") == 1, 30),
+      "mermaid: diagram drawn (library loaded through the bridge)")
+check(until(lambda: js(dm, "return document.querySelectorAll('.mermaid-error .mermaid-msg').length") == 1, 10),
+      "mermaid: broken diagram shows its source and the error")
+old_theme = w.theme
+w.set_theme("dark" if old_theme != "dark" else "light")
+check(until(lambda: js(dm, "return MDMM.theme") == ("dark" if old_theme != "dark" else "default"), 15)
+      and until(lambda: js(dm, "return document.querySelectorAll('.mermaid-block svg').length") == 1, 15),
+      "mermaid: theme change redraws")
+w.set_theme(old_theme)
+dm.editor.document().setModified(False)
+
 # ---- page safety: the document's scripts don't run; links only open other apps when clicked ----
 from PySide6.QtGui import QDesktopServices  # noqa: E402
 HOSTILE = """# Safe page

@@ -107,3 +107,9 @@ test("math: inline, $$ and ```math, GitHub's dollar rules (same as the desktop)"
   for (const t of ["costs $5 and $10\n", "a $ b $ c\n", "US$5\n", "\\$x$\n", "`$x$`\n", "    $a_b$\n", "say '$ns'\nlater x$.\n"])
     assert.doesNotMatch(renderBody(t), /math-/, t);
 });
+
+test("mermaid: ```mermaid becomes a .mermaid-block with the escaped source and its line", () => {
+  const html = renderBody("Text\n\n```mermaid\ngraph TD\n  A-->B & C<D\n```\n");
+  assert.match(html, /<div class="mermaid-block" data-line="2">graph TD\n  A--&gt;B &amp; C&lt;D<\/div>/);
+  assert.doesNotMatch(renderBody("```text\nmermaid\n```\n"), /mermaid-block/);
+});

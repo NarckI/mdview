@@ -104,6 +104,7 @@ function render(force) {
   const html = DOMPurify.sanitize(renderBody(t), { ADD_ATTR: ["data-line", "target"], FORBID_TAGS: ["style", "form"] });
   el.article.innerHTML = html;
   renderMath(el.article);
+  renderMermaid(el.article);
   for (const box of el.article.querySelectorAll(".wrap-code")) {
     const b = document.createElement("button");
     b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
@@ -129,6 +130,59 @@ function renderMath(root) {
     } catch { m.textContent = tex; m.classList.add("math-error"); }
   }
 }
+// Mermaid: render.js leaves the source in .mermaid-block (after DOMPurify). The library (www/mermaid, copied by
+// build.mjs, ~6 MB) loads with the first diagram. Each diagram is drawn on its own (strict: no scripts or
+// clicks), so a broken one keeps its source plus the error. SVGs are kept by theme + source, so re-rendering
+// while typing doesn't flash the source.
+let mermaidLoad = null, mermaidTheme = null, mermaidN = 0;
+const mermaidSvg = new Map();
+function loadMermaid() {
+  if (!mermaidLoad) {
+    mermaidLoad = new Promise((ok, fail) => {
+      const s = document.createElement("script");
+      s.src = "mermaid/mermaid.min.js";
+      s.onload = () => ok(globalThis.mermaid);
+      s.onerror = () => { mermaidLoad = null; s.remove(); fail(new Error("mermaid didn't load")); };
+      document.head.appendChild(s);
+    });
+  }
+  return mermaidLoad;
+}
+function isDark() {
+  const t = document.documentElement.getAttribute("data-theme");
+  return t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+}
+function renderMermaid(root, redo) {
+  const els = [...root.querySelectorAll(redo ? ".mermaid-block" : ".mermaid-block:not(.mermaid-done)")];
+  if (!els.length) return;
+  for (const m of els) if (m.mdSrc == null) m.mdSrc = m.textContent;
+  loadMermaid().then((mermaid) => {
+    const theme = isDark() ? "dark" : "default";
+    if (theme !== mermaidTheme) {
+      mermaidTheme = theme;
+      mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme, suppressErrorRendering: true });
+    }
+    for (const m of els) {
+      if (!m.isConnected) continue;
+      m.classList.add("mermaid-done");
+      const key = theme + "\n" + m.mdSrc;
+      if (mermaidSvg.has(key)) { m.innerHTML = mermaidSvg.get(key); m.classList.remove("mermaid-error"); continue; }
+      mermaid.render("mdmm" + (++mermaidN), m.mdSrc).then(({ svg }) => {
+        mermaidSvg.set(key, svg);
+        if (mermaidSvg.size > 60) mermaidSvg.delete(mermaidSvg.keys().next().value);
+        if (m.isConnected && mermaidTheme + "\n" + m.mdSrc === key) { m.innerHTML = svg; m.classList.remove("mermaid-error"); }
+      }, (err) => {
+        m.textContent = m.mdSrc; m.classList.add("mermaid-error");
+        const msg = document.createElement("div"); msg.className = "mermaid-msg";
+        msg.textContent = String((err && err.message) || err).split("\n").slice(0, 4).join("\n");
+        m.appendChild(msg);
+      });
+    }
+  }, () => {});   // not loaded: the source stays
+}
+new MutationObserver(() => renderMermaid(el.article, true))
+  .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderMermaid(el.article, true));
 function scheduleRender() {
   clearTimeout(renderTimer);
   renderTimer = setTimeout(() => render(), text().length > 200000 ? 400 : 120);
