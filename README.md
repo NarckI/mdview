@@ -80,6 +80,7 @@ doesn't change the version builds nothing.
 sudo apt install python3 python3-gi python3-markdown python3-pygments \
     gir1.2-gtk-3.0 gir1.2-webkit2-4.1
 python3 src/mdview path/to/file.md
+python3 src/mdview --help              # all command-line options
 ```
 
 On older Debian releases use `gir1.2-webkit2-4.0` instead of `gir1.2-webkit2-4.1`.

@@ -419,3 +419,30 @@ class Shortcuts(unittest.TestCase):
                 first = keys.split(" / ")[0].split(" ...")[0]
                 if not first.startswith("Mouse"):
                     self.assertTrue("`%s`" % first in readme, first + " missing from the README")
+
+
+class CommandLine(unittest.TestCase):
+    def run_cli(self, *args):
+        import subprocess
+        import sys
+        return subprocess.run([sys.executable, SRC, *args], capture_output=True, text=True, timeout=60)
+
+    def test_help(self):
+        for flag in ("--help", "-h"):
+            r = self.run_cli(flag)
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(r.stdout.startswith("Usage: mdview"))
+            self.assertIn("--convert", r.stdout)
+        self.assertIn("--force", self.run_cli("--convert", "--help").stdout)
+
+    def test_unknown_option(self):
+        r = self.run_cli("--bogus")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown option --bogus", r.stderr)
+
+    def test_bad_options(self):
+        self.assertEqual(M.bad_options(["a.md", "--qt", "--smoke-test", "-psn_0_123", "-", "--nope"]), ["--nope"])
+
+    def test_usage_lists_every_option(self):
+        for opt in ("--version", "--qt", "--convert", "--set-repo", "--unset-repo", "--smoke-test"):
+            self.assertIn(opt, M.USAGE)

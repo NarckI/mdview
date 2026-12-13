@@ -366,7 +366,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.13.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.13.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -6295,10 +6295,52 @@ def run_qt(argv):
     return app.exec()
 
 
+USAGE = """\
+Usage: mdview [OPTIONS] [FILE...]
+
+Markdown viewer and editor with GitHub-style rendering. Each FILE opens in its own tab;
+with none, a blank document opens. A FILE that does not exist yet is created on the first
+save. .docx and .odt files are converted to Markdown first.
+
+Options:
+  -h, --help                 show this help and exit
+  -V, --version              show the version and exit
+  --qt                       use the Qt window instead of GTK (Linux; same as MDVIEW_UI=qt)
+  -c, --convert IN [-o OUT] [-f]
+                             convert IN (.docx or .odt) to Markdown without opening a window;
+                             -o FILE chooses the output (-o - prints to stdout), -f overwrites
+  --set-repo [PATH]          watch a clone of the mdview repo and offer to restart on its
+                             newer code (default PATH: the current folder)
+  --unset-repo               stop watching a repo
+  --smoke-test               render a sample page in the Qt window, exit 0 if it worked
+
+Environment:
+  MDVIEW_UI=qt               same as --qt
+  MDVIEW_NO_UPDATE_CHECK=1   don't check GitHub for new releases
+  MDVIEW_REPO=PATH           same as --set-repo PATH
+
+Settings are kept in %s.
+"""
+
+WINDOW_OPTIONS = ("--qt", "--smoke-test")
+
+
+def bad_options(args):
+    """Arguments that look like options mdview doesn't know (and aren't existing files)."""
+    return [a for a in args if a.startswith("-") and len(a) > 1 and a not in WINDOW_OPTIONS
+            and not a.startswith("-psn_") and not os.path.exists(a)]
+
+
 def main():
     for name in ("stdout", "stderr"):   # a windowed (no console) Windows build has neither
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w"))
+    if any(a in ("--help", "-h") for a in sys.argv[1:]):
+        if sys.argv[1:2] in (["--convert"], ["-c"]):
+            print(convert_cli.__doc__.strip())
+        else:
+            print(USAGE % os.path.dirname(SETTINGS_FILE), end="")
+        sys.exit(0)
     if sys.argv[1:2] in (["--convert"], ["-c"]):   # no window needed
         sys.exit(convert_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--set-repo"]:
@@ -6309,6 +6351,10 @@ def main():
         print("mdview " + VERSION)
         sys.exit(0)
     argv = list(sys.argv)
+    bad = bad_options(argv[1:])
+    if bad:
+        sys.stderr.write(f"mdview: unknown option {bad[0]}\nTry 'mdview --help' for the list of options.\n")
+        sys.exit(2)
     ui = os.environ.get("MDVIEW_UI", "")
     if "--qt" in argv[1:]:
         argv.remove("--qt")
