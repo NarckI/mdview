@@ -4,6 +4,8 @@ import importlib.machinery
 import importlib.util
 import os
 import random
+import shutil
+import tempfile
 import unittest
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
@@ -57,6 +59,22 @@ class ScanTree(unittest.TestCase):
     def test_refs_comments_and_non_refs(self):
         self.assertEqual(kinds(M.scan_tree("[a]: http://x\n\n<!-- c\nd -->\n\np\n")[0]), [(5, "p")])
         self.assertEqual(kinds(M.scan_tree("[^1]: a footnote, not a link definition\n")[0]), [(0, "p")])
+
+    def test_python_markdown_quirks(self):
+        # "---" over "---" is a setext heading (that processor runs before the rule one)
+        self.assertEqual(kinds(M.scan_tree("p\n\n---\n---\n\nq\n")[0]), [(0, "p"), (2, "h"), (5, "p")])
+        # sane_lists: a "*" line under a numbered item, indented less than 4, is paragraph text
+        tree = M.scan_tree("2. must not:\n   * a\n   * b\n\n3. x\n")[0]
+        self.assertEqual([kinds(li[2]) for li in tree[0][2]], [[(0, "p")], [(4, "p")]])
+        # an unindented marker inside an indented continuation block is paragraph text too
+        tree = M.scan_tree("*   a\n\n    more\n*   b\n")[0]
+        self.assertEqual(len(tree[0][2]), 1)
+        self.assertEqual(kinds(tree[0][2][0][2]), [(0, "p"), (2, "p")])
+        # a fence line with no closing fence is paragraph text and does not cut the paragraph
+        self.assertEqual(kinds(M.scan_tree("x\n~~~\n\ny\n")[0]), [(0, "p"), (3, "p")])
+        # a nested list indented by 4 is still a nested list
+        tree = M.scan_tree("- a\n    - nested\n- b\n")[0]
+        self.assertEqual(kinds(tree[0][2][0][2]), [(0, "p"), (1, "ul")])
 
     def test_bad_fence_opener_is_text(self):
         self.assertEqual(kinds(M.scan_tree("~~~:\nx\n~~~\n")[0])[0], (0, "p"))
@@ -129,6 +147,101 @@ class Chunks(unittest.TestCase):
                          "[a]: http://a 'T'\n  [b]: <b>")
 
 
+class LargeUpdates(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_dir, M.RENDER_CACHE_DIR = M.RENDER_CACHE_DIR, os.path.join(self.tmp, "chunks")
+        M._render_mem.clear()
+
+    def tearDown(self):
+        M.RENDER_CACHE_DIR = self.old_dir
+        M._render_mem.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def doc(self):
+        parts = []
+        for i in range(12):
+            use = "See [the docs][docs], [Foo\n bar] and [x][]. " if i in (2, 9) else ""
+            parts.append(f"# Part {i}\n\n{use}" + "\n\n".join(f"para {i}.{j} words" for j in range(30)))
+        return "\n\n".join(parts) + "\n\n[docs]: http://a\n[foo bar]: http://b\n[x]: http://x\n"
+
+    @staticmethod
+    def apply(old, plan):
+        ops, final, starts, total, refs = plan
+        page = list(old)
+        for at, dele, idx in ops:
+            page[at:at + dele] = [final[k] for k in idx]
+        return page
+
+    def test_definition_change_renders_only_its_users(self):
+        text = self.doc()
+        old, refs = M.split_chunks(text, 400), M.doc_refs(text)
+        new = text.replace("[docs]: http://a", "[docs]: http://changed")
+        plan = M.large_update_plan(old, refs, new, 400)
+        ops, final, starts, total, refs2 = plan
+        self.assertEqual(self.apply(old, plan), final)
+        self.assertEqual("\n".join(final), new)
+        users = M.ref_users(final, {"docs"})
+        self.assertEqual(len(users), 3)   # two chunks that link to it + the one holding the definition
+        redone = sorted(k for _, _, idx in ops for k in idx)
+        self.assertEqual(sorted(set(users) | {len(final) - 1}), redone)   # users + the edited chunk
+        self.assertLess(len(redone), len(final) // 3)
+        self.assertIn("http://changed", refs2)
+
+    def test_label_matching(self):
+        chunks = ["a [Foo\n  Bar] b", "[FOO BAR][]", "[t][foo bar]", "[foo] bar", "foo bar"]
+        self.assertEqual(M.ref_users(chunks, {"foo bar"}), [0, 1, 2])
+        self.assertEqual(M.ref_map("[A  b]: u1\n[a B]: u2"), {"a b": "[a B]: u2"})
+
+    def test_no_change_is_none(self):
+        text = self.doc()
+        self.assertIsNone(M.large_update_plan(M.split_chunks(text, 400), M.doc_refs(text), text, 400))
+
+    def test_fuzz_untouched_chunks_render_the_same(self):
+        rnd = random.Random(5)
+        words = ["[a]", "[b][]", "[t][c]", "text", "", "", "# h", "- li"]
+        defs = ["[a]: http://a", "[b]: http://b", "[c]: http://c", "[a]: http://a2", "[c]: http://c 'T'"]
+        for _ in range(150):
+            lines = [rnd.choice(words + defs) for _ in range(rnd.randint(5, 120))]
+            text = "\n".join(lines)
+            old, refs = M.split_chunks(text, 40), M.doc_refs(text)
+            new = lines[:]
+            for _ in range(rnd.randint(1, 3)):
+                k = rnd.randint(0, len(new))
+                if rnd.random() < 0.6:
+                    new[k:k] = [rnd.choice(words + defs)]
+                else:
+                    del new[k:k + rnd.randint(1, 4)]
+            new = "\n".join(new)
+            plan = M.large_update_plan(old, refs, new, 40)
+            if plan is None:
+                self.assertEqual(M.doc_refs(new), refs)
+                continue
+            ops, final, starts, total, refs2 = plan
+            self.assertEqual(self.apply(old, plan), final)
+            redone = {k for _, _, idx in ops for k in idx}
+            for k, chunk in enumerate(final):
+                if k not in redone:   # what is on the page must be what a fresh render gives
+                    self.assertEqual(M.render_body(chunk + "\n\n" + refs if refs else chunk),
+                                     M.render_body(chunk + "\n\n" + refs2 if refs2 else chunk))
+
+    def test_render_cache(self):
+        a = M.render_chunk("# Hi *there*\n\n[l][x]", "[x]: http://x", 5)
+        self.assertEqual(a[2], 5)
+        self.assertIn('href="http://x"', a[0])
+        self.assertEqual(len(os.listdir(M.RENDER_CACHE_DIR)), 1)
+        M._render_mem.clear()
+        b = M.render_chunk("# Hi *there*\n\n[l][x]", "[x]: http://x", 9)
+        self.assertEqual(b[:2], a[:2])
+        self.assertEqual(b[2], 9)
+        M.RENDER_CACHE_BYTES, old = 0, M.RENDER_CACHE_BYTES
+        try:
+            M._prune_render_cache()
+        finally:
+            M.RENDER_CACHE_BYTES = old
+        self.assertEqual(os.listdir(M.RENDER_CACHE_DIR), [])
+
+
 class Colouring(unittest.TestCase):
     def spans(self, text):
         return [(tag, text[a:b]) for tag, a, b in M.md_spans(text)]
@@ -148,6 +261,15 @@ class Colouring(unittest.TestCase):
         self.assertIn(("md-code", "`*no*`"), s)
         self.assertIn(("md-link", "[l](u)"), s)
         self.assertEqual([t for t in s if t[0] == "md-italic"], [("md-italic", "*yes*")])
+
+    def test_emphasis_across_lines(self):
+        s = self.spans("Some **bold\ntext** and *it\nalic* `co\nde`\n\n- a *x\n- b* y\n\n> q **b\n> c**\n\nend **x\n\ny** z\n")
+        self.assertIn(("md-bold", "**bold\ntext**"), s)
+        self.assertIn(("md-italic", "*it\nalic*"), s)
+        self.assertIn(("md-code", "`co\nde`"), s)
+        self.assertIn(("md-bold", "**b\n> c**"), s)
+        self.assertNotIn("*x\n- b*", [t for _, t in s])         # list items are separate paragraphs
+        self.assertNotIn("**x\n\ny**", [t for _, t in s])      # a blank line ends a paragraph
 
     def test_list_continuation_is_not_code(self):
         s = self.spans("- item\n\n    still the item\n")
@@ -174,8 +296,17 @@ class FindAndUndo(unittest.TestCase):
         self.assertEqual(M.js_regex(r"(?s)a.b(?#note)", True), ("a.b", "ms"))
         self.assertEqual(M.js_regex(r"[]a]\A", True)[0], r"[\]a](?<![\s\S])")
         self.assertEqual(M.js_regex(r"[\Z]", True)[0], r"[\Z]")
-        with self.assertRaises(ValueError):
-            M.js_regex(r"(?x) a b", True)
+        self.assertEqual(M.js_regex("(?x) a\\ b  # comment\n [ #] \\# (?P<n>x)", True), ("a b[ #]#(?<n>x)", "m"))
+        self.assertEqual(M.js_regex(r"(?xi)[]a b]+", True), (r"[\]a b]+", "mi"))
+
+    def test_verbose_strip_matches_python(self):
+        import re
+        pats = ["(?x) foo \\  bar  # c", "(?x)\n [ #]+ \\# x # c\n (\\d+)\n", "(?x)[]a b]+ | z"]
+        for pat in pats:
+            plain = M.strip_verbose(pat[4:])
+            for sample in ["foo bar", "foo  bar", " ##  # x12", "]a b z"]:
+                self.assertEqual([m.group() for m in re.finditer(pat, sample)],
+                                 [m.group() for m in re.finditer(plain, sample)], (pat, sample))
 
     def test_text_change(self):
         self.assertEqual(M.text_change("hello world", "hello brave world"), (6, "", "brave "))

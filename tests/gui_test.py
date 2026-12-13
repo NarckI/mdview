@@ -13,6 +13,7 @@ import tempfile
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
 TMP = tempfile.mkdtemp(prefix="mdview-gui-test-")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "cfg")   # zoom/theme files stay out of the real config
+os.environ["XDG_CACHE_HOME"] = os.path.join(TMP, "cache")  # and rendered chunks out of the real cache
 os.environ["MDVIEW_NO_UPDATE_CHECK"] = "1"   # no GitHub requests from tests
 loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
 spec = importlib.util.spec_from_loader("mdview_app", loader); M = importlib.util.module_from_spec(spec); loader.exec_module(M)
@@ -109,8 +110,8 @@ def main_test(w):
     check(cur2 == (cur1 + 1) % 7, f"F3 steps to the next match ({cur1} -> {cur2})")
     w.find_entry.set_text(r"(?i)PARAGRAPH 7\d\Z|^last$"); pump(0.6)
     check(w.count_lbl.get_text().endswith("of 1"), f"\\Z / (?i) / ^$ translated: {w.count_lbl.get_text()!r}")
-    w.find_entry.set_text(r"(?x) a b"); pump(0.4)
-    check(w.count_lbl.get_text() == "Not supported in the preview", f"verbose regex reported: {w.count_lbl.get_text()!r}")
+    w.find_entry.set_text("(?x) Paragraph \\  7 \\d   # a comment\n  \\ fo+"); pump(0.6)
+    check(w.count_lbl.get_text().endswith("of 10"), f"verbose regex works in the preview: {w.count_lbl.get_text()!r}")
     w.find_entry.set_text(r"(unclosed"); pump(0.4)
     check(w.count_lbl.get_text() == "Invalid regex", f"bad regex reported: {w.count_lbl.get_text()!r}")
     w.find_entry.set_text(r"fooo"); pump(0.5)
@@ -160,6 +161,20 @@ def main_test(w):
     check(d.path == p1 and "typed before leaving" in text_of(d), "back to nested.md")
     d.step_history(True)
     check("typed before leaving" not in text_of(d), "undo still works after Back")
+    d.step_history(False)
+    check("typed before leaving" in text_of(d) and not d.dirty, "redo, clean again")
+
+    # ---------- 4b. undo history survives closing the tab (Ctrl+Shift+T reopens it)
+    other = w.open_path(p2); pump(0.4)
+    w.close_doc(d); pump(0.3)
+    check(d not in w.docs and w.closed_paths[-1] == p1, "closed nested.md")
+    d = w.reopen_closed(); pump(0.8)
+    check(d is not None and d.path == p1 and d.hist.undo, "Ctrl+Shift+T reopened nested.md with its undo history")
+    buf = d.buffer
+    d.step_history(True)
+    check("typed before leaving" not in text_of(d), "undo works in the reopened tab")
+    d.step_history(False)
+    w.close_doc(other); pump(0.2)
 
     # ---------- 5. large file: live preview, colouring and line-accurate sync while editing
     random.seed(3)
@@ -213,11 +228,15 @@ def main_test(w):
     d3.buffer.insert(d3.buffer.get_start_iter(), "see [the ref][x]\n\n")
     check(until(lambda: js(d3, "return !!document.querySelector('a[href=\"http://example.com\"]')") is True, 10),
           "large file: reference link resolves against a definition in the last chunk")
+    calls, real_render = [], M.render_chunk
+    M.render_chunk = lambda *a: calls.append(1) or real_render(*a)
     endi = d3.buffer.get_end_iter(); starti = endi.copy(); starti.backward_line(); starti.backward_line()
     tail = d3.buffer.get_text(starti, endi, True)
     d3.buffer.delete(starti, endi); d3.buffer.insert(d3.buffer.get_end_iter(), tail.replace("example.com", "changed.example"))
     check(until(lambda: js(d3, "return !!document.querySelector('a[href=\"http://changed.example\"]')") is True, 15),
           "large file: changing the definition updates the link in the first chunk")
+    M.render_chunk = real_render
+    check(len(calls) == 2, f"only the chunks using the definition were rendered again ({len(calls)} of {len(d3.chunks)})")
     t0 = time.monotonic(); d3.save(); pump(0.2)
     check(time.monotonic() - t0 < 1.0, "large file: saving does not re-render everything")
     # reload of a large file from disk: undoable, preview updated

@@ -19,13 +19,17 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Starts with a blank document when launched without a file. `Ctrl+N` (or **New**) opens another blank tab; the first
   save asks for a name. `mdview notes.md` starts a new file if `notes.md` does not exist yet (created on first save)
 - Line-accurate scroll sync between the editor and the preview, including inside block quotes and list items
-- Undo / redo in the editor (`Ctrl+Z`, `Ctrl+Y`), with Markdown syntax colouring
+- Undo / redo in the editor (`Ctrl+Z`, `Ctrl+Y`), with Markdown syntax colouring. Each file keeps its undo
+  history when you follow a link away from it or close its tab: open it again in the same window (or reopen the
+  tab with `Ctrl+Shift+T`) and `Ctrl+Z` still works, even for changes you discarded when closing
 - Convert Word (`.docx`) and OpenDocument (`.odt`) files to Markdown: just open them (`Ctrl+O`), or run
   `mdview --convert file.docx` from a terminal. No extra software needed
 - Large-file mode (over ~1 MB): the window opens immediately and the preview fills in progressively. While
-  editing, only the part of the preview around your edit is rendered again, so live preview, colouring and
-  scroll sync keep working
-- Regular-expression find (in the editor and the preview) and replace, with `\1` / `\g<name>` group references
+  editing, only the part of the preview around your edit is rendered again (and, when you change a link
+  definition, only the parts that use it), so live preview, colouring and scroll sync keep working. Rendered
+  parts are cached, so a large file opens almost instantly the next time
+- Regular-expression find (in the editor and the preview, verbose `(?x)` mode included) and replace, with
+  `\1` / `\g<name>` group references
 - Copy button on every code block (appears on hover)
 - Update notice: when a new version is released on GitHub, an **⬆ Update to x.y.z** button appears (Windows, macOS
   and Linux; see [Update notifications](#update-notifications)). On Linux, running from a clone also offers
@@ -123,6 +127,7 @@ python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window,
 | `Ctrl+N` | New blank file (in a new tab) |
 | `Ctrl+O` | Open a file (in a new tab) |
 | `Ctrl+W` | Close the current tab |
+| `Ctrl+Shift+T` | Reopen the last closed tab (with its undo history) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to the previous / next tab in most-recently-used order (hold `Ctrl`, tap `Tab` to go further back, release to switch, `Esc` to cancel) |
 | `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous tab in tab-bar order |
 | `Alt+1` ... `Alt+9` | Jump to that tab |
@@ -143,18 +148,22 @@ python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window,
 If the app does not start, run it from a terminal (`mdview file.md`). Crashes are also saved to
 `~/.cache/mdview/last-error.log`.
 
+Rendered parts of large files are cached in `~/.cache/mdview/chunks` (on Windows `%LOCALAPPDATA%\mdview\cache`,
+on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is safe to delete.
+
 ## Known limitations
 
-- Scroll sync pairs each source block with its rendered element. A block it cannot pair (unusual raw HTML,
-  for example) is skipped, and the sync interpolates between its neighbours there
-- Editor colouring follows the preview's block rules, but inline syntax is coloured line by line, so emphasis
-  that spans two lines is not coloured. Files over ~400 KB are coloured around the visible part as you scroll
-- Large files (over ~1 MB) take a while to render the first time, and the editor text is loaded the first
-  time you press Edit. Changing a link definition (`[id]: url`) renders the whole preview again
-- Preview regex search uses the browser's engine: Python syntax is translated, and what has no equivalent
-  (verbose mode `(?x)`, for example) shows "Not supported in the preview". Replace works in the editor only
-- Undo history belongs to the tab: it is kept for files you follow links to and come back to (up to 20), and
-  is lost when the tab is closed
+- Scroll sync pairs each source block with its rendered element (every block in 268 of 269 real-world files
+  tested). Broken raw HTML, such as an unclosed inline tag, can still leave blocks unpaired; the sync then
+  interpolates between their neighbours
+- Files over ~400 KB are coloured around the visible part of the editor as you scroll
+- The first time a large file (over ~1 MB) is opened, its preview fills in piece by piece (about 1.5 s per MB);
+  later opens come from the cache
+- Preview regex search uses the browser's engine: Python syntax is translated, but atomic groups `(?>...)`,
+  possessive quantifiers and scoped flags `(?i:...)` show "Not supported in the preview" (they work in the
+  editor). Replace works on the editor text, so `Ctrl+H` switches Edit on
+- Undo histories are kept for up to 20 files until the window is closed (not across restarts), and not for
+  files in large-file mode
 
 ## License
 

@@ -249,14 +249,19 @@ function mdStatus(msg) {
 }
 /* Large files: replace `del` chunk sections from index `at` with `items` ([html, tree, first line]).
    `starts` (optional) re-numbers every section's first line after an edit moved them. */
-function mdSplice(at, del, items, starts, total, msg) {
+function mdSplice(at, del, items, starts, total, msg) { mdSplices([[at, del, items]], starts, total, msg); }
+/* Several splices at once: ops = [[at, del, items]], positions before any of them, last first. */
+function mdSplices(ops, starts, total, msg) {
   var a = document.querySelector('article'); if (!a) return;
-  var secs = a.children, ref = secs[at + del] || null;
-  for (var k = 0; k < del && secs[at]; k++) a.removeChild(secs[at]);
-  for (k = 0; k < items.length; k++) {
-    var s = document.createElement('section');
-    s.className = 'mdchunk'; s.innerHTML = items[k][0]; s._b = items[k][1]; s._l = items[k][2];
-    a.insertBefore(s, ref);
+  var secs = a.children, k;
+  for (var o = 0; o < ops.length; o++) {
+    var at = ops[o][0], del = ops[o][1], items = ops[o][2], ref = secs[at + del] || null;
+    for (k = 0; k < del && secs[at]; k++) a.removeChild(secs[at]);
+    for (k = 0; k < items.length; k++) {
+      var s = document.createElement('section');
+      s.className = 'mdchunk'; s.innerHTML = items[k][0]; s._b = items[k][1]; s._l = items[k][2];
+      a.insertBefore(s, ref);
+    }
   }
   if (starts) for (k = 0; k < starts.length && k < secs.length; k++) secs[k]._l = starts[k];
   MD.chunked = true; MD.tree = null; MD.total = total; MD.anchors = null; MD.pts = null;
@@ -360,7 +365,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.11.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.12.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -527,6 +532,7 @@ def render(text, title="Markdown", theme="auto"):
 
 
 LARGE_CHARS = 1000000    # above this a file opens in "large file mode"
+KEEP_HISTORIES = 20      # undo histories kept for files left by a link or in closed tabs
 CHUNK_CHARS = 150000
 
 
@@ -542,6 +548,136 @@ def doc_refs(text):
     """The link reference definitions of a document, appended to every chunk so that reference
     links still resolve when a large file is rendered piece by piece."""
     return "\n".join(re.findall(REF_RE.pattern, text, re.M))
+
+
+def ref_map(refs):
+    """{normalised label: definition line} of doc_refs() output (the last definition wins)."""
+    out = {}
+    for ln in refs.split("\n"):
+        m = re.match(r" {0,3}\[([^\[\]]*)\]:", ln)
+        if m:
+            out[" ".join(m.group(1).split()).lower()] = ln.strip()
+    return out
+
+
+def ref_users(chunks, labels):
+    """Indexes of the chunks that mention one of these link labels as [label] (which covers
+    [text][label], [label][] and [label])."""
+    if not labels:
+        return []
+    alts = "|".join(r"\s+".join(map(re.escape, lab.split())) for lab in sorted(labels))
+    rx = re.compile(r"\[\s*(?:%s)\s*\]" % alts, re.I)
+    return [k for k, c in enumerate(chunks) if rx.search(c)]
+
+
+def large_update_plan(old, old_refs, text, size=None):
+    """What a large file's live preview must render again after an edit. old: the chunks on
+    the page, old_refs: the link definitions they were rendered with. Returns None when nothing
+    changed, else (ops, final, starts, total, refs): final is the new chunk list ("\n".join(final)
+    == text), starts their first lines, total the line count, refs the new link definitions, and
+    ops [(at, delete, [indexes into final])] the page edits, in old chunk positions, last first.
+    Besides the chunks the edit touched, only the chunks that use a link label whose definition
+    changed are rendered again (every chunk carries the definitions, see doc_refs)."""
+    p, q, mid = chunk_diff(old, text, size)
+    dele = len(old) - p - q
+    refs, redo = old_refs, []
+    if doc_refs("\n".join(old[p:len(old) - q])) != doc_refs("\n".join(mid)):
+        refs = doc_refs(text)
+        a, b = ref_map(old_refs), ref_map(refs)
+        changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
+        redo = [k for k in ref_users(old, changed) if k < p or k >= len(old) - q]
+    if not dele and not mid and not redo:
+        return None
+    final = old[:p] + mid + old[len(old) - q:]
+    starts, line = [], 0
+    for chunk in final:
+        starts.append(line)
+        line += chunk.count("\n") + 1
+    shift = len(mid) - dele
+    ops = [(k, 1, [k if k < p else k + shift]) for k in redo]
+    if dele or mid:
+        ops.append((p, dele, list(range(p, p + len(mid)))))
+    ops.sort(key=lambda o: o[0], reverse=True)
+    return ops, final, starts, line, refs
+
+
+def cache_home():
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("LOCALAPPDATA") or config_home(), "mdview", "cache")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Caches/mdview")
+    return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "mdview")
+
+
+RENDER_CACHE_DIR = os.path.join(cache_home(), "chunks")
+RENDER_CACHE_BYTES = 200 * 1024 * 1024   # rendered chunks kept on disk (oldest removed first)
+_render_mem = {}                         # key -> [html, tree]: the most recent chunks, in memory
+_render_lock = threading.Lock()
+_render_writes = [0]
+
+
+def _render_key(chunk, refs):
+    h = hashlib.sha1()
+    for part in (VERSION, markdown.__version__, chunk, refs):
+        h.update(part.encode("utf-8", "surrogatepass") + b"\0")
+    return h.hexdigest()
+
+
+def _prune_render_cache():
+    try:
+        ents = [e for e in os.scandir(RENDER_CACHE_DIR) if e.is_file()]
+        ents = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in ents]
+    except OSError:
+        return
+    total = sum(s for _, s, _ in ents)
+    for _, size, path in sorted(ents):
+        if total <= RENDER_CACHE_BYTES:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
+
+
+def render_chunk(chunk, refs, line):
+    """[html, block tree, first line] for one chunk of a large file (called in worker threads).
+    Results are cached in memory and on disk, so a large file opens quickly the second time."""
+    key = _render_key(chunk, refs)
+    hit = _render_mem.get(key)
+    path = os.path.join(RENDER_CACHE_DIR, key)
+    if hit is None:
+        try:
+            with open(path, encoding="utf-8") as f:
+                hit = json.load(f)
+            os.utime(path)
+        except (OSError, ValueError):
+            hit = None
+    if hit is None:
+        try:
+            body = render_body(chunk + "\n\n" + refs if refs else chunk)
+        except Exception as e:   # keep going rather than leave the page half empty
+            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk)[0], line]
+        hit = [body, scan_tree(chunk)[0]]
+        try:
+            os.makedirs(RENDER_CACHE_DIR, exist_ok=True)
+            tmp = "%s.%d.tmp" % (path, threading.get_ident())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(hit, f)
+            os.replace(tmp, path)
+            with _render_lock:
+                _render_writes[0] += 1
+                prune = _render_writes[0] % 50 == 1
+            if prune:
+                _prune_render_cache()
+        except OSError:
+            pass
+    with _render_lock:
+        _render_mem.pop(key, None)
+        _render_mem[key] = hit
+        while len(_render_mem) > 64:
+            del _render_mem[next(iter(_render_mem))]
+    return [hit[0], hit[1], line]
 
 
 def split_chunks(text, size=None):
@@ -693,6 +829,9 @@ def _html_end(lines, i, tag):
     return j
 
 
+LAZY = "\x00"   # marks a list item's lazy continuation line, which never starts a block
+
+
 def _scan(lines, base, top, item=False):
     """Blocks of `lines` (whose first line is source line `base`) as nested [line, kind, kids, key]
     nodes, mirroring Python-Markdown's block parser. `top`: fences, raw HTML and comments are only
@@ -709,9 +848,22 @@ def _scan(lines, base, top, item=False):
         out.append(node)
         return node
 
-    def splits(ln):      # lines that cut a paragraph or list short (processors that run first)
+    fences = set()       # top level: lines that open a fenced block that is closed later
+    if top:
+        k = 0
+        while k < n:
+            m = FENCE_OPEN_RE.match(lines[k])
+            if m:
+                j = next((x for x in range(k + 1, n) if lines[x].rstrip(" ") == m.group(1)), None)
+                if j is not None:
+                    fences.add(k)
+                    k = j
+            k += 1
+
+    def splits(k):       # lines that cut a paragraph or list short (processors that run first)
+        ln = lines[k]
         return (ATX_RE.match(ln) or HR_RE.match(ln) or REF_RE.match(ln)
-                or (top and (FENCE_OPEN_RE.match(ln) or ln.lstrip(" ").startswith("<!--")
+                or (top and (k in fences or ln.lstrip(" ").startswith("<!--")
                              or (HTML_BLOCK_RE.match(ln) and HTML_BLOCK_RE.match(ln).group(1).lower() in BLOCK_TAGS))))
 
     def pad(cont, upto):  # keep content lines aligned with source lines
@@ -754,26 +906,26 @@ def _scan(lines, base, top, item=False):
             last = None
             i += 1
             continue
-        if HR_RE.match(ln):
-            add(i, "hr")
+        nxt = lines[i + 1] if i + 1 < n else ""
+        if HR_RE.match(ln) and not (nxt and SETEXT_RE.match(nxt) and not INDENT_RE.match(ln)):
+            add(i, "hr")             # (but "---" over "---" is a setext heading: that processor runs first)
             last = None
             i += 1
             continue
-        nxt = lines[i + 1] if i + 1 < n else ""
         if INDENT_RE.match(ln):
             in_list = last is not None and last[1] in ("ul", "ol")
             j = i
             while j < n and lines[j].strip() and (in_list or INDENT_RE.match(lines[j])):
                 j += 1
-            if in_list:      # more of the last list item
+            if in_list:      # more of the last list item; unindented lines are lazy paragraph text
                 cont = next(c for nd, c in reversed(conts) if nd is last)[-1]
                 pad(cont, i)
-                cont[1].extend(_deindent(x) for x in lines[i:j])
+                cont[1].extend(_deindent(x) if INDENT_RE.match(x) else LAZY + x for x in lines[i:j])
             elif last is None or last[1] != "code":
                 last = add(i, "code")
             i = j
             continue
-        if nxt and SETEXT_RE.match(nxt) and not splits(ln):
+        if nxt and SETEXT_RE.match(nxt) and (HR_RE.match(ln) or not splits(i)):
             add(i, "h", block_key(ln))
             last = None
             i += 2
@@ -814,16 +966,16 @@ def _scan(lines, base, top, item=False):
                 mk = marker.match(lj) if not INDENT_RE.match(lj) else None
                 if mk:
                     items.append([j, [lj[mk.end():]]])
-                else:
+                else:   # an unindented marker of the other list kind is paragraph text (sane_lists)
                     pad(items[-1], j)
-                    items[-1][1].append(_deindent(lj))
+                    items[-1][1].append(_deindent(lj) if INDENT_RE.match(lj) else LAZY + lj)
                 j += 1
             i = j
             continue
         node = add(i, "p", block_key(ln))   # a paragraph runs to the next blank or interrupting line
         last = None
         i += 1
-        while i < n and lines[i].strip() and not (splits(lines[i]) or QUOTE_RE.match(lines[i])
+        while i < n and lines[i].strip() and not (splits(i) or QUOTE_RE.match(lines[i])
                                                   or (item and (UL_RE.match(lines[i]) or OL_RE.match(lines[i])))):
             i += 1
         del node
@@ -907,21 +1059,57 @@ def replace_plan(text, pat, repl, regex):
     return plan
 
 
+def strip_verbose(pattern):
+    """A verbose-mode (?x) pattern without its layout: whitespace and # comments outside
+    character classes are dropped, escaped ones become plain characters."""
+    out, i, in_class, n = [], 0, False, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            out.append(nxt if nxt in " \t#" and not in_class else pattern[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            if pattern.startswith("]", i + 1) or pattern.startswith("^]", i + 1):   # a literal ] first
+                k = 2 if pattern[i + 1] == "]" else 3
+                out.append(pattern[i:i + k])
+                i += k
+                continue
+        elif c in " \t\n\r\f\v":
+            i += 1
+            continue
+        elif c == "#":
+            j = pattern.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def js_regex(pattern, case):
     """The Find box's Python regular expression as (source, flags) for the preview's JavaScript
     search. Covers the syntax the two share plus Python's (?P<name>...), (?P=name), \\A, \\Z and
-    leading inline flags; raises ValueError for what JavaScript cannot do (such as verbose mode)."""
+    leading inline flags (verbose mode is turned into a plain pattern); raises ValueError for
+    what JavaScript cannot do."""
     flags = "m" if case else "mi"
     m = re.match(r"\(\?([aiLmsux]+)\)", pattern)
     if m:
+        verbose = False
         for f in m.group(1):
             if f == "i" and "i" not in flags:
                 flags += "i"
             elif f == "s":
                 flags += "s"
-            elif f in "x":
-                raise ValueError("verbose mode")
+            elif f == "x":
+                verbose = True
         pattern = pattern[m.end():]
+        if verbose:
+            pattern = strip_verbose(pattern)
     out, i, in_class, n = [], 0, False, len(pattern)
     while i < n:
         c = pattern[i]
@@ -1087,11 +1275,13 @@ PALETTE = {
            "md-marker": "#ff7b72", "md-link": "#4493f8", "md-hr": "#9198a1", "md-comment": "#9198a1",
            "md-html": "#7ee787"},
 }
-CODE_RE = re.compile(r"(`+).+?\1")
-BOLD_RE = re.compile(r"(\*\*|__)(?=\S).+?(?<=\S)\1")
-ITALIC_RE = re.compile(r"(?<![*\w])\*(?=[^\s*]).+?(?<=[^\s*])\*(?!\*)|(?<![_\w])_(?=[^\s_]).+?(?<=[^\s_])_(?![_\w])")
+# Inline patterns run over a whole paragraph (re.S), so emphasis and code spans may cross lines.
+CODE_RE = re.compile(r"(`+).+?\1", re.S)
+BOLD_RE = re.compile(r"(\*\*|__)(?=\S).+?(?<=\S)\1", re.S)
+ITALIC_RE = re.compile(r"(?<![*\w])\*(?=[^\s*]).+?(?<=[^\s*])\*(?!\*)|(?<![_\w])_(?=[^\s_]).+?(?<=[^\s_])_(?![_\w])", re.S)
+PARA_MAX_LINES = 60       # longer runs of lines are coloured in pieces (bounds the regex work)
 LINK_RE = re.compile(r"!?\[[^\]\n]*\](?:\([^)\n]*\)|\[[^\]\n]*\])?|\[\[[^\]\n]+\]\]|<https?://[^>\s]+>|https?://[^\s)>]+")
-COMMENT_RE = re.compile(r"<!--.*?-->")
+COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 HTML_TAG_RE = re.compile(r"</?[A-Za-z][\w-]*(?:\s[^<>]*)?/?>")
 ESCAPE_RE = re.compile(r"\\[\\`*_{}\[\]()#+\-.!<>|~]")
 MARKER_RE = re.compile(r"^[ \t]*([*+-]|\d+[.)])(?=[ \t])")
@@ -1100,9 +1290,16 @@ MARKER_RE = re.compile(r"^[ \t]*([*+-]|\d+[.)])(?=[ \t])")
 def md_spans(text, fences=True):
     """[(tag_name, start, end)] character-offset spans to colour in the editor. It follows the
     block rules of the preview's renderer (fences, indented code, setext headings, tables, quotes,
-    lists, reference definitions) and colours inline syntax line by line. fences=False: the
-    caller has already taken fenced code blocks out (see window_spans)."""
+    lists, reference definitions). Inline syntax is coloured per paragraph, so emphasis that
+    spans two lines is found too. fences=False: the caller has already taken fenced code
+    blocks out (see window_spans)."""
     out = []
+    para = []          # [start offset, end offset, quoted, line count] of the paragraph being collected
+
+    def flush():
+        if para:
+            _inline_spans(text[para[0]:para[1]], para[0], out)
+            para.clear()
     lines = text.split("\n")
     n = len(lines)
     offs, o = [], 0
@@ -1114,6 +1311,7 @@ def md_spans(text, fences=True):
     while i < n:
         ln, base = lines[i], offs[i]
         if not ln.strip():
+            flush()
             blank, in_table = True, False
             i += 1
             continue
@@ -1124,12 +1322,14 @@ def md_spans(text, fences=True):
                 while j < n and lines[j].rstrip(" ") != m.group(1):
                     j += 1
                 if j < n:
+                    flush()
                     out.append(("md-fence", base, offs[j] + len(lines[j])))
                     blank, in_code, in_list, in_table = True, False, False, False   # a fence ends any block
                     i = j + 1
                     continue
         indented = bool(INDENT_RE.match(ln))
         if indented and (in_code or (blank and not in_list)):   # indented code block
+            flush()
             out.append(("md-fence", base, base + len(ln)))
             blank, in_code, i = False, True, i + 1
             continue
@@ -1137,9 +1337,11 @@ def md_spans(text, fences=True):
         if blank and not indented and not MARKER_RE.match(ln):
             in_list = False
         nxt = lines[i + 1] if i + 1 < n else ""
+        inline = False     # an ordinary text line: its inline syntax joins the paragraph's
         if ATX_RE.match(ln):
             out.append(("md-h", base, base + len(ln)))
         elif blank and nxt and SETEXT_RE.match(nxt) and not (indented or QUOTE_RE.match(ln) or MARKER_RE.match(ln)):
+            flush()
             out.append(("md-h", base, offs[i + 1] + len(nxt)))     # the text and its === / --- line
             _inline_spans(ln, base, out)
             blank, i = False, i + 2
@@ -1147,12 +1349,14 @@ def md_spans(text, fences=True):
         elif HR_RE.match(ln):
             out.append(("md-hr", base, base + len(ln)))
         elif REF_RE.match(ln):
+            flush()
             out.append(("md-link", base, base + len(ln)))
             blank, i = False, i + 1
             continue
         elif "|" in ln and (in_table or ("-" in nxt and TABLE_SEP_RE.match(nxt))):
             in_table = True
             if TABLE_SEP_RE.match(ln):
+                flush()
                 out.append(("md-hr", base, base + len(ln)))
                 blank, i = False, i + 1
                 continue
@@ -1168,14 +1372,25 @@ def md_spans(text, fences=True):
             if mk:
                 out.append(("md-marker", base + at + mk.start(1), base + at + mk.end(1)))
                 in_list = True
-        _inline_spans(ln, base, out)
+            inline = True
+            quoted = bool(at)
+            if para and (mk or para[2] != quoted or para[3] >= PARA_MAX_LINES):
+                flush()        # a list item or a change of quote level starts a new paragraph
+            if para:
+                para[1], para[3] = base + len(ln), para[3] + 1
+            else:
+                para.extend([base, base + len(ln), quoted, 1])
+        if not inline:
+            flush()
+            _inline_spans(ln, base, out)
         blank, i = False, i + 1
+    flush()
     return out
 
 
 def _inline_spans(ln, base, out):
-    """Inline code, comments, HTML tags, links and emphasis on one line (backslash escapes and
-    code spans are masked first, so `*` inside them does not start emphasis)."""
+    """Inline code, comments, HTML tags, links and emphasis in one line or paragraph (backslash
+    escapes and code spans are masked first, so `*` inside them does not start emphasis)."""
     masked = ESCAPE_RE.sub(lambda m: "  ", ln)
     for m in CODE_RE.finditer(masked):
         out.append(("md-code", base + m.start(), base + m.end()))
@@ -2223,7 +2438,6 @@ def run(argv):
             self.streaming = self.stale = False
             self.fences = self.fence_ends = None   # fenced-code ranges for windowed colouring
             self.shown = None                 # the path whose page the preview holds
-            self.saved = {}                   # path -> (undo history, text) of files left by a link
             self.back, self.fwd = [], []   # files visited before / after this one in this tab
             self.tab_box = self.tab_label = None
             self.untitled = "untitled"   # tab name while the document has no file yet
@@ -2494,7 +2708,7 @@ def run(argv):
             self.buffer.set_text("")
             self.loading = False
             self.hist.clear()
-            saved = self.saved.pop(path, None)
+            saved = self.win.saved.pop(path, None)
             if self.large:   # keep the text aside; the editor only gets it if Edit is switched on
                 self.text_cache, self.ready = text, False
                 self.dirty = False
@@ -2505,7 +2719,7 @@ def run(argv):
                 return
             self.text_cache, self.ready = "", True
             self.loading = True
-            if saved:   # back to a file visited earlier in this tab: its undo history comes back too
+            if saved:   # back to a file visited earlier in this window: its undo history comes back too
                 self.hist, old = saved
                 self.buffer.set_text(old)
                 self.loading = False
@@ -2549,12 +2763,14 @@ def run(argv):
                 self.run_highlight()
 
         def stash(self):
-            """Keep this file's undo history while a link takes the tab elsewhere (see load)."""
+            """Keep this file's undo history while a link takes the tab elsewhere or the tab is
+            closed: opening the file again in this window brings it back (see load)."""
+            saved = self.win.saved
             if self.path and self.ready and not self.large and (self.hist.undo or self.hist.redo):
-                self.saved.pop(self.path, None)
-                self.saved[self.path] = (self.hist, self.buffer.get_text(*self.buffer.get_bounds(), True))
-                while len(self.saved) > 20:
-                    del self.saved[next(iter(self.saved))]
+                saved.pop(self.path, None)
+                saved[self.path] = (self.hist, self.buffer.get_text(*self.buffer.get_bounds(), True))
+                while len(saved) > KEEP_HISTORIES:
+                    del saved[next(iter(saved))]
                 self.hist = UndoStack()
 
         def ensure_buffer(self):
@@ -2571,15 +2787,6 @@ def run(argv):
             self.schedule_highlight(100)   # once the editor is laid out, so the visible lines are known
 
         # ---------- large files: rendered in chunks, updated piece by piece ----------
-        @staticmethod
-        def render_chunk(chunk, refs, line):
-            """[html, block tree, first line] for one chunk (in a worker thread)."""
-            try:
-                body = render_body(chunk + "\n\n" + refs if refs else chunk)
-            except Exception as e:   # keep going rather than leave the page half empty
-                body = "<pre>%s</pre>" % htmlmod.escape(str(e))
-            return [body, scan_tree(chunk)[0], line]
-
         def start_render(self, text):
             """Render in a worker thread, one chunk at a time, so the window stays usable."""
             self.render_gen += 1
@@ -2596,7 +2803,7 @@ def run(argv):
                 for i, chunk in enumerate(chunks, 1):
                     if gen != self.render_gen:
                         return
-                    item = self.render_chunk(chunk, refs, line)
+                    item = render_chunk(chunk, refs, line)
                     GLib.idle_add(self.on_chunk, gen, chunk, item, i, len(chunks), total)
                     line += chunk.count("\n") + 1
             threading.Thread(target=work, daemon=True).start()
@@ -2629,38 +2836,31 @@ def run(argv):
                 self.stale = True
                 return False
             text = self.buffer.get_text(*self.buffer.get_bounds(), True) if self.ready else self.text_cache
-            old, refs = self.chunks, self.refs
-            p, q, mid = chunk_diff(old, text)
-            if doc_refs("\n".join(old[p:len(old) - q])) != doc_refs("\n".join(mid)):
-                # a link definition changed, and every chunk carries them all: render everything
-                refs = doc_refs(text)
-                p, q, mid = 0, 0, split_chunks(text)
-            dele = len(old) - p - q
-            if not dele and not mid:
+            plan = large_update_plan(self.chunks, self.refs, text)
+            if plan is None:
                 return False
-            final = old[:p] + mid + old[len(old) - q:]
-            starts, line = [], 0
-            for chunk in final:
-                starts.append(line)
-                line += chunk.count("\n") + 1
+            ops, final, starts, total, refs = plan
             self.render_gen += 1
             gen = self.render_gen
-            if len(mid) > 2:
+            if sum(len(o[2]) for o in ops) > 2:
                 self.js("mdStatus('Updating preview...')")
 
             def work():
-                items = []
-                for k, chunk in enumerate(mid):
-                    if gen != self.render_gen:
-                        return
-                    items.append(self.render_chunk(chunk, refs, starts[p + k]))
-                GLib.idle_add(self.apply_large, gen, p, dele, items, starts, line, final, refs)
+                done = []
+                for at, dele, idx in ops:
+                    items = []
+                    for k in idx:
+                        if gen != self.render_gen:
+                            return
+                        items.append(render_chunk(final[k], refs, starts[k]))
+                    done.append([at, dele, items])
+                GLib.idle_add(self.apply_large, gen, done, starts, total, final, refs)
             threading.Thread(target=work, daemon=True).start()
             return False
 
-        def apply_large(self, gen, at, dele, items, starts, total, final, refs):
+        def apply_large(self, gen, ops, starts, total, final, refs):
             if gen == self.render_gen:
-                self.js("mdSplice(%d,%d,%s,%s,%d,'')" % (at, dele, json.dumps(items), json.dumps(starts), total))
+                self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
                 self.chunks, self.refs = final, refs
             return False
 
@@ -2780,6 +2980,8 @@ def run(argv):
             self.theme = load_theme()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None   # open tabs, most-recently-used order, current
+            self.saved = {}            # path -> (undo history, text) of files left by a link or closed
+            self.closed_paths = []     # files of closed tabs, last closed at the end (Ctrl+Shift+T)
             self.switching, self.sw_list, self.sw_i = False, [], 0
             self.find_idle, self.flash, self._dark = 0, None, None
             self.untitled_count = 0
@@ -2846,7 +3048,7 @@ def run(argv):
             shortcuts = (("n", self.new_blank), ("o", self.open_dialog), ("r", self.reload), ("d", self.cycle_theme), ("s", self.save),
                          ("e", lambda: self.edit_btn.set_active(not self.edit_btn.get_active())),
                          ("f", self.open_find), ("h", lambda: self.open_find(True)),
-                         ("w", self.close_current), ("q", self.close))
+                         ("w", self.close_current), ("q", self.close), ("<Shift>t", self.reopen_closed))
             for key, fn in shortcuts:
                 k, mod = Gtk.accelerator_parse("<Control>" + key)
                 ag.connect(k, mod, 0, lambda *a, fn=fn: fn() or True)
@@ -3114,6 +3316,9 @@ def run(argv):
             if len(self.docs) == 1:
                 self.destroy()
                 return
+            d.stash()   # its undo history comes back if the file is opened again
+            if d.path:
+                self.remember_closed(d.path)
             self.docs.remove(d)
             self.mru.remove(d)
             if d is self.doc:
@@ -3121,6 +3326,20 @@ def run(argv):
             self.notebook.remove_page(self.notebook.page_num(d.paned))
             self.notebook.set_show_tabs(len(self.docs) > 1)
             d.dispose()
+
+        def remember_closed(self, path):
+            if path in self.closed_paths:
+                self.closed_paths.remove(path)
+            self.closed_paths.append(path)
+            del self.closed_paths[:-KEEP_HISTORIES]
+
+        def reopen_closed(self):
+            """Ctrl+Shift+T: open the most recently closed tab again (with its undo history)."""
+            while self.closed_paths:
+                path = self.closed_paths.pop()
+                if os.path.isfile(path):
+                    return self.open_path(path)
+            return None
 
         def step_tab(self, delta):  # plain left/right order, as shown on the tab bar
             n = self.notebook.get_n_pages()
@@ -3922,7 +4141,6 @@ def run_qt(argv):
             self.streaming = self.stale = False
             self.fences = self.fence_ends = self.line_starts = None   # caches for windowed colouring
             self.shown = None                 # the path whose page the preview holds
-            self.saved = {}                   # path -> (QTextDocument with its undo history, text) of files left by a link
             self.back, self.fwd = [], []      # files visited before / after this one in this tab
             self.untitled = "untitled"
             self.pending_text = None          # body to put in by script once a page over HTML_LIMIT has loaded
@@ -3973,6 +4191,17 @@ def run_qt(argv):
             doc = QTextDocument(self.editor)
             doc.setDocumentLayout(QPlainTextDocumentLayout(doc))
             doc.setDocumentMargin(10)
+            return self.adopt(doc, fresh=True)
+
+        def adopt(self, doc, fresh=False):
+            """Make a document (new, or kept by another tab, see stash) report to this tab."""
+            doc.setParent(self.editor)
+            if not fresh:
+                for sig in (doc.contentsChange, doc.modificationChanged):
+                    try:
+                        sig.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
             doc.contentsChange.connect(lambda pos, rem, add, doc=doc: self.on_changed(doc, pos, rem, add))
             doc.modificationChanged.connect(lambda *a, doc=doc: doc is self.editor.document() and self.update_label())
             return doc
@@ -4209,8 +4438,10 @@ def run_qt(argv):
             self.path = path
             self.shown = path
             self.large = len(text) > LARGE_CHARS
-            saved = self.saved.pop(path, None)
+            saved = self.win.saved.pop(path, None)
             if self.large:   # keep the text aside; the editor only gets it if Edit is switched on
+                if saved:
+                    saved[0].deleteLater()
                 self.set_text("")
                 self.text_cache, self.ready = text, False
                 self.update_label()
@@ -4219,8 +4450,8 @@ def run_qt(argv):
                     self.ensure_buffer()
                 return
             self.text_cache, self.ready = "", True
-            if saved:   # back to a file visited earlier in this tab: its undo history comes back too
-                self.set_document(saved[0])
+            if saved:   # back to a file visited earlier in this window: its undo history comes back too
+                self.set_document(self.adopt(saved[0]))
                 self.replace_text(text)
                 self.editor.document().setModified(False)
                 self.editor.ensureCursorVisible()
@@ -4257,14 +4488,17 @@ def run_qt(argv):
                 self.run_highlight()
 
         def stash(self):
-            """Keep this file's undo history while a link takes the tab elsewhere (see load)."""
-            doc = self.editor.document()
+            """Keep this file's undo history while a link takes the tab elsewhere or the tab is
+            closed: opening the file again in this window brings it back (see load)."""
+            doc, saved = self.editor.document(), self.win.saved
             if self.path and self.ready and not self.large and (doc.isUndoAvailable() or doc.isRedoAvailable()):
-                self.saved.pop(self.path, None)
-                self.saved[self.path] = (doc, self.text())
-                while len(self.saved) > 20:
-                    old = self.saved.pop(next(iter(self.saved)))[0]
-                    old.deleteLater()
+                old = saved.pop(self.path, None)
+                if old:
+                    old[0].deleteLater()
+                saved[self.path] = (doc, self.text())
+                doc.setParent(self.win)   # outlives this tab's editor
+                while len(saved) > KEEP_HISTORIES:
+                    saved.pop(next(iter(saved)))[0].deleteLater()
                 self.set_document(self.make_document())
 
         def ensure_buffer(self):
@@ -4278,14 +4512,6 @@ def run_qt(argv):
             self.schedule_highlight(100)   # once the editor is laid out, so the visible lines are known
 
         # ---------- large files: rendered in chunks, updated piece by piece ----------
-        @staticmethod
-        def render_chunk(chunk, refs, line):
-            try:
-                body = render_body(chunk + "\n\n" + refs if refs else chunk)
-            except Exception as e:   # keep going rather than leave the page half empty
-                body = "<pre>%s</pre>" % htmlmod.escape(str(e))
-            return [body, scan_tree(chunk)[0], line]
-
         def start_render(self, text):
             """Render in a worker thread, one chunk at a time, so the window stays usable."""
             self.render_gen += 1
@@ -4302,7 +4528,7 @@ def run_qt(argv):
                 for i, chunk in enumerate(chunks, 1):
                     if gen != self.render_gen:
                         return
-                    item = self.render_chunk(chunk, refs, line)
+                    item = render_chunk(chunk, refs, line)
                     RELAY.call.emit(lambda a=(gen, chunk, item, i, len(chunks), total): self.on_chunk(*a))
                     line += chunk.count("\n") + 1
             threading.Thread(target=work, daemon=True).start()
@@ -4333,36 +4559,30 @@ def run_qt(argv):
                 self.stale = True
                 return
             text = self.text() if self.ready else self.text_cache
-            old, refs = self.chunks, self.refs
-            p, q, mid = chunk_diff(old, text)
-            if doc_refs("\n".join(old[p:len(old) - q])) != doc_refs("\n".join(mid)):
-                refs = doc_refs(text)
-                p, q, mid = 0, 0, split_chunks(text)
-            dele = len(old) - p - q
-            if not dele and not mid:
+            plan = large_update_plan(self.chunks, self.refs, text)
+            if plan is None:
                 return
-            final = old[:p] + mid + old[len(old) - q:]
-            starts, line = [], 0
-            for chunk in final:
-                starts.append(line)
-                line += chunk.count("\n") + 1
+            ops, final, starts, total, refs = plan
             self.render_gen += 1
             gen = self.render_gen
-            if len(mid) > 2:
+            if sum(len(o[2]) for o in ops) > 2:
                 self.js("mdStatus('Updating preview...')")
 
             def work():
-                items = []
-                for k, chunk in enumerate(mid):
-                    if gen != self.render_gen:
-                        return
-                    items.append(self.render_chunk(chunk, refs, starts[p + k]))
-                RELAY.call.emit(lambda: self.apply_large(gen, p, dele, items, starts, line, final, refs))
+                done = []
+                for at, dele, idx in ops:
+                    items = []
+                    for k in idx:
+                        if gen != self.render_gen:
+                            return
+                        items.append(render_chunk(final[k], refs, starts[k]))
+                    done.append([at, dele, items])
+                RELAY.call.emit(lambda: self.apply_large(gen, done, starts, total, final, refs))
             threading.Thread(target=work, daemon=True).start()
 
-        def apply_large(self, gen, at, dele, items, starts, total, final, refs):
+        def apply_large(self, gen, ops, starts, total, final, refs):
             if gen == self.render_gen:
-                self.js("mdSplice(%d,%d,%s,%s,%d,'')" % (at, dele, json.dumps(items), json.dumps(starts), total))
+                self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
                 self.chunks, self.refs = final, refs
 
         def watch_input(self):
@@ -4501,6 +4721,8 @@ def run_qt(argv):
             self.theme = load_theme()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None
+            self.saved = {}            # path -> (QTextDocument with its undo history, text) of files left or closed
+            self.closed_paths = []     # files of closed tabs, last closed at the end (Ctrl+Shift+T)
             self.switching, self.sw_list, self.sw_i = False, [], 0
             self.flash, self._dark, self.custom_palette = None, None, False
             self.untitled_count = 0
@@ -4589,6 +4811,7 @@ def run_qt(argv):
             key("Ctrl+F", self.open_find)
             key(["Ctrl+Alt+F"] if MAC else ["Ctrl+H"], lambda: self.open_find(True))
             key("Ctrl+W", self.close_current)
+            key("Ctrl+Shift+T", self.reopen_closed)
             key("Ctrl+Q", self.close)
             key(["F3", "Ctrl+G"], lambda: self.find_step(False))
             key(["Shift+F3", "Ctrl+Shift+G"], lambda: self.find_step(True))
@@ -4850,6 +5073,9 @@ def run_qt(argv):
                 self.docs.remove(d)   # already confirmed: closeEvent must not ask again
                 self.close()
                 return
+            d.stash()   # its undo history comes back if the file is opened again
+            if d.path:
+                self.remember_closed(d.path)
             self.docs.remove(d)
             self.mru.remove(d)
             if d is self.doc:
@@ -4857,6 +5083,20 @@ def run_qt(argv):
             self.tabs.removeTab(self.tabs.indexOf(d.splitter))
             d.dispose()
             d.splitter.deleteLater()
+
+        def remember_closed(self, path):
+            if path in self.closed_paths:
+                self.closed_paths.remove(path)
+            self.closed_paths.append(path)
+            del self.closed_paths[:-KEEP_HISTORIES]
+
+        def reopen_closed(self):
+            """Ctrl+Shift+T: open the most recently closed tab again (with its undo history)."""
+            while self.closed_paths:
+                path = self.closed_paths.pop()
+                if os.path.isfile(path):
+                    return self.open_path(path)
+            return None
 
         def step_tab(self, delta):
             n = self.tabs.count()
