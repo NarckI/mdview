@@ -367,7 +367,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.14.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.15.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -923,12 +923,13 @@ DEFAULT_SETTINGS = {
     "scroll_sync": True,      # keep editor and preview scrolled to the same place
     "check_updates": True,    # look for new GitHub releases
     "preview_width": "normal",
+    "shortcuts": {},          # {action id: [keys]} for shortcuts the user changed (see SHORTCUTS)
 }
 
 
 def clean_settings(raw):
     """DEFAULT_SETTINGS with every valid value from `raw` (a dict read from disk) applied."""
-    s = dict(DEFAULT_SETTINGS)
+    s = dict(DEFAULT_SETTINGS, shortcuts={})
     if not isinstance(raw, dict):
         return s
     for k, default in DEFAULT_SETTINGS.items():
@@ -942,6 +943,8 @@ def clean_settings(raw):
         elif k == "preview_width":
             if v in PREVIEW_WIDTHS:
                 s[k] = v
+        elif k == "shortcuts":
+            s[k] = clean_shortcuts(v)
         elif isinstance(v, str) and len(v) < 200:
             s[k] = v.strip()
     return s
@@ -952,7 +955,7 @@ def load_settings(path=None):
         with open(path or SETTINGS_FILE, encoding="utf-8") as f:
             return clean_settings(json.load(f))
     except (OSError, ValueError):
-        return dict(DEFAULT_SETTINGS)
+        return clean_settings({})
 
 
 def save_settings(s, path=None):
@@ -967,55 +970,222 @@ def save_settings(s, path=None):
         pass
 
 
-# ---------- keyboard shortcuts (shown in the Keyboard Shortcuts window; README has the same table) ----------
-# (keys, keys on macOS or None for "Ctrl" -> "Cmd", what it does)
+# ---------- keyboard shortcuts (one table: key bindings, the Keyboard Shortcuts window, the README test) ----------
+# Keys are written the way Qt's QKeySequence PortableText writes them ("Ctrl+Shift+T", "Ctrl+PgDown", "Shift+F3").
+# On macOS "Ctrl" means Cmd and "Meta" the real Control key, as in Qt; key_label() shows them as Cmd / Control.
+# Rows: (action id, keys, macOS keys or None for the same, what it does). Rows whose id is None can't be changed:
+# their keys are display text (they're handled specially: Ctrl+Tab release, the editor's own undo, mouse buttons).
 SHORTCUTS = [
     ("Files and tabs", [
-        ("Ctrl+N", None, "New blank file in a new tab"),
-        ("Ctrl+O", None, "Open a file in a new tab"),
-        ("Ctrl+S", None, "Save"),
-        ("Ctrl+R", None, "Reload from disk"),
-        ("Ctrl+W", None, "Close the current tab"),
-        ("Ctrl+Shift+T", None, "Reopen the last closed tab"),
-        ("Ctrl+Tab / Ctrl+Shift+Tab", "Ctrl+Tab / Ctrl+Shift+Tab", "Most recently used tab (hold Ctrl, tap Tab)"),
-        ("Ctrl+PgDn / Ctrl+PgUp", None, "Next / previous tab"),
-        ("Alt+1 ... Alt+9", "Cmd+1 ... Cmd+9", "Jump to that tab"),
-        ("Ctrl+Q", None, "Quit"),
+        ("new", ["Ctrl+N"], None, "New blank file in a new tab"),
+        ("open", ["Ctrl+O"], None, "Open a file in a new tab"),
+        ("save", ["Ctrl+S"], None, "Save"),
+        ("reload", ["Ctrl+R"], None, "Reload from disk"),
+        ("close_tab", ["Ctrl+W"], None, "Close the current tab"),
+        ("reopen_tab", ["Ctrl+Shift+T"], None, "Reopen the last closed tab"),
+        (None, "Ctrl+Tab / Ctrl+Shift+Tab", "Ctrl+Tab / Ctrl+Shift+Tab", "Most recently used tab (hold Ctrl, tap Tab)"),
+        ("next_tab", ["Ctrl+PgDown"], None, "Next tab"),
+        ("prev_tab", ["Ctrl+PgUp"], None, "Previous tab"),
+        (None, "Alt+1 ... Alt+9", "Cmd+1 ... Cmd+9", "Jump to that tab"),
+        ("quit", ["Ctrl+Q"], None, "Quit"),
     ]),
     ("Navigation", [
-        ("Alt+Left / Alt+Right", "Cmd+[ / Cmd+]", "Back / forward through followed links"),
-        ("Mouse back / forward", "Mouse back / forward", "Back / forward"),
+        ("back", ["Alt+Left"], ["Ctrl+["], "Back through followed links"),
+        ("forward", ["Alt+Right"], ["Ctrl+]"], "Forward through followed links"),
+        (None, "Mouse back / forward", "Mouse back / forward", "Back / forward"),
     ]),
     ("Editing", [
-        ("Ctrl+E", None, "Toggle edit mode (live preview)"),
-        ("Ctrl+Z", None, "Undo"),
-        ("Ctrl+Y / Ctrl+Shift+Z", "Cmd+Shift+Z", "Redo"),
+        ("edit", ["Ctrl+E"], None, "Toggle edit mode (live preview)"),
+        (None, "Ctrl+Z", "Cmd+Z", "Undo"),
+        (None, "Ctrl+Y / Ctrl+Shift+Z", "Cmd+Shift+Z", "Redo"),
     ]),
     ("Find", [
-        ("Ctrl+F", None, "Find"),
-        ("Ctrl+H", "Cmd+Option+F", "Find and replace"),
-        ("F3 / Shift+F3", "Cmd+G / Cmd+Shift+G", "Next / previous match"),
-        ("Esc", "Esc", "Close the find bar"),
+        ("find", ["Ctrl+F"], None, "Find"),
+        ("replace", ["Ctrl+H"], ["Ctrl+Alt+F"], "Find and replace"),
+        ("find_next", ["F3"], ["Ctrl+G", "F3"], "Next match"),
+        ("find_prev", ["Shift+F3"], ["Ctrl+Shift+G", "Shift+F3"], "Previous match"),
+        (None, "Esc", "Esc", "Close the find bar"),
     ]),
     ("View", [
-        ("Ctrl+D", None, "Cycle theme (Auto, Light, Dark)"),
-        ("Ctrl+= / Ctrl+-", None, "Zoom in / out (also Ctrl+scroll)"),
-        ("Ctrl+0", None, "Reset zoom to 100%"),
+        ("theme", ["Ctrl+D"], None, "Cycle theme (Auto, Light, Dark)"),
+        ("zoom_in", ["Ctrl+=", "Ctrl++"], None, "Zoom in (also Ctrl+scroll)"),
+        ("zoom_out", ["Ctrl+-"], None, "Zoom out"),
+        ("zoom_reset", ["Ctrl+0"], None, "Reset zoom to 100%"),
     ]),
     ("Help", [
-        ("Ctrl+,", None, "Preferences"),
-        ("Ctrl+? / F1", "Cmd+? / F1", "Keyboard shortcuts"),
+        ("preferences", ["Ctrl+,"], None, "Preferences"),
+        ("shortcuts", ["Ctrl+?", "Ctrl+/", "F1"], None, "Keyboard shortcuts"),
     ]),
 ]
+ACTIONS = {r[0]: r for _, rows in SHORTCUTS for r in rows if r[0]}
+# keys the user can't take: the fixed rows above and the editor's clipboard keys (purpose shown in the error)
+RESERVED_KEYS = {"Ctrl+Tab": "switching tabs", "Ctrl+Shift+Tab": "switching tabs", "Esc": "closing the find bar",
+                 "Ctrl+Z": "undo", "Ctrl+Y": "redo", "Ctrl+Shift+Z": "redo", "Ctrl+C": "copy", "Ctrl+X": "cut",
+                 "Ctrl+V": "paste", "Ctrl+A": "select all", **{"Alt+%d" % n: "jumping to a tab" for n in range(1, 10)}}
+RESERVED_KEYS_MAC = {"Meta+Tab": "switching tabs", "Meta+Shift+Tab": "switching tabs", "Esc": "closing the find bar",
+                     "Ctrl+Z": "undo", "Ctrl+Shift+Z": "redo", "Ctrl+C": "copy", "Ctrl+X": "cut", "Ctrl+V": "paste",
+                     "Ctrl+A": "select all", **{"Ctrl+%d" % n: "jumping to a tab" for n in range(1, 10)}}
+MODIFIERS = ["Ctrl", "Alt", "Shift", "Meta"]
+MOD_ALIASES = {"ctrl": "Ctrl", "control": "Ctrl", "cmd": "Ctrl", "command": "Ctrl", "alt": "Alt", "option": "Alt",
+               "shift": "Shift", "meta": "Meta", "super": "Meta", "win": "Meta"}
+KEY_NAMES = {n.lower(): n for n in ["PgDown", "PgUp", "Esc", "Del", "Ins", "Return", "Enter", "Backspace", "Tab",
+                                    "Left", "Right", "Up", "Down", "Home", "End", "Space"] + ["F%d" % i for i in range(1, 25)]}
+KEY_NAMES.update(pagedown="PgDown", pgdn="PgDown", pageup="PgUp", escape="Esc", delete="Del", insert="Ins",
+                 backtab="Tab", plus="+", minus="-", equal="=", comma=",")
+MAX_KEYS = 4
 
 
-def shortcut_sections(mac=False):
-    """SHORTCUTS with the keys for this platform: [(section, [(keys, action), ...]), ...]."""
+def norm_key(k):
+    """One key combination in the standard spelling ("ctrl+shift+t" -> "Ctrl+Shift+T"), or None if it isn't one."""
+    if not isinstance(k, str) or not k.strip() or len(k) > 40:
+        return None
+    k = k.strip()
+    if k.endswith("++"):
+        rest, key = k[:-2], "+"
+    elif k == "+":
+        rest, key = "", "+"
+    else:
+        rest, _, key = k.rpartition("+")
+    mods = set()
+    for m in (rest.split("+") if rest else []):
+        m = MOD_ALIASES.get(m.strip().lower())
+        if m is None:
+            return None
+        mods.add(m)
+    if key.lower() == "backtab":
+        mods.add("Shift")
+    if len(key) == 1:
+        if not key.isprintable() or key.isspace():
+            return None
+        key = key.upper()
+    else:
+        key = KEY_NAMES.get(key.strip().lower())
+        if key is None:
+            return None
+    return "+".join([m for m in MODIFIERS if m in mods] + [key])
+
+
+def key_label(k, mac=False):
+    """How a key is shown to the user: on macOS Ctrl -> Cmd, Alt -> Option, Meta -> Ctrl."""
+    if not mac:
+        return k
+    names = {"Ctrl": "Cmd", "Alt": "Option", "Meta": "Ctrl"}
+    parts = k[:-2].split("+") + ["+"] if k.endswith("++") else k.split("+")
+    return "+".join(names.get(p, p) for p in parts[:-1]) + ("+" if len(parts) > 1 else "") + parts[-1]
+
+
+def default_keys(aid, mac=False):
+    _, keys, mkeys, _ = ACTIONS[aid]
+    return list(mkeys if mac and mkeys is not None else keys)
+
+
+def clean_shortcuts(raw):
+    """Valid user overrides only: {action id: [keys]} ([] = no shortcut)."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for aid, keys in raw.items():
+        if aid in ACTIONS and isinstance(keys, list):
+            ks = []
+            for k in keys[:MAX_KEYS]:
+                k = norm_key(k)
+                if k and k not in ks:
+                    ks.append(k)
+            out[aid] = ks
+    return out
+
+
+def action_keys(settings, aid, mac=False):
+    """The keys for one action: the user's choice if they made one, else the default."""
+    custom = (settings or {}).get("shortcuts") or {}
+    return list(custom[aid]) if aid in custom else default_keys(aid, mac)
+
+
+def key_bindings(settings, mac=False):
+    """{key: action id} for every action. If a hand-edited file gives a key twice, the first action keeps it."""
+    out = {}
+    for aid in ACTIONS:
+        for k in action_keys(settings, aid, mac):
+            out.setdefault(k, aid)
+    return out
+
+
+def check_new_key(k, mac=False):
+    """Why `k` can't be a shortcut, or None if it can."""
+    if k is None:
+        return "That key can't be used as a shortcut."
+    mods = k.split("+")[:-1] if not k.endswith("++") else k[:-2].split("+")
+    key = "+" if k.endswith("++") or k == "+" else k.split("+")[-1]
+    if not set(mods) - {"Shift"} and not (key.startswith("F") and key[1:].isdigit()):
+        return ("Add Cmd, Option or Ctrl (or use an F key), so the shortcut doesn't get in the way of typing." if mac else
+                "Add Ctrl or Alt (or use an F key), so the shortcut doesn't get in the way of typing.")
+    why = (RESERVED_KEYS_MAC if mac else RESERVED_KEYS).get(k)
+    if why:
+        return "%s is kept for %s." % (key_label(k, mac), why)
+    return None
+
+
+def assign_key(settings, aid, keys, mac=False):
+    """Give action `aid` the keys `keys` ([] = none), taking them away from any other action.
+    Returns (new "shortcuts" setting, [ids of actions that lost a key]). Choices equal to the default aren't stored."""
+    keys = [k for k in (norm_key(k) for k in keys) if k]
+    cur = {a: action_keys(settings, a, mac) for a in ACTIONS}
+    lost = []
+    for a, ks in cur.items():
+        if a != aid and any(k in ks for k in keys):
+            cur[a] = [k for k in ks if k not in keys]
+            lost.append(a)
+    cur[aid] = keys
+    return {a: ks for a, ks in cur.items() if ks != default_keys(a, mac)}, lost
+
+
+def keys_text(keys, mac=False):
+    return " / ".join(key_label(k, mac) for k in keys) if keys else "None"
+
+
+def with_key(text, settings, aid, mac=False, also=""):
+    """A tooltip with the action's first key in brackets, if it has one: "Save (Ctrl+S)".
+    `also` is another way to do it: "Back (Alt+Left or mouse back button)"."""
+    ks = action_keys(settings, aid, mac)
+    ways = [key_label(ks[0], mac)] if ks else []
+    ways += [also] if also else []
+    return "%s (%s)" % (text, " or ".join(ways)) if ways else text
+
+
+def zoom_tip(settings, mac=False):
+    ins, outs, resets = (action_keys(settings, a, mac)[:1] for a in ("zoom_in", "zoom_out", "zoom_reset"))
+    keys = [key_label(k, mac) for k in ins + outs] + [("Cmd" if mac else "Ctrl") + "+scroll"]
+    return "Zoom: %s. Click%s to reset" % (" / ".join(keys), " or press " + key_label(resets[0], mac) if resets else "")
+
+
+# toolbar buttons whose tooltip names a shortcut: (window attribute, text, action id, other way to do it)
+KEY_TIPS = [("new_btn", "New blank Markdown file in a new tab", "new", ""),
+            ("open_btn", "Open a file in a new tab", "open", ""),
+            ("back_btn", "Back", "back", "mouse back button"),
+            ("fwd_btn", "Forward", "forward", "mouse forward button"),
+            ("edit_btn", "Edit this file with live preview", "edit", ""),
+            ("save_btn", "Save", "save", ""),
+            ("theme_btn", "Switch theme: Auto / Light / Dark", "theme", "")]
+
+
+def shortcut_rows(mac=False, settings=None):
+    """The Keyboard Shortcuts window: [(section, [(action id or None, keys text, what it does, customised?)])]."""
     out = []
     for title, rows in SHORTCUTS:
-        out.append((title, [((m if m else k.replace("Ctrl", "Cmd").replace("Alt+", "Option+")) if mac else k, a)
-                            for k, m, a in rows]))
+        items = []
+        for aid, keys, mkeys, what in rows:
+            if aid is None:
+                items.append((None, mkeys if mac else keys, what, False))
+            else:
+                ks = action_keys(settings, aid, mac)
+                items.append((aid, keys_text(ks, mac), what, ks != default_keys(aid, mac)))
+        out.append((title, items))
     return out
+
+
+def shortcut_sections(mac=False, settings=None):
+    """shortcut_rows without the ids: [(section, [(keys, what it does), ...]), ...]."""
+    return [(t, [(k, a) for _, k, a, _ in rows]) for t, rows in shortcut_rows(mac, settings)]
 
 
 def about_text(toolkit=""):
@@ -2684,6 +2854,54 @@ def run(argv):
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
     RUNNING = file_digest(os.path.realpath(__file__))   # what this process was started from
     CTRL, SHIFT, ALT = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.MOD1_MASK
+    GDK_KEY_NAMES = {"Page_Down": "PgDown", "Page_Up": "PgUp", "Escape": "Esc", "Delete": "Del", "Insert": "Ins",
+                     "Return": "Return", "KP_Enter": "Enter", "BackSpace": "Backspace", "Tab": "Tab",
+                     "ISO_Left_Tab": "Tab", "KP_Tab": "Tab", "Left": "Left", "Right": "Right", "Up": "Up",
+                     "Down": "Down", "Home": "Home", "End": "End", "space": "Space", "KP_Space": "Space"}
+
+    def event_key(ev):
+        """A key press as a shortcut string ("Ctrl+Shift+T", "Ctrl++" for Ctrl+Shift+= or the keypad +), or None.
+        Shift is dropped for symbols it produced (Ctrl+? not Ctrl+Shift+?) and kept for letters and named keys,
+        the way Qt and the SHORTCUTS table write them. Non-Latin layouts fall back to the first layout's letter."""
+        if getattr(ev, "is_modifier", False):
+            return None
+        kv = ev.keyval
+        ch = chr(Gdk.keyval_to_unicode(kv) or 0)
+        if ch.isalpha() and not ch.isascii():
+            try:
+                km = Gdk.Keymap.get_for_display(Gdk.Display.get_default())
+                ok, kv0 = km.translate_keyboard_state(ev.hardware_keycode, ev.state, 0)[:2]
+                if ok:
+                    kv, ch = kv0, chr(Gdk.keyval_to_unicode(kv0) or 0)
+            except (AttributeError, TypeError):
+                pass
+        state = ev.state
+        if ch.isprintable() and not ch.isspace() and ch != "\0":
+            name = ch.upper()
+            if not ch.isalpha():
+                state &= ~SHIFT
+        else:
+            n = Gdk.keyval_name(kv) or ""
+            name = GDK_KEY_NAMES.get(n) or (n if re.fullmatch(r"F\d{1,2}", n) else None)
+            if name is None:
+                return None
+            if n == "ISO_Left_Tab":
+                state |= SHIFT
+        mods = [m for m, mask in (("Ctrl", CTRL), ("Alt", ALT), ("Shift", SHIFT), ("Meta", Gdk.ModifierType.SUPER_MASK))
+                if state & mask]
+        return "+".join(mods + [name])
+
+    def gtk_accel(k):
+        """A shortcut string as a GTK accelerator (for the labels in the menu), or "" if GTK can't show it."""
+        mods = {"Ctrl": "<Control>", "Alt": "<Alt>", "Shift": "<Shift>", "Meta": "<Super>"}
+        parts = k[:-2].split("+") + ["+"] if k.endswith("++") else k.split("+")
+        key = parts[-1]
+        rev = {v: n for n, v in GDK_KEY_NAMES.items() if n not in ("ISO_Left_Tab", "KP_Tab", "KP_Space")}
+        if len(key) == 1:
+            name = Gdk.keyval_name(Gdk.unicode_to_keyval(ord(key.lower())))
+        else:
+            name = rev.get(key, key)
+        return "".join(mods[m] for m in parts[:-1]) + name if name else ""
 
     def iter_at_line(buf, n):
         r = buf.get_iter_at_line(n)
@@ -3259,38 +3477,30 @@ def run(argv):
 
             hb = Gtk.HeaderBar(show_close_button=True, title="mdview")
             self.set_titlebar(hb)
-            new_btn = Gtk.Button(label="New")
-            new_btn.set_tooltip_text("New blank Markdown file in a new tab (Ctrl+N)")
+            self.new_btn = new_btn = Gtk.Button(label="New")
             new_btn.connect("clicked", lambda *a: self.new_blank())
             hb.pack_start(new_btn)
-            open_btn = Gtk.Button(label="Open")
-            open_btn.set_tooltip_text("Open a file in a new tab (Ctrl+O)")
+            self.open_btn = open_btn = Gtk.Button(label="Open")
             open_btn.connect("clicked", lambda *a: self.open_dialog())
             hb.pack_start(open_btn)
             self.back_btn = Gtk.Button(label="◀")
-            self.back_btn.set_tooltip_text("Back (Alt+Left or mouse back button)")
             self.back_btn.connect("clicked", lambda *a: self.nav(True))
             self.fwd_btn = Gtk.Button(label="▶")
-            self.fwd_btn.set_tooltip_text("Forward (Alt+Right or mouse forward button)")
             self.fwd_btn.connect("clicked", lambda *a: self.nav(False))
             hb.pack_start(self.back_btn)
             hb.pack_start(self.fwd_btn)
             self.edit_btn = Gtk.ToggleButton(label="✎ Edit")
-            self.edit_btn.set_tooltip_text("Edit this file with live preview (Ctrl+E)")
             self.edit_hid = self.edit_btn.connect("toggled", self.on_edit_toggled)
             hb.pack_start(self.edit_btn)
             self.save_btn = Gtk.Button(label="💾 Save")
-            self.save_btn.set_tooltip_text("Save (Ctrl+S)")
             self.save_btn.set_no_show_all(True)
             self.save_btn.connect("clicked", lambda *a: self.save())
             hb.pack_start(self.save_btn)
             hb.pack_end(self.build_menu())
             self.theme_btn = Gtk.Button()
-            self.theme_btn.set_tooltip_text("Switch theme: Auto / Light / Dark (Ctrl+D)")
             self.theme_btn.connect("clicked", lambda *a: self.cycle_theme())
             hb.pack_end(self.theme_btn)
             self.zoom_btn = Gtk.Button(label="%d%%" % round(self.zoom * 100))
-            self.zoom_btn.set_tooltip_text("Zoom: Ctrl+= / Ctrl+- / Ctrl+scroll. Click or press Ctrl+0 to reset")
             self.zoom_btn.connect("clicked", lambda *a: self.zoom_by(0))
             hb.pack_end(self.zoom_btn)
             self.update_btn = Gtk.Button(label="⬆ Update available")
@@ -3316,27 +3526,23 @@ def run(argv):
             vbox.pack_start(self.build_findbar(), False, False, 0)
             self.add(vbox)
 
-            ag = Gtk.AccelGroup()
+            ag = Gtk.AccelGroup()   # undo/redo only; the changeable shortcuts go through on_key_press
             self.add_accel_group(ag)
-            shortcuts = (("n", self.new_blank), ("o", self.open_dialog), ("r", self.reload), ("d", self.cycle_theme), ("s", self.save),
-                         ("e", lambda: self.edit_btn.set_active(not self.edit_btn.get_active())),
-                         ("f", self.open_find), ("h", lambda: self.open_find(True)),
-                         ("w", self.close_current), ("q", self.close), ("<Shift>t", self.reopen_closed),
-                         ("comma", self.show_preferences))
-            for key, fn in shortcuts:
-                k, mod = Gtk.accelerator_parse("<Control>" + key)
-                ag.connect(k, mod, 0, lambda *a, fn=fn: fn() or True)
-            for accel, back in (("F3", False), ("<Shift>F3", True)):
-                k, mod = Gtk.accelerator_parse(accel)
-                ag.connect(k, mod, 0, lambda *a, back=back: self.find_step(back) or True)
             for accel, redo in (("<Control>z", False), ("<Control>y", True), ("<Control><Shift>z", True)):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
-            for accel, step in (("<Control>equal", 1), ("<Control>plus", 1), ("<Control>KP_Add", 1),
-                                ("<Control>minus", -1), ("<Control>KP_Subtract", -1),
-                                ("<Control>0", 0), ("<Control>KP_0", 0)):
-                k, mod = Gtk.accelerator_parse(accel)
-                ag.connect(k, mod, 0, lambda *a, step=step: self.zoom_by(step) or True)
+            self.actions = {"new": self.new_blank, "open": self.open_dialog, "save": self.save, "reload": self.reload,
+                            "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
+                            "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
+                            "quit": self.close, "back": lambda: self.nav(True),
+                            "forward": lambda: self.nav(False),
+                            "edit": lambda: self.edit_btn.set_active(not self.edit_btn.get_active()),
+                            "find": self.open_find, "replace": lambda: self.open_find(True),
+                            "find_next": lambda: self.find_step(False), "find_prev": lambda: self.find_step(True),
+                            "theme": self.cycle_theme, "zoom_in": lambda: self.zoom_by(1),
+                            "zoom_out": lambda: self.zoom_by(-1), "zoom_reset": lambda: self.zoom_by(0),
+                            "preferences": self.show_preferences, "shortcuts": self.show_shortcuts}
+            self.apply_shortcuts()
             self.sync_theme_ui()
             self.check_update()
             GLib.timeout_add(1000, self.poll)
@@ -3357,19 +3563,19 @@ def run(argv):
             btn.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
             btn.set_tooltip_text("Menu")
             menu = Gtk.Menu()
-            for label, accel, fn in (("Preferences", "<Control>comma", self.show_preferences),
-                                     ("Keyboard Shortcuts", "<Control>question", self.show_shortcuts),
-                                     (None, None, None),
-                                     ("Check for Updates", None, self.check_updates_now),
-                                     ("Report an Issue", None, lambda: self.open_uri(ISSUES_PAGE)),
-                                     ("About mdview", None, self.show_about)):
+            self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
+            for label, aid, fn in (("Preferences", "preferences", self.show_preferences),
+                                   ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts),
+                                   (None, None, None),
+                                   ("Check for Updates", None, self.check_updates_now),
+                                   ("Report an Issue", None, lambda: self.open_uri(ISSUES_PAGE)),
+                                   ("About mdview", None, self.show_about)):
                 if label is None:
                     menu.append(Gtk.SeparatorMenuItem())
                     continue
                 item = Gtk.MenuItem(label=label)
-                if accel:
-                    k, mod = Gtk.accelerator_parse(accel)
-                    item.get_child().set_accel(k, mod)
+                if aid:
+                    self.menu_keys[aid] = item
                 item.connect("activate", lambda *a, fn=fn: fn())
                 menu.append(item)
             menu.show_all()
@@ -3406,6 +3612,8 @@ def run(argv):
                     d.view.run_javascript(width_js(value), None, None, None)
             elif key == "check_updates" and value and update_check_enabled():
                 self.check_release()
+            elif key == "shortcuts":
+                self.apply_shortcuts()
             else:
                 for d in self.docs:
                     d.apply_zoom()   # font, size and wrapping
@@ -3512,36 +3720,153 @@ def run(argv):
             self.prefs = dlg
             dlg.show_all()
 
+        def apply_shortcuts(self):
+            """(Re)read the shortcuts from the settings: key map, menu labels, tooltips, the Shortcuts window."""
+            self.key_map = key_bindings(self.settings)
+            for aid, item in getattr(self, "menu_keys", {}).items():
+                ks = action_keys(self.settings, aid)
+                k, mod = Gtk.accelerator_parse(gtk_accel(ks[0])) if ks else (0, 0)
+                item.get_child().set_accel(k, mod)
+            for attr, text, aid, also in KEY_TIPS:
+                getattr(self, attr).set_tooltip_text(with_key(text, self.settings, aid, also=also))
+            self.zoom_btn.set_tooltip_text(zoom_tip(self.settings))
+            for d in getattr(self, "docs", []):
+                if getattr(d, "close_btn", None):
+                    d.close_btn.set_tooltip_text(with_key("Close tab", self.settings, "close_tab"))
+            if getattr(self, "keys_win", None):
+                self.fill_shortcuts()
+
         def show_shortcuts(self):
             if getattr(self, "keys_win", None):
                 self.keys_win.present()
                 return
             win = Gtk.Window(title="Keyboard Shortcuts", transient_for=self)
-            win.set_default_size(560, 760)
+            win.set_default_size(620, 780)
             win.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
             win.connect("destroy", lambda *a: setattr(self, "keys_win", None))
-            win.connect("key-press-event", lambda w, ev: ev.keyval == Gdk.KEY_Escape and (w.destroy() or True))
-            grid = Gtk.Grid(row_spacing=6, column_spacing=24, border_width=20)
+            win.connect("key-press-event", self.on_shortcuts_key)
+            self.capturing = None
+            self.keys_grid = Gtk.Grid(row_spacing=6, column_spacing=18, border_width=20)
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sw.add(self.keys_grid)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.pack_start(sw, True, True, 0)
+            self.keys_status = Gtk.Label(xalign=0, wrap=True, margin_start=20, margin_end=20, margin_top=8)
+            self.keys_status.set_text("Click a shortcut to change it.")
+            box.pack_start(self.keys_status, False, False, 0)
+            bar = Gtk.Box(spacing=8, border_width=12)
+            reset = Gtk.Button(label="Reset All")
+            reset.set_tooltip_text("Put every shortcut back to its default")
+            reset.connect("clicked", lambda *a: self.reset_shortcuts())
+            bar.pack_start(reset, False, False, 0)
+            close = Gtk.Button(label="Close")
+            close.connect("clicked", lambda *a: win.destroy())
+            bar.pack_end(close, False, False, 0)
+            box.pack_start(bar, False, False, 0)
+            win.add(box)
+            self.keys_win = win
+            self.fill_shortcuts()
+            win.show_all()
+
+        def fill_shortcuts(self):
+            grid = self.keys_grid
+            for c in grid.get_children():
+                grid.remove(c)
+            self.keys_buttons = {}
             row = 0
-            for title, rows in shortcut_sections():
+            for title, rows in shortcut_rows(False, self.settings):
                 lbl = Gtk.Label(xalign=0)
                 lbl.set_markup("<b>%s</b>" % GLib.markup_escape_text(title))
                 if row:
                     lbl.set_margin_top(12)
-                grid.attach(lbl, 0, row, 2, 1)
+                grid.attach(lbl, 0, row, 3, 1)
                 row += 1
-                for keys, action in rows:
-                    k = Gtk.Label(xalign=0, margin_start=12)
-                    k.set_markup("<tt>%s</tt>" % GLib.markup_escape_text(keys))
-                    grid.attach(k, 0, row, 1, 1)
-                    grid.attach(Gtk.Label(label=action, xalign=0, wrap=True), 1, row, 1, 1)
+                for aid, keys, what, custom in rows:
+                    grid.attach(Gtk.Label(label=what, xalign=0, wrap=True, margin_start=12, hexpand=True), 0, row, 1, 1)
+                    if aid is None:
+                        k = Gtk.Label(xalign=0)
+                        k.set_markup("<tt>%s</tt>" % GLib.markup_escape_text(keys))
+                        k.set_tooltip_text("This shortcut can't be changed")
+                        k.set_margin_start(6)
+                    else:
+                        k = Gtk.Button(label=keys)
+                        k.get_child().set_xalign(0)
+                        k.set_tooltip_text("Click, then press the new shortcut")
+                        if custom:
+                            k.get_child().set_markup("<b>%s</b>" % GLib.markup_escape_text(keys))
+                        k.connect("clicked", lambda b, aid=aid: self.start_capture(aid))
+                        self.keys_buttons[aid] = k
+                        undo = Gtk.Button.new_from_icon_name("edit-undo-symbolic", Gtk.IconSize.MENU)
+                        undo.set_relief(Gtk.ReliefStyle.NONE)
+                        undo.set_tooltip_text("Back to the default (%s)" % keys_text(default_keys(aid)))
+                        undo.set_sensitive(custom)
+                        undo.connect("clicked", lambda b, aid=aid: self.set_action_keys(aid, default_keys(aid)))
+                        grid.attach(undo, 2, row, 1, 1)
+                    grid.attach(k, 1, row, 1, 1)
                     row += 1
-            sw = Gtk.ScrolledWindow()
-            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            sw.add(grid)
-            win.add(sw)
-            self.keys_win = win
-            win.show_all()
+            grid.show_all()
+
+        def start_capture(self, aid):
+            if self.capturing in self.keys_buttons:
+                self.keys_buttons[self.capturing].set_label(keys_text(action_keys(self.settings, self.capturing)))
+            self.capturing = aid
+            self.keys_buttons[aid].set_label("Press a shortcut...")
+            self.keys_status.set_text("Press the new shortcut for \u201c%s\u201d. Esc cancels, Backspace removes it."
+                                      % ACTIONS[aid][3])
+
+        def on_shortcuts_key(self, win, ev):
+            state = ev.state & Gtk.accelerator_get_default_mod_mask()
+            if self.capturing is None:
+                if ev.keyval == Gdk.KEY_Escape and not state:
+                    win.destroy()
+                    return True
+                return False
+            if ev.is_modifier:
+                return True
+            if not state and ev.keyval == Gdk.KEY_Escape:
+                self.capture_key(None)
+            elif not state and ev.keyval in (Gdk.KEY_BackSpace, Gdk.KEY_Delete):
+                self.capture_key("")
+            else:
+                self.capture_key(event_key(ev) or "?")
+            return True
+
+        def capture_key(self, k):
+            """The key pressed while changing a shortcut: None = cancel, "" = no shortcut, else a key string."""
+            aid, self.capturing = self.capturing, None
+            if aid is None:
+                return
+            if k is None:
+                self.keys_buttons[aid].set_label(keys_text(action_keys(self.settings, aid)))
+                self.keys_status.set_text("Click a shortcut to change it.")
+                return
+            if k:
+                k = norm_key(k)
+                err = check_new_key(k)
+                if err:
+                    self.capturing = aid
+                    self.keys_status.set_text(err + " Try another, or press Esc.")
+                    return
+            self.set_action_keys(aid, [k] if k else [])
+
+        def set_action_keys(self, aid, keys):
+            new, lost = assign_key(self.settings, aid, keys)
+            self.capturing = None
+            self.set_setting("shortcuts", new)
+            what = ACTIONS[aid][3]
+            msg = ("\u201c%s\u201d: %s." % (what, keys_text(keys))) if keys else "\u201c%s\u201d has no shortcut now." % what
+            if lost:
+                msg += " Taken from " + ", ".join("\u201c%s\u201d" % ACTIONS[a][3] for a in lost) + "."
+            if getattr(self, "keys_win", None):
+                self.fill_shortcuts()   # also when nothing changed, to put the button's label back
+                self.keys_status.set_text(msg)
+
+        def reset_shortcuts(self):
+            self.capturing = None
+            self.set_setting("shortcuts", {})
+            if getattr(self, "keys_win", None):
+                self.keys_status.set_text("All shortcuts are back to their defaults.")
 
         def show_about(self):
             dlg = Gtk.AboutDialog(transient_for=self, modal=True)
@@ -3674,7 +3999,8 @@ def run(argv):
             close = Gtk.Button()
             close.set_relief(Gtk.ReliefStyle.NONE)
             close.set_focus_on_click(False)
-            close.set_tooltip_text("Close tab (Ctrl+W)")
+            close.set_tooltip_text(with_key("Close tab", self.settings, "close_tab"))
+            d.close_btn = close
             close.add(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU))
             close.connect("clicked", lambda *a: self.close_doc(d))
             d.tab_box.pack_start(d.tab_label, True, True, 0)
@@ -3963,14 +4289,9 @@ def run(argv):
             if self.switching and key == Gdk.KEY_Escape:
                 self.mru_cancel()
                 return True
-            if (state & CTRL and key in (Gdk.KEY_question, Gdk.KEY_slash)) or (not state and key == Gdk.KEY_F1):
-                self.show_shortcuts()
-                return True
-            if state == CTRL and key in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
-                self.step_tab(1 if key == Gdk.KEY_Page_Down else -1)
-                return True
-            if state == ALT and key in (Gdk.KEY_Left, Gdk.KEY_Right) and self.doc is not None:
-                self.doc.go(key == Gdk.KEY_Left)
+            aid = self.key_map.get(event_key(ev))
+            if aid:
+                self.actions[aid]()
                 return True
             if state == ALT and Gdk.KEY_1 <= key <= Gdk.KEY_9:
                 n = key - Gdk.KEY_1
@@ -4581,7 +4902,7 @@ def run_qt(argv):
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                                   QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                    QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
                                    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
                                    QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
@@ -4717,6 +5038,66 @@ def run_qt(argv):
             if t == QEvent.Type.MouseButtonPress and self.win.mouse_nav(ev.button()):
                 return True
             return False
+
+    QT_MODIFIER_KEYS = {Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr,
+                        Qt.Key.Key_CapsLock, Qt.Key.Key_NumLock, Qt.Key.Key_unknown}
+
+    def qt_event_key(ev):
+        """A key press as a shortcut string like the SHORTCUTS table writes it, or None (a modifier on its own).
+        Shift is dropped for symbols it produced (Ctrl+? not Ctrl+Shift+?) and kept for letters and named keys."""
+        key = Qt.Key(ev.key()) if not isinstance(ev.key(), Qt.Key) else ev.key()
+        if key in QT_MODIFIER_KEYS:
+            return None
+        mods = ev.modifiers()
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if key == Qt.Key.Key_Backtab:
+            key, shift = Qt.Key.Key_Tab, True
+        name = QKeySequence(key.value).toString(QKeySequence.SequenceFormat.PortableText)
+        if not name:
+            return None
+        if len(name) == 1 and not name.isalpha():
+            shift = False
+        parts = [m for m, flag in (("Ctrl", Qt.KeyboardModifier.ControlModifier), ("Alt", Qt.KeyboardModifier.AltModifier),
+                                    ("Meta", Qt.KeyboardModifier.MetaModifier)) if mods & flag]
+        if shift:
+            parts.append("Shift")
+        return norm_key("+".join(parts + [name])) or "?"
+
+    class KeyButton(QPushButton):
+        """A shortcut in the Keyboard Shortcuts window. While `capturing`, the next key press goes to `on_key`
+        (None = Esc, cancel; "" = Backspace/Delete, no shortcut; else the key string) instead of the dialog."""
+        def __init__(self, text, on_key):
+            super().__init__(text)
+            self.on_key = on_key
+            self.capturing = False
+            self.setAutoDefault(False)
+            self.setStyleSheet("QPushButton { text-align: left; padding: 3px 8px; }")
+
+        def start(self):
+            self.capturing = True
+            self.setText("Press a shortcut...")
+            self.setFocus()
+
+        def stop(self, text):
+            self.capturing = False
+            self.setText(text)
+
+        def event(self, ev):
+            if self.capturing and ev.type() == QEvent.Type.ShortcutOverride:
+                ev.accept()   # no shortcut fires while listening
+                return True
+            if self.capturing and ev.type() == QEvent.Type.KeyPress:
+                plain = not (ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+                if plain and ev.key() == Qt.Key.Key_Escape:
+                    self.on_key(None)
+                elif plain and ev.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+                    self.on_key("")
+                else:
+                    k = qt_event_key(ev)
+                    if k is not None:
+                        self.on_key(k)
+                return True
+            return super().event(ev)
 
     class TabBar(QTabBar):
         def tabSizeHint(self, i):   # long file names are elided rather than widening the tab
@@ -5377,18 +5758,17 @@ def run_qt(argv):
                 (b.toggled if checkable else b.clicked).connect(fn)
                 return b
 
-            mod = "Cmd" if MAC else "Ctrl"
-            back_key = "Cmd+[" if MAC else "Alt+Left"
-            fwd_key = "Cmd+]" if MAC else "Alt+Right"
-            tb.addWidget(button("New", f"New blank Markdown file in a new tab ({mod}+N)", lambda: self.new_blank()))
-            tb.addWidget(button("Open", f"Open a file in a new tab ({mod}+O)", lambda: self.open_dialog()))
-            self.back_btn = button("◀", f"Back ({back_key} or mouse back button)", lambda: self.nav(True))
-            self.fwd_btn = button("▶", f"Forward ({fwd_key} or mouse forward button)", lambda: self.nav(False))
+            self.new_btn = button("New", "", lambda: self.new_blank())   # tooltips: apply_shortcuts
+            tb.addWidget(self.new_btn)
+            self.open_btn = button("Open", "", lambda: self.open_dialog())
+            tb.addWidget(self.open_btn)
+            self.back_btn = button("◀", "", lambda: self.nav(True))
+            self.fwd_btn = button("▶", "", lambda: self.nav(False))
             tb.addWidget(self.back_btn)
             tb.addWidget(self.fwd_btn)
-            self.edit_btn = button("✎ Edit", f"Edit this file with live preview ({mod}+E)", self.on_edit_toggled, True)
+            self.edit_btn = button("✎ Edit", "", self.on_edit_toggled, True)
             tb.addWidget(self.edit_btn)
-            self.save_btn = button("💾 Save", f"Save ({mod}+S)", lambda: self.save())
+            self.save_btn = button("💾 Save", "", lambda: self.save())
             self.save_act = tb.addWidget(self.save_btn)
             self.save_act.setVisible(False)
             spacer = QWidget()
@@ -5399,11 +5779,9 @@ def run_qt(argv):
                                           " padding:3px 10px; } QPushButton:hover { background:#1a7f37; }")
             self.update_act = tb.addWidget(self.update_btn)
             self.update_act.setVisible(False)
-            self.zoom_btn = button("%d%%" % round(self.zoom * 100),
-                                   f"Zoom: {mod}+= / {mod}+- / {mod}+scroll. Click or press {mod}+0 to reset",
-                                   lambda: self.zoom_by(0))
+            self.zoom_btn = button("%d%%" % round(self.zoom * 100), "", lambda: self.zoom_by(0))
             tb.addWidget(self.zoom_btn)
-            self.theme_btn = button("", f"Switch theme: Auto / Light / Dark ({mod}+D)", lambda: self.cycle_theme())
+            self.theme_btn = button("", "", lambda: self.cycle_theme())
             tb.addWidget(self.theme_btn)
             tb.addWidget(self.build_menu())
 
@@ -5438,28 +5816,18 @@ def run_qt(argv):
                     sc.setContext(Qt.ShortcutContext.WindowShortcut)
                     sc.activated.connect(fn)
 
-            key("Ctrl+N", self.new_blank)
-            key("Ctrl+O", self.open_dialog)
-            key("Ctrl+R", self.reload)
-            key("Ctrl+D", self.cycle_theme)
-            key("Ctrl+S", self.save)
-            key("Ctrl+E", lambda: self.edit_btn.toggle())
-            key("Ctrl+F", self.open_find)
-            key(["Ctrl+Alt+F"] if MAC else ["Ctrl+H"], lambda: self.open_find(True))
-            key("Ctrl+W", self.close_current)
-            key("Ctrl+Shift+T", self.reopen_closed)
-            key("Ctrl+Q", self.close)
-            key("Ctrl+,", self.show_preferences)
-            key(["Ctrl+?", "Ctrl+/", "F1"], self.show_shortcuts)
-            key(["F3", "Ctrl+G"], lambda: self.find_step(False))
-            key(["Shift+F3", "Ctrl+Shift+G"], lambda: self.find_step(True))
-            key(["Ctrl+=", "Ctrl++"], lambda: self.zoom_by(1))
-            key("Ctrl+-", lambda: self.zoom_by(-1))
-            key("Ctrl+0", lambda: self.zoom_by(0))
-            key("Ctrl+PgDown", lambda: self.step_tab(1))
-            key("Ctrl+PgUp", lambda: self.step_tab(-1))
-            key(back_key, lambda: self.nav(True))
-            key(fwd_key, lambda: self.nav(False))
+            self.actions = {"new": self.new_blank, "open": self.open_dialog, "save": self.save, "reload": self.reload,
+                            "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
+                            "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
+                            "quit": self.close, "back": lambda: self.nav(True), "forward": lambda: self.nav(False),
+                            "edit": lambda: self.edit_btn.toggle(), "find": self.open_find,
+                            "replace": lambda: self.open_find(True), "find_next": lambda: self.find_step(False),
+                            "find_prev": lambda: self.find_step(True), "theme": self.cycle_theme,
+                            "zoom_in": lambda: self.zoom_by(1), "zoom_out": lambda: self.zoom_by(-1),
+                            "zoom_reset": lambda: self.zoom_by(0), "preferences": self.show_preferences,
+                            "shortcuts": self.show_shortcuts}
+            self.key_objs = []   # the QShortcuts made from the settings (apply_shortcuts remakes them)
+            self.apply_shortcuts()
             for n in range(9):
                 key(("Ctrl+%d" if MAC else "Alt+%d") % (n + 1), lambda n=n: n < self.tabs.count() and self.tabs.setCurrentIndex(n))
             tab = "Meta" if MAC else "Ctrl"   # on macOS Qt's "Ctrl" is Cmd, and Cmd+Tab belongs to the system
@@ -5787,23 +6155,24 @@ def run_qt(argv):
         # ---------- menu: preferences, shortcuts, about ----------
         def build_menu(self):
             self.menu = QMenu(self)
-            items = (("Preferences...", "Ctrl+,", self.show_preferences, "PreferencesRole"),
-                     ("Keyboard Shortcuts", "Ctrl+?", self.show_shortcuts, None),
+            self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
+            items = (("Preferences...", "preferences", self.show_preferences, "PreferencesRole"),
+                     ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts, None),
                      (None, None, None, None),
                      ("Check for Updates", None, lambda: self.check_release(True), "ApplicationSpecificRole"),
                      ("Report an Issue", None, lambda: QDesktopServices.openUrl(QUrl(ISSUES_PAGE)), None),
                      ("About mdview", None, self.show_about, "AboutRole"))
             mac_menu = self.menuBar().addMenu("Help") if MAC else None   # roles move items to the app menu
-            for label, keys, fn, role in items:
+            for label, aid, fn, role in items:
                 if label is None:
                     self.menu.addSeparator()
                     continue
                 a = self.menu.addAction(label)
                 a.triggered.connect(fn)
-                if keys:   # shown in the menu; the window's QShortcut does the work
-                    a.setShortcut(QKeySequence(keys))
+                if aid:   # the key is shown in the menu; the window's QShortcut does the work
                     a.setShortcutVisibleInContextMenu(True)
                     a.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+                    self.menu_keys[aid] = a
                 if mac_menu is not None:
                     m = mac_menu.addAction(label)
                     m.triggered.connect(fn)
@@ -5832,6 +6201,8 @@ def run_qt(argv):
                     d.js(width_js(value))
             elif key == "check_updates" and value and update_check_enabled():
                 self.check_release()
+            elif key == "shortcuts":
+                self.apply_shortcuts()
             else:
                 for d in self.docs:
                     d.apply_zoom()   # font, size and wrapping
@@ -5937,38 +6308,146 @@ def run_qt(argv):
             self.prefs = dlg
             dlg.show()
 
+        def apply_shortcuts(self):
+            """(Re)make the QShortcuts from the settings; update menu keys, tooltips and the Shortcuts window."""
+            for sc in self.key_objs:
+                sc.setEnabled(False)
+                sc.setParent(None)
+                sc.deleteLater()
+            self.key_objs = []
+            for k, aid in key_bindings(self.settings, MAC).items():
+                sc = QShortcut(QKeySequence(k), self)
+                sc.setContext(Qt.ShortcutContext.WindowShortcut)
+                sc.activated.connect(lambda aid=aid: self.actions[aid]())
+                self.key_objs.append(sc)
+            for aid, a in getattr(self, "menu_keys", {}).items():
+                ks = action_keys(self.settings, aid, MAC)
+                a.setShortcut(QKeySequence(ks[0]) if ks else QKeySequence())
+            for attr, text, aid, also in KEY_TIPS:
+                getattr(self, attr).setToolTip(with_key(text, self.settings, aid, MAC, also))
+            self.zoom_btn.setToolTip(zoom_tip(self.settings, MAC))
+            if getattr(self, "keys_win", None):
+                self.fill_shortcuts()
+
         def show_shortcuts(self):
             if getattr(self, "keys_win", None):
                 self.keys_win.raise_()
                 self.keys_win.activateWindow()
                 return
-            rows = []
-            for title, items in shortcut_sections(MAC):
-                rows.append("<tr><td colspan='2' style='padding-top:12px'><b>%s</b></td></tr>" % htmlmod.escape(title))
-                rows += ["<tr><td style='padding:3px 24px 3px 12px; white-space:nowrap'><code>%s</code></td>"
-                         "<td style='padding:3px 0'>%s</td></tr>" % (htmlmod.escape(k), htmlmod.escape(a))
-                         for k, a in items]
             dlg = QDialog(self)
             dlg.setWindowTitle("Keyboard Shortcuts")
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             dlg.destroyed.connect(lambda *a: setattr(self, "keys_win", None))
-            dlg.resize(560, 760)
-            lbl = QLabel("<table>%s</table>" % "".join(rows))
-            lbl.setTextFormat(Qt.TextFormat.RichText)
-            lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-            lbl.setContentsMargins(12, 0, 12, 12)
-            area = QScrollArea()
-            area.setWidgetResizable(True)
-            area.setFrameShape(area.Shape.NoFrame)
-            area.setWidget(lbl)
+            dlg.resize(620, 780)
+            self.keys_area = QScrollArea()
+            self.keys_area.setWidgetResizable(True)
+            self.keys_area.setFrameShape(self.keys_area.Shape.NoFrame)
             col = QVBoxLayout(dlg)
-            col.addWidget(area)
+            col.addWidget(self.keys_area)
+            self.keys_status = QLabel("Click a shortcut to change it.")
+            self.keys_status.setWordWrap(True)
+            col.addWidget(self.keys_status)
             bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            reset = bb.addButton("Reset All", QDialogButtonBox.ButtonRole.ResetRole)
+            reset.setToolTip("Put every shortcut back to its default")
+            reset.setAutoDefault(False)
+            reset.clicked.connect(self.reset_shortcuts)
             bb.rejected.connect(dlg.close)
             col.addWidget(bb)
             self.keys_win = dlg
-            self.keys_label = lbl
+            self.fill_shortcuts()
             dlg.show()
+
+        def fill_shortcuts(self):
+            page = QWidget()
+            grid = QGridLayout(page)
+            grid.setContentsMargins(12, 0, 12, 12)
+            grid.setHorizontalSpacing(18)
+            grid.setColumnStretch(0, 1)
+            self.keys_buttons = {}
+            self.keys_text = []   # every row as "keys  what it does" (tests read it)
+            row = 0
+            for title, rows in shortcut_rows(MAC, self.settings):
+                h = QLabel("<b>%s</b>" % htmlmod.escape(title))
+                h.setContentsMargins(0, 12, 0, 0)
+                grid.addWidget(h, row, 0, 1, 3)
+                row += 1
+                for aid, keys, what, custom in rows:
+                    self.keys_text.append(keys + "  " + what)
+                    w = QLabel(what)
+                    w.setWordWrap(True)
+                    w.setContentsMargins(12, 0, 0, 0)
+                    grid.addWidget(w, row, 0)
+                    if aid is None:
+                        k = QLabel("<code>%s</code>" % htmlmod.escape(keys))
+                        k.setToolTip("This shortcut can't be changed")
+                        k.setContentsMargins(6, 0, 0, 0)
+                    else:
+                        k = KeyButton(keys, lambda key, aid=aid: self.capture_key(aid, key))
+                        k.setToolTip("Click, then press the new shortcut")
+                        k.clicked.connect(lambda checked=False, aid=aid: self.start_capture(aid))
+                        if custom:
+                            f = k.font()
+                            f.setBold(True)
+                            k.setFont(f)
+                        self.keys_buttons[aid] = k
+                        undo = QPushButton("↺")
+                        undo.setToolTip("Back to the default (%s)" % keys_text(default_keys(aid, MAC), MAC))
+                        undo.setEnabled(custom)
+                        undo.setAutoDefault(False)
+                        undo.setFlat(True)
+                        undo.clicked.connect(lambda checked=False, aid=aid: self.set_action_keys(aid, default_keys(aid, MAC)))
+                        grid.addWidget(undo, row, 2)
+                    grid.addWidget(k, row, 1)
+                    row += 1
+            grid.setRowStretch(row, 1)
+            bar = self.keys_area.verticalScrollBar().value()
+            self.keys_area.setWidget(page)
+            self.keys_area.verticalScrollBar().setValue(bar)
+            self.keys_label = page   # older tests/tools look for this name
+
+        def start_capture(self, aid):
+            for a, b in self.keys_buttons.items():
+                if b.capturing and a != aid:
+                    b.stop(keys_text(action_keys(self.settings, a, MAC), MAC))
+            self.keys_buttons[aid].start()
+            self.keys_status.setText("Press the new shortcut for \u201c%s\u201d. Esc cancels, Backspace removes it."
+                                     % ACTIONS[aid][3])
+
+        def capture_key(self, aid, k):
+            """The key pressed while changing a shortcut: None = cancel, "" = no shortcut, else a key string."""
+            b = self.keys_buttons.get(aid)
+            if k is None:
+                if b:
+                    b.stop(keys_text(action_keys(self.settings, aid, MAC), MAC))
+                self.keys_status.setText("Click a shortcut to change it.")
+                return
+            if k:
+                k = norm_key(k)
+                err = check_new_key(k, MAC)
+                if err:
+                    self.keys_status.setText(err + " Try another, or press Esc.")
+                    return   # still listening
+            if b:
+                b.capturing = False
+            self.set_action_keys(aid, [k] if k else [])
+
+        def set_action_keys(self, aid, keys):
+            new, lost = assign_key(self.settings, aid, keys, MAC)
+            self.set_setting("shortcuts", new)
+            what = ACTIONS[aid][3]
+            msg = ("\u201c%s\u201d: %s." % (what, keys_text(keys, MAC))) if keys else \
+                "\u201c%s\u201d has no shortcut now." % what
+            if lost:
+                msg += " Taken from " + ", ".join("\u201c%s\u201d" % ACTIONS[a][3] for a in lost) + "."
+            if getattr(self, "keys_win", None):
+                self.fill_shortcuts()   # also when nothing changed, to put the button's label back
+                self.keys_status.setText(msg)
+
+        def reset_shortcuts(self):
+            self.set_setting("shortcuts", {})
+            if getattr(self, "keys_win", None):
+                self.keys_status.setText("All shortcuts are back to their defaults.")
 
         def show_about(self):
             from PySide6 import __version__ as pyside

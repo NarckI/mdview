@@ -148,11 +148,19 @@ Open them from the ☰ menu or with `Ctrl+,` (`Cmd+,` on macOS). Changes apply a
 - **Open files in edit mode**: show the editor next to the preview whenever a file is opened
 - **Sync scrolling** between the editor and the preview (on by default)
 - **Check GitHub for new versions** (on by default; **Check for Updates** in the menu always works)
+- Keyboard shortcuts are changed in their own window: see [Shortcuts](#shortcuts)
 
 They are saved in `settings.json` in the config folder (`~/.config/mdview` on Linux, `%APPDATA%\mdview` on
 Windows, `~/Library/Application Support/mdview` on macOS), next to the theme and zoom level.
 
 ## Shortcuts
+
+These are the defaults. To change one, open **Keyboard Shortcuts** (☰ menu, `Ctrl+?` or `F1`), click its key and
+press the new one (`Esc` cancels, `Backspace` removes the shortcut). A key already used by another action moves to
+the new one; ↺ puts a single shortcut back and **Reset All** puts them all back. Your choices are saved in
+`settings.json` (`"shortcuts": {"replace": ["Ctrl+Shift+F"]}`), using `Ctrl` for Cmd on macOS. Tab switching
+(`Ctrl+Tab`, `Alt+1`...`9`), undo/redo, copy/paste and `Esc` stay fixed, and a shortcut needs `Ctrl` or `Alt` unless
+it is an F key, so it can't get in the way of typing.
 
 | Key | Action |
 | --- | --- |
@@ -161,7 +169,7 @@ Windows, `~/Library/Application Support/mdview` on macOS), next to the theme and
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+Shift+T` | Reopen the last closed tab (with its undo history) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to the previous / next tab in most-recently-used order (hold `Ctrl`, tap `Tab` to go further back, release to switch, `Esc` to cancel) |
-| `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous tab in tab-bar order |
+| `Ctrl+PgDown` / `Ctrl+PgUp` | Next / previous tab in tab-bar order |
 | `Alt+1` ... `Alt+9` | Jump to that tab |
 | `Alt+Left` / `Alt+Right`, mouse back / forward | Back / forward through followed links in this tab |
 | `Ctrl+E` | Toggle edit mode |
@@ -170,12 +178,12 @@ Windows, `~/Library/Application Support/mdview` on macOS), next to the theme and
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
 | `Ctrl+D` | Cycle theme (Auto, Light, Dark) |
-| `Ctrl+=` / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
+| `Ctrl+=` (or `Ctrl++`) / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
 | `Ctrl+0` | Reset zoom to 100% |
 | `Ctrl+R` | Reload from disk |
 | `Ctrl+Q` | Quit |
 | `Ctrl+,` | Preferences |
-| `Ctrl+?` / `F1` | Keyboard shortcuts window |
+| `Ctrl+?` / `F1` | Keyboard shortcuts window (where you can change them) |
 
 ## Troubleshooting
 

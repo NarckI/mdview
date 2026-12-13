@@ -295,9 +295,67 @@ OE = write("open-in-edit.md", "# hi\n")
 w.open_path(OE)
 check(w.doc.path == os.path.realpath(OE) and w.doc.editing(), "open in edit mode")
 w.set_setting("open_in_edit", False)
+# ---- keyboard shortcuts: change, clash, refuse, remove, reset ----
+from PySide6.QtCore import Qt  # noqa: E402
+MAC = sys.platform == "darwin"
+from PySide6.QtGui import QKeyEvent  # noqa: E402
 w.show_shortcuts()
-check("Ctrl+Shift+T" in w.keys_label.text() or "Cmd+Shift+T" in w.keys_label.text(), "shortcuts window lists the keys")
+pump(0.1)
+check(any(t.startswith(("Ctrl+Shift+T", "Cmd+Shift+T")) for t in w.keys_text), "shortcuts window lists the keys")
+check(len(w.key_objs) == len(M.key_bindings({}, MAC)), "one QShortcut per default key")
+w.start_capture("replace")
+kb = w.keys_buttons["replace"]
+check(kb.capturing and kb.text() == "Press a shortcut...", "clicking a shortcut listens for a key")
+
+
+def send(widget, key, mods=Qt.KeyboardModifier.NoModifier, text=""):
+    QApplication.sendEvent(widget, QKeyEvent(QEvent.Type.KeyPress, key, mods, text))
+
+
+send(kb, Qt.Key.Key_Shift, Qt.KeyboardModifier.ShiftModifier)
+check(kb.capturing, "a modifier on its own keeps listening")
+send(kb, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, "F")
+check(w.settings["shortcuts"] == {"replace": ["Ctrl+Shift+F"]} and M.load_settings()["shortcuts"] == {"replace": ["Ctrl+Shift+F"]},
+      "key press captured and saved")
+check(w.keys_buttons["replace"].text() == M.key_label("Ctrl+Shift+F", MAC), "window shows the new key")
+seqs = [sc.key().toString() for sc in w.key_objs]
+check("Ctrl+Shift+F" in seqs and "Ctrl+H" not in seqs, "QShortcuts remade with the new key")
+w.start_capture("save")
+send(w.keys_buttons["save"], Qt.Key.Key_Question, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, "?")
+check(M.action_keys(w.settings, "save", MAC) == ["Ctrl+?"] and M.action_keys(w.settings, "shortcuts", MAC)[0] == "Ctrl+/",
+      "Ctrl+Shift+/ is stored as Ctrl+? and taken from Keyboard shortcuts")
+check("Taken from" in w.keys_status.text(), "the window says where the key came from")
+w.start_capture("open")
+b = w.keys_buttons["open"]
+send(b, Qt.Key.Key_K, text="k")
+check(b.capturing and "doesn't get in the way" in w.keys_status.text(), "a plain letter is refused, still listening")
+send(b, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier, "z")
+check(b.capturing and "undo" in w.keys_status.text(), "a reserved key is refused")
+send(b, Qt.Key.Key_Escape)
+check(not b.capturing and b.text() == M.key_label("Ctrl+O", MAC), "Esc cancels")
+check(w.keys_win is not None and w.keys_win.isVisible(), "Esc while listening doesn't close the window")
+w.start_capture("quit")
+send(w.keys_buttons["quit"], Qt.Key.Key_Backspace)
+check(w.settings["shortcuts"].get("quit") == [] and w.keys_buttons["quit"].text() == "None", "Backspace removes a shortcut")
+w.start_capture("shortcuts")
+send(w.keys_buttons["shortcuts"], Qt.Key.Key_F2)
+mk = [a for a in w.menu.actions() if a.text() == "Keyboard Shortcuts"][0]
+check(mk.shortcut().toString() == "F2", "menu shows the new key")
+w.start_capture("edit")
+send(w.keys_buttons["edit"], Qt.Key.Key_E, Qt.KeyboardModifier.AltModifier, "e")
+check(w.edit_btn.toolTip().endswith("(%s)" % M.key_label("Alt+E", MAC)), "tooltip shows the new key (" + w.edit_btn.toolTip() + ")")
+w.set_action_keys("edit", M.default_keys("edit", MAC))
+check("edit" not in w.settings["shortcuts"], "back to the default is not stored")
+fired = []
+w.actions["edit"] = lambda: fired.append("edit")
+w.key_objs[[sc.key().toString() for sc in w.key_objs].index("Ctrl+E")].activated.emit()
+check(fired == ["edit"], "a QShortcut runs its action")
+w.reset_shortcuts()
+check(w.settings["shortcuts"] == {} and M.load_settings()["shortcuts"] == {}, "Reset All")
+check(w.keys_buttons["replace"].text() == M.key_label(M.default_keys("replace", MAC)[0], MAC), "window shows the defaults again")
+w.actions["edit"] = lambda: w.edit_btn.toggle()
 w.keys_win.close()
+pump(0.1)
 w.show_about()
 check(M.VERSION in w.about_box.text() and "Qt " in w.about_box.informativeText(), "about box shows version and libraries")
 w.about_box.close()

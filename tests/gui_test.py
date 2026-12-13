@@ -8,7 +8,8 @@ appears on screen. Files are written to a temporary folder."""
 import importlib.util, importlib.machinery, json, os, sys, time, random
 import gi
 gi.require_version("Gtk", "3.0"); gi.require_version("WebKit2", "4.1")
-from gi.repository import Gtk, GLib
+from gi.repository import Gtk, GLib  # noqa: E402
+from gi.repository import Gdk  # noqa: E402  (after Gtk, so it is Gdk 3)
 import tempfile
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
 TMP = tempfile.mkdtemp(prefix="mdview-gui-test-")
@@ -275,10 +276,7 @@ def prefs_test(w):
     w.open_path(p); pump(0.2)
     check(w.doc.path == os.path.realpath(p) and w.edit_btn.get_active(), "open in edit mode")
     w.set_setting("open_in_edit", False)
-    w.show_shortcuts(); pump(0.1)
-    labels = [c for c in w.keys_win.get_child().get_child().get_child().get_children() if isinstance(c, Gtk.Label)]
-    check(any(l.get_text() == "Ctrl+Shift+T" for l in labels), "shortcuts window lists the keys")
-    w.keys_win.destroy(); pump(0.1)
+    shortcuts_test(w)
     seen = []
     Gtk.AboutDialog.run = lambda self: seen.append((self.get_version(), self.get_comments())) or 0
     w.show_about()
@@ -292,6 +290,75 @@ def prefs_test(w):
     M.fetch_release = real
     for k, v in M.DEFAULT_SETTINGS.items():
         w.set_setting(k, v)
+
+def shortcuts_test(w):
+    """Keyboard Shortcuts window: change, clash, refuse, remove, reset; keys reach the actions through on_key_press."""
+    from types import SimpleNamespace
+    C, S, A = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.MOD1_MASK
+
+    def press(keyval, state=0):
+        return w.on_key_press(w, SimpleNamespace(keyval=keyval, state=state, is_modifier=False, hardware_keycode=0, group=0))
+
+    calls = []
+    real = dict(w.actions)
+    for aid in w.actions:
+        w.actions[aid] = lambda aid=aid: calls.append(aid)
+    for kv, st, want in ((Gdk.KEY_s, C, "save"), (Gdk.KEY_S, C, "save"), (Gdk.KEY_T, C | S, "reopen_tab"),
+                         (Gdk.KEY_question, C | S, "shortcuts"), (Gdk.KEY_slash, C, "shortcuts"), (Gdk.KEY_F1, 0, "shortcuts"),
+                         (Gdk.KEY_plus, C | S, "zoom_in"), (Gdk.KEY_KP_Add, C, "zoom_in"), (Gdk.KEY_equal, C, "zoom_in"),
+                         (Gdk.KEY_KP_Subtract, C, "zoom_out"), (Gdk.KEY_F3, S, "find_prev"), (Gdk.KEY_Page_Down, C, "next_tab"),
+                         (Gdk.KEY_Left, A, "back"), (Gdk.KEY_comma, C, "preferences")):
+        calls.clear()
+        handled = press(kv, st)
+        check(handled and calls == [want], f"key {Gdk.keyval_name(kv)} (state {int(st)}) runs {want} ({calls})")
+    calls.clear()
+    check(not press(Gdk.KEY_k, C) and not calls, "an unbound key is left to the focused widget")
+    check(not press(Gdk.KEY_s, 0) and not calls, "plain letters are never shortcuts")
+
+    w.show_shortcuts(); pump(0.1)
+    check(w.keys_buttons["reopen_tab"].get_label() == "Ctrl+Shift+T", "shortcuts window lists the keys")
+    fixed = [c.get_text() for c in w.keys_grid.get_children() if isinstance(c, Gtk.Label)]
+    check("Ctrl+Tab / Ctrl+Shift+Tab" in fixed, "fixed shortcuts are listed too")
+    w.start_capture("replace")
+    check(w.keys_buttons["replace"].get_label() == "Press a shortcut...", "clicking a shortcut listens for a key")
+    w.capture_key("Ctrl+Shift+F")
+    check(w.settings["shortcuts"] == {"replace": ["Ctrl+Shift+F"]} and M.load_settings()["shortcuts"] == {"replace": ["Ctrl+Shift+F"]},
+          "new shortcut saved")
+    check(w.keys_buttons["replace"].get_label() == "Ctrl+Shift+F", "window shows the new key")
+    calls.clear(); press(Gdk.KEY_F, C | S); press(Gdk.KEY_h, C)
+    check(calls == ["replace"], f"new key works at once and the old one is gone ({calls})")
+    w.start_capture("find")
+    w.capture_key("Ctrl+Shift+F")
+    check(w.settings["shortcuts"] == {"find": ["Ctrl+Shift+F"], "replace": []} and "Taken from" in w.keys_status.get_text(),
+          "a key in use moves to the new action, and the window says so")
+    w.start_capture("save")
+    w.capture_key("K")
+    check(w.capturing == "save" and "Ctrl or Alt" in w.keys_status.get_text(), "a plain letter is refused, still listening")
+    w.capture_key("Ctrl+Z")
+    check(w.capturing == "save" and "undo" in w.keys_status.get_text(), "a reserved key is refused")
+    w.capture_key(None)
+    check(w.capturing is None and w.keys_buttons["save"].get_label() == "Ctrl+S", "Esc cancels")
+    w.start_capture("quit")
+    w.capture_key("")
+    check(w.settings["shortcuts"].get("quit") == [] and w.keys_buttons["quit"].get_label() == "None", "Backspace removes a shortcut")
+    w.start_capture("shortcuts")
+    w.capture_key("Ctrl+K")
+    check(w.menu_keys["shortcuts"].get_child().get_accel()[0] == Gdk.KEY_k, "menu shows the new key")
+    w.start_capture("edit")
+    w.capture_key("Alt+E")
+    check(w.edit_btn.get_tooltip_text().endswith("(Alt+E)"), f"tooltip shows the new key ({w.edit_btn.get_tooltip_text()})")
+    w.set_action_keys("edit", M.default_keys("edit"))
+    check("edit" not in w.settings["shortcuts"], "back to the default is not stored")
+    w.reset_shortcuts()
+    check(w.settings["shortcuts"] == {} and M.load_settings()["shortcuts"] == {} and w.keys_buttons["find"].get_label() == "Ctrl+F",
+          "Reset All")
+    calls.clear(); press(Gdk.KEY_q, C)
+    check(calls == ["quit"], "defaults work again after Reset All")
+    w.actions.update(real)
+    ev = SimpleNamespace(keyval=Gdk.KEY_Escape, state=0, is_modifier=False, hardware_keycode=0, group=0)
+    w.on_shortcuts_key(w.keys_win, ev); pump(0.1)
+    check(w.keys_win is None, "Esc closes the shortcuts window")
+
 
 def update_test(w):
     """Download and install (Linux .deb): download a fake release, check it, run a stand-in for pkexec apt-get."""

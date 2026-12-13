@@ -410,15 +410,94 @@ class Shortcuts(unittest.TestCase):
         self.assertEqual(linux["Ctrl+S"], "Save")
         self.assertEqual(mac["Save"], "Cmd+S")
         self.assertEqual(mac["Find and replace"], "Cmd+Option+F")
+        self.assertEqual(mac["Back through followed links"], "Cmd+[")
         self.assertTrue(mac["Most recently used tab (hold Ctrl, tap Tab)"].startswith("Ctrl+Tab"))
 
     def test_readme_lists_the_same_keys(self):
         readme = open(os.path.join(os.path.dirname(SRC), "..", "README.md"), encoding="utf-8").read()
         for _, rows in M.SHORTCUTS:
-            for keys, _, _ in rows:
-                first = keys.split(" / ")[0].split(" ...")[0]
+            for aid, keys, _, _ in rows:
+                first = keys[0] if aid else keys.split(" / ")[0].split(" ...")[0]
                 if not first.startswith("Mouse"):
                     self.assertTrue("`%s`" % first in readme, first + " missing from the README")
+
+    def test_defaults_are_valid_and_distinct(self):
+        for mac in (False, True):
+            seen = {}
+            for aid in M.ACTIONS:
+                for k in M.default_keys(aid, mac):
+                    self.assertEqual(M.norm_key(k), k)
+                    self.assertIsNone(M.check_new_key(k, mac), k)
+                    self.assertNotIn(k, seen, "%s used by %s and %s" % (k, seen.get(k), aid))
+                    seen[k] = aid
+            self.assertEqual(len(M.key_bindings({}, mac)), len(seen))
+
+    def test_norm_key(self):
+        n = M.norm_key
+        self.assertEqual(n("ctrl+shift+t"), "Ctrl+Shift+T")
+        self.assertEqual(n("Shift+Ctrl+PageDown"), "Ctrl+Shift+PgDown")
+        self.assertEqual(n("Ctrl++"), "Ctrl++")
+        self.assertEqual(n("cmd+["), "Ctrl+[")
+        self.assertEqual(n("Ctrl+Backtab"), "Ctrl+Shift+Tab")
+        for bad in ("", "Ctrl+", "Hyper+K", "Ctrl+Nope", None, 5, "x" * 50):
+            self.assertIsNone(n(bad), bad)
+
+    def test_labels(self):
+        self.assertEqual(M.key_label("Ctrl+Alt+F", True), "Cmd+Option+F")
+        self.assertEqual(M.key_label("Ctrl++", True), "Cmd++")
+        self.assertEqual(M.key_label("Meta+Tab", True), "Ctrl+Tab")
+        self.assertEqual(M.keys_text([]), "None")
+        self.assertEqual(M.with_key("Back", {}, "back", also="mouse back button"), "Back (Alt+Left or mouse back button)")
+        s = {"shortcuts": {"back": []}}
+        self.assertEqual(M.with_key("Back", s, "back", also="mouse"), "Back (mouse)")
+        self.assertEqual(M.with_key("Save", s, "save"), "Save (Ctrl+S)")
+        self.assertIn("Ctrl+=", M.zoom_tip({}))
+        self.assertIn("Cmd+0", M.zoom_tip({}, True))
+
+    def test_check_new_key(self):
+        c = M.check_new_key
+        self.assertIsNone(c("Ctrl+K"))
+        self.assertIsNone(c("F5"))
+        self.assertIsNone(c("Shift+F5"))
+        self.assertIn("Ctrl or Alt", c("K"))
+        self.assertIn("Ctrl or Alt", c("Shift+K"))
+        self.assertIn("Cmd", c("K", True))
+        self.assertIn("undo", c("Ctrl+Z"))
+        self.assertIn("paste", c("Ctrl+V"))
+        self.assertIn("tab", c("Alt+3"))
+        self.assertIsNone(c("Alt+3", True))     # macOS jumps with Cmd+1..9
+        self.assertIn("tab", c("Ctrl+3", True))
+        self.assertIsNotNone(c(None))
+
+    def test_assign_and_settings(self):
+        s = M.clean_settings({})
+        new, lost = M.assign_key(s, "replace", ["Ctrl+Shift+F"])
+        self.assertEqual((new, lost), ({"replace": ["Ctrl+Shift+F"]}, []))
+        s["shortcuts"] = new
+        self.assertEqual(M.key_bindings(s)["Ctrl+Shift+F"], "replace")
+        self.assertNotIn("Ctrl+H", M.key_bindings(s))
+        new, lost = M.assign_key(s, "find", ["Ctrl+Shift+F"])   # taken from replace
+        self.assertEqual(lost, ["replace"])
+        self.assertEqual(new, {"find": ["Ctrl+Shift+F"], "replace": []})
+        new, _ = M.assign_key({"shortcuts": new}, "find", ["Ctrl+F"])   # back to its default: not stored
+        self.assertEqual(new, {"replace": []})
+        new, _ = M.assign_key({}, "zoom_in", ["Ctrl+K"])
+        self.assertEqual(new, {"zoom_in": ["Ctrl+K"]})
+        rows = dict((r[2], r) for _, rs in M.shortcut_rows(False, {"shortcuts": new}) for r in rs)
+        self.assertEqual(rows["Zoom in (also Ctrl+scroll)"][1:], ("Ctrl+K", "Zoom in (also Ctrl+scroll)", True))
+        self.assertFalse(rows["Save"][3])
+        # what a hand-edited settings.json may contain
+        s = M.clean_settings({"shortcuts": {"save": ["ctrl+k", "bad key", "Ctrl+K"], "nope": ["Ctrl+J"], "open": "Ctrl+O",
+                                            "quit": []}})
+        self.assertEqual(s["shortcuts"], {"save": ["Ctrl+K"], "quit": []})
+        self.assertEqual(M.clean_settings({"shortcuts": 3})["shortcuts"], {})
+        self.assertIsNot(M.clean_settings({})["shortcuts"], M.DEFAULT_SETTINGS["shortcuts"])
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "settings.json")
+            M.save_settings(dict(M.DEFAULT_SETTINGS, shortcuts={"save": ["Ctrl+K"]}), p)
+            self.assertEqual(M.load_settings(p)["shortcuts"], {"save": ["Ctrl+K"]})
+        # a key given twice in the file: the first action (table order) keeps it
+        self.assertEqual(M.key_bindings({"shortcuts": {"open": ["Ctrl+N"]}})["Ctrl+N"], "new")
 
 
 class CommandLine(unittest.TestCase):
