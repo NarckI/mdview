@@ -1,6 +1,8 @@
 # mdview
 
-[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/narck)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/narck) [![GCash / Maya](https://img.shields.io/badge/GCash%20%2F%20Maya-QR-007DFE)](.github/gcash-qr.png)
+
+**Pinoy?** Tip via GCash or Maya: scan the [QR code](.github/gcash-qr.png) with your GCash, Maya or bank app.
 
 A small Markdown-only viewer and editor for Linux, Windows and macOS. On Linux it uses GTK 3 and WebKitGTK; on
 Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + QtWebEngine).
