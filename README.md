@@ -12,6 +12,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 
 - GitHub-style rendering and heading anchors, so `[link](#some-heading)` jumps work
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
+- GitHub extras: task lists, `~~strikethrough~~`, bare `https://` links, footnotes (`[^1]`), and YAML front
+  matter shown as a small table
 - Light, dark and auto themes (`Ctrl+D`), with GitHub-like syntax colours in code blocks
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
@@ -147,7 +149,8 @@ plus a small native plugin for files. It is one document at a time rather than t
 
 - Open `.md` files from the file manager (**Open with → mdview**), from **Share**, or with **☰ → Open**. Files opened
   with ☰ → Open stay in **Recent**; files from other apps usually can't be reopened later (Android only lends them).
-- GitHub-style preview (light/dark/auto theme, text size, syntax colours, task lists, copy buttons on code blocks).
+- GitHub-style preview (light/dark/auto theme, text size, syntax colours, task lists, strikethrough, bare links,
+  footnotes, front matter as a table, copy buttons on code blocks).
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
@@ -245,6 +248,7 @@ on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is s
 - Preview regex search uses the browser's engine: Python syntax is translated, but atomic groups `(?>...)`,
   possessive quantifiers and scoped flags `(?i:...)` show "Not supported in the preview" (they work in the
   editor). Replace works on the editor text, so `Ctrl+H` switches Edit on
+- In large-file mode a footnote only resolves when its `[^label]:` text is in the same piece as the reference
 - Undo histories are kept for up to 20 files until the window is closed (not across restarts), and not for
   files in large-file mode
 

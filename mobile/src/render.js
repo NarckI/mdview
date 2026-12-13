@@ -23,7 +23,7 @@ function escapeHtml(s) {
 
 const md = new MarkdownIt({
   html: true,
-  linkify: false,
+  linkify: true,   // bare links need a scheme (fuzzyLink off below), so README.md stays text
   typographer: false,
   highlight(code, lang) {
     const name = (lang || "").trim().split(/\s+/)[0].toLowerCase();
@@ -36,6 +36,70 @@ const md = new MarkdownIt({
     return "";   // markdown-it escapes it and wraps it in <pre><code>
   },
 });
+
+md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
+
+// Footnotes, like the desktop (Python-Markdown "footnotes"): "[^label]: text" (indented paragraphs continue it)
+// renders nothing in place; "[^label]" becomes a number linking to a list at the end. Ids fn:label / fnref:label.
+md.block.ruler.before("reference", "footnote_def", (state, startLine, endLine, silent) => {
+  if (state.sCount[startLine] - state.blkIndent >= 4) return false;
+  const start = state.bMarks[startLine] + state.tShift[startLine];
+  const m = state.src.slice(start, state.eMarks[startLine]).match(/^\[\^([^\]\s]+)\]:[ \t]?(.*)$/);
+  if (!m) return false;
+  if (silent) return true;
+  const lines = [m[2]];
+  const raw = (l) => state.src.slice(state.bMarks[l], state.eMarks[l]).replace(/^(?: {1,4}|\t)/, "");
+  let l = startLine + 1;
+  for (;;) {
+    while (l < endLine && !state.isEmpty(l)) lines.push(raw(l++));
+    let j = l;
+    while (j < endLine && state.isEmpty(j)) j++;
+    if (j >= endLine || state.sCount[j] - state.blkIndent < 4) break;
+    while (l < j) { lines.push(""); l++; }
+  }
+  const notes = state.env.footnotes || (state.env.footnotes = {});
+  if (!(m[1] in notes)) notes[m[1]] = lines.join("\n");
+  state.line = l;
+  return true;
+}, { alt: ["paragraph", "reference"] });
+md.inline.ruler.before("link", "footnote_ref", (state, silent) => {
+  if (state.src.charCodeAt(state.pos) !== 0x5b || state.src.charCodeAt(state.pos + 1) !== 0x5e) return false;
+  const m = state.src.slice(state.pos).match(/^\[\^([^\]\s]+)\]/);
+  const notes = state.env.footnotes;
+  if (!m || !notes || !(m[1] in notes)) return false;
+  if (!silent) {
+    const order = state.env.fnOrder || (state.env.fnOrder = []);
+    let n = order.indexOf(m[1]);
+    const first = n < 0;
+    if (first) n = order.push(m[1]) - 1;
+    state.push("footnote_ref", "", 0).meta = { label: m[1], n: n + 1, first };
+  }
+  state.pos += m[0].length;
+  return true;
+});
+md.renderer.rules.footnote_ref = (toks, i) => {
+  const { label, n, first } = toks[i].meta;
+  return `<sup${first ? ` id="${escapeHtml("fnref:" + label)}"` : ""}>` +
+    `<a class="footnote-ref" href="#fn:${encodeURIComponent(label)}">${n}</a></sup>`;
+};
+function footnoteList(env) {
+  const order = env.fnOrder || [];
+  if (!order.length) return "";
+  const items = order.map((label) => {
+    const inner = md.render(env.footnotes[label], { footnotes: {} }).replace(/ data-line="\d+"/g, "");
+    const back = ` <a class="footnote-backref" href="#fnref:${encodeURIComponent(label)}">&#8617;</a>`;
+    const html = /<\/p>\s*$/.test(inner) ? inner.replace(/<\/p>\s*$/, back + "</p>\n") : inner + back;
+    return `<li id="${escapeHtml("fn:" + label)}">${html}</li>\n`;
+  });
+  return `<div class="footnote">\n<hr>\n<ol>\n${items.join("")}</ol>\n</div>\n`;
+}
+function renderMd(src) {
+  const env = {};
+  const html = md.render(src, env);
+  return html + footnoteList(env);
+}
+
+// ~~strikethrough~~ is on in markdown-it by default.
 
 // data-line on every block (source line, 0-based) so edit <-> preview can keep the same place.
 md.core.ruler.push("data_line", (state) => {
@@ -124,13 +188,13 @@ export function frontMatter(text) {
 
 export function renderBody(text) {
   const fm = frontMatter(text);
-  if (!fm) return md.render(wikilinksToAnchors(text));
+  if (!fm) return renderMd(wikilinksToAnchors(text));
   const [rows, n] = fm;
   const cells = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
   const rest = text.split("\n").slice(n).join("\n");
   // blank lines in place of the front matter keep data-line equal to the source line
   return `<table class="front-matter" data-line="0"><tbody>${cells}</tbody></table>\n` +
-    md.render("\n".repeat(n) + wikilinksToAnchors(rest));
+    renderMd("\n".repeat(n) + wikilinksToAnchors(rest));
 }
 
 // Version helpers for the update check (same rules as the desktop's version_tuple).

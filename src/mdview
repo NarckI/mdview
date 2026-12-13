@@ -70,6 +70,8 @@ blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25
 table { border-collapse:collapse; display:block; overflow:auto; }
 th,td { border:1px solid var(--border); padding:6px 13px; }
 tr:nth-child(2n) { background:var(--code); }
+li.task-item { list-style:none; } li.task-item input.task { margin:0 .35em 0 -1.4em; vertical-align:middle; }
+.footnote { font-size:85%; color:var(--muted); } .footnote hr { margin:24px 0 16px; }
 table.front-matter { font-size:85%; margin:0 0 16px; color:var(--muted); }
 table.front-matter th { text-align:left; vertical-align:top; white-space:nowrap; }
 table.front-matter td { white-space:pre-wrap; }
@@ -372,7 +374,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.16.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.17.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -698,6 +700,49 @@ def front_table(rows):
     return '<table class="front-matter"><tbody>%s</tbody></table>\n' % cells
 
 
+_gfm_ext = None
+
+
+def gfm_extension():
+    """GitHub extras Python-Markdown lacks: ~~strikethrough~~ and bare http(s):// links."""
+    global _gfm_ext
+    if _gfm_ext:
+        return _gfm_ext
+    from markdown.extensions import Extension
+    from markdown.inlinepatterns import InlineProcessor, SimpleTagInlineProcessor
+    from markdown.util import AtomicString
+    ET_ = markdown.util.etree if hasattr(markdown.util, "etree") else ET
+
+    class BareLink(InlineProcessor):
+        ANCESTOR_EXCLUDES = ("a",)
+
+        def handleMatch(self, m, data):
+            url = m.group(1)
+            while url and (url[-1] in ".,:;!?\"'*_~" or (url[-1] == ")" and url.count(")") > url.count("("))):
+                url = url[:-1]
+            a = ET_.Element("a", {"href": url})
+            a.text = AtomicString(url)
+            return a, m.start(1), m.start(1) + len(url)
+
+    class GFM(Extension):
+        def extendMarkdown(self, md):
+            md.inlinePatterns.register(SimpleTagInlineProcessor(r"(?<!~)(~~)(?!~)(.+?)(?<!~)~~(?!~)", "del"), "gfm_del", 65)
+            # after raw HTML (90), so URLs in tags are already stashed; before emphasis (60), so _ stays
+            md.inlinePatterns.register(BareLink(r"(?<![\w/@=<>])(https?://[^\s<>\"\x00-\x1f]+)"), "gfm_url", 85)
+
+    _gfm_ext = GFM()
+    return _gfm_ext
+
+
+TASK_RE = re.compile(r"<li>(<p>)?\[([ xX])\][ \t]")
+
+
+def task_boxes(body):
+    """GitHub task lists: "- [ ] x" / "- [x] x" items get a (read-only) checkbox."""
+    return TASK_RE.sub(lambda m: '<li class="task-item">%s<input type="checkbox" class="task" disabled%s> '
+                       % (m.group(1) or "", "" if m.group(2) == " " else " checked"), body)
+
+
 def render_body(text, front=True):
     """HTML of a document. front: the text starts the document, so it may open with front matter."""
     fm = front_matter(text) if front else None
@@ -705,7 +750,7 @@ def render_body(text, front=True):
         rest = text.split("\n", fm[1])
         return front_table(fm[0]) + render_body(rest[fm[1]] if len(rest) > fm[1] else "", False)
     text = wikilinks_to_anchors(text)
-    exts = ["fenced_code", "tables", "sane_lists"]
+    exts = ["fenced_code", "tables", "sane_lists", "footnotes", gfm_extension()]
     try:
         import pygments  # noqa: F401
         exts.append("codehilite")
@@ -713,7 +758,7 @@ def render_body(text, front=True):
         pass
     body = markdown.markdown(text, extensions=exts,
                              extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
-    return add_heading_ids(body)
+    return task_boxes(add_heading_ids(body))
 
 
 def page_attrs(theme, width="normal"):
@@ -1321,7 +1366,9 @@ INDENT_RE = re.compile(r"^(?: {4}|\t)")
 QUOTE_RE = re.compile(r"^ {0,3}>")
 UL_RE = re.compile(r"^ {0,3}[*+-][ ]+")
 OL_RE = re.compile(r"^ {0,3}\d+\.[ ]+")
-REF_RE = re.compile(r"^ {0,3}\[[^\[\]]*\]:[ ]*\S+[ ]*(?:(?:\"[^\"]*\"|'[^']*'|\([^)]*\))[ ]*)?$")   # [id]: url "title"
+FOOTNOTE_RE = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
+TASK_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]")
+REF_RE = re.compile(r"^ {0,3}\[(?!\^)[^\[\]]*\]:[ ]*\S+[ ]*(?:(?:\"[^\"]*\"|'[^']*'|\([^)]*\))[ ]*)?$")   # [id]: url "title"
 FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})[ ]*(?:\{[^\n]*\}|\.?[\w#.+-]*(?:[ ]+hl_lines=(?:\"[^\"]*\"|'[^']*'))?)[ ]*$")
 
 
@@ -1343,6 +1390,9 @@ KEY_WORD_RE = re.compile(r"[^\W_]+")
 def block_key(line):
     """First few words of a paragraph or heading line, as they will read in the preview. Used to
     check that a rendered element really is the block it is paired with."""
+    fn = re.search(r"[^\W_]*\[\^[^\]\s]+\]", line)   # a footnote mark renders as a number glued to the word
+    if fn:
+        line = line[:fn.start()]
     parts = CODE_SPAN_RE.split(line)    # [text, ticks, code, text, ...]: code is shown as written
     text = "".join(p if k % 3 == 2 else KEY_STRIP_RE.sub(" ", p).replace("*", "") for k, p in enumerate(parts))
     words = KEY_WORD_RE.findall(text)
@@ -1410,7 +1460,7 @@ def _scan(lines, base, top, item=False):
 
     def splits(k):       # lines that cut a paragraph or list short (processors that run first)
         ln = lines[k]
-        return (ATX_RE.match(ln) or HR_RE.match(ln) or REF_RE.match(ln)
+        return (ATX_RE.match(ln) or HR_RE.match(ln) or REF_RE.match(ln) or FOOTNOTE_RE.match(ln)
                 or (top and (k in fences or ln.lstrip(" ").startswith("<!--")
                              or (HTML_BLOCK_RE.match(ln) and HTML_BLOCK_RE.match(ln).group(1).lower() in BLOCK_TAGS))))
 
@@ -1425,6 +1475,20 @@ def _scan(lines, base, top, item=False):
             continue
         if REF_RE.match(ln):          # link reference definitions render nothing
             i += 1
+            continue
+        if FOOTNOTE_RE.match(ln):     # nor do footnotes (they go to the end): the paragraph, then indented blocks
+            i += 1
+            while True:
+                while i < n and lines[i].strip():
+                    i += 1
+                j = i
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j < n and INDENT_RE.match(lines[j]):
+                    i = j
+                    continue
+                break
+            last = None
             continue
         if top and ln.lstrip(" ").startswith("<!--") and not INDENT_RE.match(ln):
             while i < n and "-->" not in lines[i]:   # a comment renders no element
@@ -1531,7 +1595,8 @@ def _scan(lines, base, top, item=False):
         if node[1] == "quote":
             node[2] = _scan(cont[1], base + cont[0], False) or 0
         else:
-            node[2] = [[base + s, "li", _scan(c, base + s, False, True) or 0, ""] for s, c in cont]
+            node[2] = [[base + s, "li", _scan([TASK_PREFIX_RE.sub("", c[0])] + c[1:], base + s, False, True) or 0, ""]
+                       for s, c in cont]   # a task item's "[ ]" becomes a checkbox, not words
     return out
 
 

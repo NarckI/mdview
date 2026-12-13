@@ -158,6 +158,7 @@ body:not(.has-doc) .doc-only { display: none; }
 .markdown table { border-collapse: collapse; display: block; overflow: auto; margin: 0 0 16px; }
 .markdown th, .markdown td { border: 1px solid var(--border); padding: 6px 13px; }
 .markdown tr:nth-child(2n) { background: var(--code); }
+.markdown .footnote { font-size: 85%; color: var(--muted); } .markdown .footnote hr { margin: 24px 0 16px; }
 .markdown table.front-matter { font-size: 85%; color: var(--muted); }
 .markdown table.front-matter th { text-align: left; vertical-align: top; white-space: nowrap; }
 .markdown table.front-matter td { white-space: pre-wrap; }

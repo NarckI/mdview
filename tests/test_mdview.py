@@ -58,7 +58,7 @@ class ScanTree(unittest.TestCase):
 
     def test_refs_comments_and_non_refs(self):
         self.assertEqual(kinds(M.scan_tree("[a]: http://x\n\n<!-- c\nd -->\n\np\n")[0]), [(5, "p")])
-        self.assertEqual(kinds(M.scan_tree("[^1]: a footnote, not a link definition\n")[0]), [(0, "p")])
+        self.assertEqual(kinds(M.scan_tree("[^1]: a footnote renders at the end\n")[0]), [])
 
     def test_python_markdown_quirks(self):
         # "---" over "---" is a setext heading (that processor runs before the rule one)
@@ -140,6 +140,41 @@ class FrontMatter(unittest.TestCase):
 
     def test_escaped(self):
         self.assertNotIn("<b>", M.render_body("---\ntitle: <b>x</b>\n---\n"))
+
+
+class GitHubExtras(unittest.TestCase):
+    def test_strikethrough(self):
+        body = M.render_body("a ~~b c~~ d `~~e~~` ~~~f~~~\n")
+        self.assertIn("a <del>b c</del> d <code>~~e~~</code>", body)
+        self.assertNotIn("<del>f", body)
+
+    def test_bare_links(self):
+        body = M.render_body("See https://x.org/a_b_c. (https://y.org/p(1)) [https://a.com](https://b.com) "
+                             "<https://c.com> `https://d.com` <a href=\"https://e.com\">e</a> README.md\n")
+        self.assertIn('<a href="https://x.org/a_b_c">https://x.org/a_b_c</a>.', body)
+        self.assertIn('(<a href="https://y.org/p(1)">https://y.org/p(1)</a>)', body)
+        self.assertIn('<a href="https://b.com">https://a.com</a>', body)
+        self.assertIn("<code>https://d.com</code>", body)
+        self.assertIn('<a href="https://e.com">e</a>', body)
+        self.assertEqual(body.count("<a "), 5)
+
+    def test_task_lists(self):
+        body = M.render_body("- [ ] todo\n- [x] done\n- [y] text\n")
+        self.assertIn('<li class="task-item"><input type="checkbox" class="task" disabled> todo</li>', body)
+        self.assertIn("disabled checked> done", body)
+        self.assertIn("<li>[y] text</li>", body)
+        tree = M.scan_tree("- [x] done one\n\n- [ ] two\n")[0]
+        self.assertEqual(tree[0][2][0][2][0][3], "done one")
+
+    def test_footnotes(self):
+        doc = "Text here[^n] more.\n\n[^n]: The note\n    continued\n\n    second para\n\nAfter\n"
+        body = M.render_body(doc)
+        self.assertIn('class="footnote-ref" href="#fn:n">1</a>', body)
+        self.assertIn('<div class="footnote">', body)
+        tree = M.scan_tree(doc)[0]
+        self.assertEqual(kinds(tree), [(0, "p"), (7, "p")])
+        self.assertEqual(tree[0][3], "text")   # "here" is glued to the number in the preview
+        self.assertEqual(M.doc_refs("[^n]: note\n[a]: http://a\n"), "[a]: http://a")
 
 
 class Chunks(unittest.TestCase):

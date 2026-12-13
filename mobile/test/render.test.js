@@ -83,3 +83,17 @@ test("YAML front matter becomes a table, like the desktop", () => {
     assert.equal(frontMatter(d), null, d);
   assert.doesNotMatch(renderBody("---\ntitle: <b>x</b>\n---\n"), /<b>/);
 });
+
+test("GitHub extras: strikethrough, bare links (scheme needed), footnotes", () => {
+  const html = renderBody("a ~~b~~ https://x.org/a_b. README.md `https://c.com`\n\nText[^n] again[^n].\n\n" +
+    "[^n]: The note\n    more\n\n    second\n\nAfter\n");
+  assert.match(html, /a <s>b<\/s>/);
+  assert.match(html, /<a href="https:\/\/x.org\/a_b">https:\/\/x.org\/a_b<\/a>\./);
+  assert.doesNotMatch(html, /href="http:\/\/README/);
+  assert.match(html, /<code>https:\/\/c.com<\/code>/);
+  assert.match(html, /Text<sup id="fnref:n"><a class="footnote-ref" href="#fn:n">1<\/a><\/sup> again<sup><a/);
+  assert.match(html, /<li id="fn:n"><p data-line|<li id="fn:n"><p>The note\nmore<\/p>\n<p>second <a class="footnote-backref"/);
+  assert.match(html, /<p data-line="\d+">After<\/p>/);
+  assert.equal((html.match(/The note/g) || []).length, 1);
+  assert.doesNotMatch(renderBody("x[^none]\n"), /<sup/);
+});
