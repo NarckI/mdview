@@ -400,6 +400,69 @@ def update_test(w):
         for k in ("ask", "message", "info", "restart_into"):
             w.__dict__.pop(k, None)
 
+HOSTILE = """# Safe page
+
+<script>document.title = 'PWNED-script';</script>
+
+<img src="missing.png" onerror="document.title = 'PWNED-onerror'">
+
+<meta http-equiv="refresh" content="0;url=https://example.invalid/refresh">
+
+<a id="jslink" href="javascript:document.title='PWNED-js'">js link</a>
+
+<iframe src="data:text/html,<script>top.location='https://example.invalid/frame'</script>"></iframe>
+
+[web](https://example.invalid/web) [script](run.sh) [steam](steam://run/1) [other](other2.md)
+
+```python
+x = 1
+```
+"""
+
+def safety_test(w):
+    """A document's own scripts don't run; links only open other apps when clicked, and non-web ones ask first."""
+    p = os.path.join(D, "hostile.md"); open(p, "w").write(HOSTILE)
+    p2 = os.path.join(D, "other2.md"); open(p2, "w").write("# Other two\n")
+    open(os.path.join(D, "run.sh"), "w").write("echo hi\n")
+    opened, asks, answer = [], [], [False]
+    w.open_uri = lambda uri: opened.append(uri)
+    w.ask = lambda *a: asks.append(a) or answer[0]
+    from gi.repository import Gio
+    real_launch = Gio.AppInfo.launch_default_for_uri   # never start real apps, even if a path bypasses open_uri
+    Gio.AppInfo.launch_default_for_uri = staticmethod(lambda uri, ctx=None: opened.append(uri) or True)
+    try:
+        w.open_path(p); d = w.doc
+        check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Safe page"),
+              "safety: hostile page rendered")
+        pump(1.5)   # time for the refresh, the onerror and the frame
+        title = js(d, "return document.title")
+        check(title == "hostile.md", "safety: the document's script, onerror and frame did not run (title %r)" % title)
+        check(js(d, "return !!document.querySelector('.btn-copy')") is True, "safety: mdview's own script still runs")
+        check(opened == [] and asks == [], "safety: nothing opened without a click (refresh, frame): %r" % opened)
+        click = lambda sel: js(d, "document.querySelector('%s').click(); return 1" % sel)
+        click('a[href="https://example.invalid/web"]')
+        check(until(lambda: opened, 5) and opened == ["https://example.invalid/web"] and not asks,
+              "safety: a clicked web link opens without asking")
+        click('a[href="run.sh"]')
+        check(until(lambda: asks, 5) and len(opened) == 1, "safety: a link to a local script asks first; Cancel opens nothing")
+        check(asks and "run.sh" in asks[0][1], "safety: the question names the file")
+        answer[0] = True
+        click('a[href="steam://run/1"]')
+        check(until(lambda: len(opened) == 2, 5) and len(asks) == 2 and opened[1] == "steam://run/1",
+              "safety: another app's link asks; Open hands it over")
+        click('#jslink'); pump(0.5)
+        check(len(opened) == 2 and len(asks) == 2 and js(d, "return document.title") == "hostile.md",
+              "safety: a javascript: link does nothing")
+        d.buffer.set_text(HOSTILE.replace("missing.png", "missing2.png")); d.live_preview(); pump(1.0)
+        check(js(d, "return document.title") == "hostile.md", "safety: live preview doesn't run inline handlers either")
+        d.dirty = False
+        click('a[href="other2.md"]')
+        check(until(lambda: d.path == p2, 5) and len(opened) == 2, "safety: a clicked .md link still opens in the tab")
+    finally:
+        Gio.AppInfo.launch_default_for_uri = real_launch
+        for k in ("open_uri", "ask"):
+            w.__dict__.pop(k, None)
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
@@ -419,6 +482,7 @@ def fake_main():
         check(not w.update_btn.get_visible(), "same version: no update button")
         prefs_test(w)
         update_test(w)
+        safety_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

@@ -7,6 +7,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -367,7 +368,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.16.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.16.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -671,11 +672,65 @@ def width_js(width):
     return "document.documentElement.removeAttribute('data-width')"
 
 
+def page_head(title, attr):
+    """Start of a preview page, up to <body>, and the nonce our own <script> must carry.
+
+    A Markdown file can contain raw HTML, and that HTML is shown as written. Its scripts are not run: the
+    Content-Security-Policy lets only the script tag with this page's random nonce run (inline handlers
+    such as onerror= and javascript: links count as scripts too). It also blocks plugins, forms, <base>,
+    network requests from the page and frames other than web pages. Code that Python runs in the page
+    (run_javascript / runJavaScript, the Qt bridge) isn't affected."""
+    nonce = secrets.token_urlsafe(18)
+    csp = (f"script-src 'nonce-{nonce}'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+           "connect-src 'none'; frame-src http: https:")
+    return nonce, (f"<!doctype html><html{attr}><head><meta charset='utf-8'>"
+                   f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
+                   f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
+
+
 def render(text, title="Markdown", theme="auto", width="normal"):
     body = render_body(text)
-    attr = page_attrs(theme, width)
-    return (f"<!doctype html><html{attr}><head><meta charset='utf-8'><title>{htmlmod.escape(title)}</title>"
-            f"<style>{CSS}</style></head><body><article>{body}</article><script>{JS}{tag_call(text)}</script></body></html>")
+    nonce, head = page_head(title, page_attrs(theme, width))
+    return (f"{head}<body><article>{body}</article>"
+            f"<script nonce='{nonce}'>{JS}{tag_call(text)}</script></body></html>")
+
+
+WEB_SCHEMES = ("http", "https", "mailto")
+
+
+def network_share(scheme, host):
+    """file://server/share/...: a network share (a UNC path on Windows). Loading one makes Windows connect to
+    that server and offer the user's login (NTLM hash), so pages may not load them by themselves."""
+    return (scheme or "").lower() == "file" and bool(host) and host.lower() != "localhost"
+
+
+def link_action(scheme, path="", host=""):
+    """What clicking a link in the preview does:
+    "md": a local Markdown file, opened in mdview;
+    "web": a web or e-mail link, handed to the browser / mail app;
+    "ask": anything else (other local files, network shares, other apps' URL schemes): the user is
+           asked first, because the system would open or run it with whatever app is set for it;
+    "block": script and in-page URLs, never followed."""
+    scheme = (scheme or "").lower()
+    if scheme in WEB_SCHEMES:
+        return "web"
+    if scheme == "file":
+        if network_share(scheme, host):
+            return "ask"
+        return "md" if path.lower().endswith((".md", ".markdown")) else "ask"
+    if scheme in ("", "javascript", "data", "blob", "about", "filesystem"):
+        return "block"
+    return "ask"
+
+
+def link_question(url):
+    """Title and text of the dialog shown before a non-web link is handed to the system."""
+    if url.lower().startswith("file:"):
+        return ("Open this file with its default app?",
+                f"{url}\n\nThe link points to a file that isn't Markdown. If it is a program or script, "
+                "opening it runs it.")
+    return ("Open this link with another app?",
+            f"{url}\n\nThe link isn't a web address, so it will be handed to whatever app your system uses for it.")
 
 
 LARGE_CHARS = 1000000    # above this a file opens in "large file mode"
@@ -685,10 +740,9 @@ CHUNK_CHARS = 150000
 
 def render_shell(title, theme, width="normal"):
     """Empty page that large files are streamed into chunk by chunk (see mdSplice)."""
-    attr = page_attrs(theme, width)
-    return (f"<!doctype html><html{attr}><head><meta charset='utf-8'><title>{htmlmod.escape(title)}</title>"
-            f"<style>{CSS}</style></head><body><article></article>"
-            f"<script>{JS}mdStatus('Large file: rendering...');</script></body></html>")
+    nonce, head = page_head(title, page_attrs(theme, width))
+    return (f"{head}<body><article></article>"
+            f"<script nonce='{nonce}'>{JS}mdStatus('Large file: rendering...');</script></body></html>")
 
 
 def doc_refs(text):
@@ -3379,25 +3433,33 @@ def run(argv):
             self.win.update_nav()
 
         def on_policy(self, view, decision, dtype):
+            """Links: Markdown files open in mdview; web and e-mail links in the default app; anything
+            else only after asking (see link_action). Navigations that weren't a click (a page redirect,
+            or a dropped file) may only open a Markdown file."""
             if dtype != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
                 return False
-            uri = decision.get_navigation_action().get_request().get_uri()
+            act = decision.get_navigation_action()
+            uri = act.get_request().get_uri()
             base = self.base_uri()
             if uri.startswith("about:") or uri == base or uri.startswith(base + "#"):
                 return False
-            if uri.startswith("file://"):
-                p = GLib.filename_from_uri(uri.split("#")[0])[0]
-                if p.lower().endswith((".md", ".markdown")):
-                    decision.ignore()
-                    act = decision.get_navigation_action()
-                    newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
-                    if newtab:   # middle-click or Ctrl+click
-                        self.win.open_path(p)
-                    else:
-                        self.navigate(p)
-                    return True
             decision.ignore()
-            Gio.AppInfo.launch_default_for_uri(uri, None)
+            scheme = GLib.uri_parse_scheme(uri) or ""
+            path = host = ""
+            if scheme.lower() == "file":
+                try:
+                    path, host = GLib.filename_from_uri(uri.split("#")[0].split("?")[0])
+                except GLib.Error:
+                    return True
+            what = link_action(scheme, path, host or "")
+            if what == "md":
+                newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
+                if newtab:   # middle-click or Ctrl+click
+                    self.win.open_path(path)
+                else:
+                    self.navigate(path)
+            elif act.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED and what != "block":
+                GLib.idle_add(lambda: self.win.follow_link(uri, what) and False)
             return True
 
         # ---------- synchronized scrolling (line based, see mdTag/mdScroll in JS) ----------
@@ -3588,6 +3650,11 @@ def run(argv):
                 Gio.AppInfo.launch_default_for_uri(uri, None)
             except GLib.Error as e:
                 self.message(f"Could not open {uri}:\n{e.message}")
+
+        def follow_link(self, uri, what):
+            """A clicked link that isn't Markdown: web links open at once, others after asking."""
+            if what == "web" or (what == "ask" and self.ask(*link_question(uri), "Open", "Cancel")):
+                self.open_uri(uri)
 
         def info(self, text, secondary=""):
             dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.INFO,
@@ -4899,7 +4966,8 @@ def run_qt(argv):
                                QPalette, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                                QTextDocument, QTextOption)
     from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
-    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
+    from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
+                                         QWebEngineUrlRequestInterceptor)
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                    QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -4912,9 +4980,19 @@ def run_qt(argv):
     # JS posts to window.webkit.messageHandlers.* (the GTK API). Here that object is a shim that
     # writes "__mdview__:<name>:<data>" to the console, which Page.javaScriptConsoleMessage reads.
     TAG = "__mdview__:"
+    # It also catches clicks on links to other apps' URL schemes (steam:, ms-settings:, ...): Qt WebEngine hands
+    # those to the system itself, without asking the page, so they come to Python as a "link" message instead
+    # (Doc.on_message asks first). http(s), file, data, about, javascript and blob links still navigate and go
+    # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find')}}; })();")
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find')}};"
+              " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
+              " document.addEventListener('click', function(e){"
+              "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
+              "  var m = a && /^([a-z][a-z0-9+.-]*):/i.exec(a.href);"
+              "  if (!m || own.indexOf(m[1].toLowerCase()) >= 0) return;"
+              "  e.preventDefault(); console.log('" + TAG + "link:' + a.href); }, true); })();")
     ASTRAL = re.compile("[\U00010000-\U0010ffff]")
     HTML_LIMIT = 1800000   # setHtml() refuses pages over 2 MB: bigger ones get their body by script
 
@@ -5105,6 +5183,15 @@ def run_qt(argv):
             sz.setWidth(min(sz.width(), 240))
             return sz
 
+    class ShareGuard(QWebEngineUrlRequestInterceptor):
+        """Stops pages loading file://server/... (an image on a Windows network share would make Windows send the
+        user's login hash to that server, with no click). Clicked links to shares are asked about instead."""
+
+        def interceptRequest(self, info):
+            u = info.requestUrl()
+            if network_share(u.scheme(), u.host()):
+                info.block(True)
+
     class Page(QWebEnginePage):
         def __init__(self, doc, parent):
             super().__init__(parent)
@@ -5172,6 +5259,7 @@ def run_qt(argv):
             s = self.page.settings()
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            s.setUnknownUrlSchemePolicy(QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes)
             script = QWebEngineScript()
             script.setName("mdview-bridge")
             script.setSourceCode(BRIDGE)
@@ -5638,20 +5726,19 @@ def run_qt(argv):
             self.win.update_nav()
 
         def on_navigate(self, url, clicked, newtab):
-            """Links: Markdown files open in mdview, anything else in the default app."""
-            if url.scheme() in ("data", "about"):
-                return True
+            """Links: Markdown files open in mdview; web and e-mail links in the default app; anything
+            else only after asking (see link_action)."""
             if not clicked:   # our own setHtml() loads come as data: URLs; stop anything else
-                return False
-            if url.isLocalFile():
-                p = url.toLocalFile()
-                if p.lower().endswith((".md", ".markdown")):
-                    if newtab or not self.path:
-                        QTimer.singleShot(0, lambda: self.win.open_path(p))
-                    else:
-                        QTimer.singleShot(0, lambda: self.navigate(p))
-                    return False
-            QDesktopServices.openUrl(url)
+                return url.scheme() in ("data", "about")
+            path = url.toLocalFile() if url.isLocalFile() else ""
+            what = link_action(url.scheme(), path, url.host())
+            if what == "md":
+                if newtab or not self.path:
+                    QTimer.singleShot(0, lambda: self.win.open_path(path))
+                else:
+                    QTimer.singleShot(0, lambda: self.navigate(path))
+            elif what != "block":
+                QTimer.singleShot(0, lambda: self.win.follow_link(url, what))
             return False
 
         # ---------- synchronized scrolling (line based, see mdTag/mdScroll in JS) ----------
@@ -5685,6 +5772,11 @@ def run_qt(argv):
                     pass
             elif name == "scroll":
                 self.on_preview_scroll(data)
+            elif name == "link":   # a clicked link to another app's URL scheme (see BRIDGE)
+                url = QUrl(data)
+                what = link_action(url.scheme(), "", url.host())
+                if what != "block":
+                    QTimer.singleShot(0, lambda: self.win.follow_link(url, what))
 
         def on_preview_scroll(self, data):
             if not self.editing() or self.locked("editor") or not self.win.settings["scroll_sync"]:
@@ -6914,6 +7006,11 @@ def run_qt(argv):
             elif box.clickedButton() is page:
                 QDesktopServices.openUrl(QUrl(rel["page"]))
 
+        def follow_link(self, url, what):
+            """A clicked link that isn't Markdown: web links open at once, others after asking."""
+            if what == "web" or (what == "ask" and self.ask(*link_question(url.toString()), "Open", "Cancel")):
+                QDesktopServices.openUrl(url)
+
         def ask(self, text, secondary, yes, no):
             box = QMessageBox(QMessageBox.Icon.Question, "mdview", text, parent=self)
             box.setInformativeText(secondary)
@@ -7142,6 +7239,9 @@ def run_qt(argv):
     app.setApplicationName("mdview")
     app.setApplicationDisplayName("mdview")
     app.setApplicationVersion(VERSION)
+    if not getattr(app, "share_guard", None):
+        app.share_guard = ShareGuard(app)
+        QWebEngineProfile.defaultProfile().setUrlRequestInterceptor(app.share_guard)
     icon = app_icon_path()
     if icon:
         app.setWindowIcon(QIcon(icon))

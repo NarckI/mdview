@@ -366,6 +366,83 @@ check(msgs == ["mdview is up to date"], "check for updates: up to date")
 for k, v in M.DEFAULT_SETTINGS.items():
     w.set_setting(k, v)
 
+# ---- page safety: the document's scripts don't run; links only open other apps when clicked ----
+from PySide6.QtGui import QDesktopServices  # noqa: E402
+HOSTILE = """# Safe page
+
+<script>document.title = 'PWNED-script';</script>
+
+<img src="missing.png" onerror="document.title = 'PWNED-onerror'">
+
+<meta http-equiv="refresh" content="0;url=https://example.invalid/refresh">
+
+<a id="jslink" href="javascript:document.title='PWNED-js'">js link</a>
+
+<a id="datalink" href="data:text/html,<script>document.title='x'</script>">data link</a>
+
+<script>fetch('secret.txt').then(r => r.text()).then(t => { document.title = 'READ ' + t; });</script>
+
+[web](https://example.invalid/web) [script](run.sh) [steam](steam://run/1) [other](other2.md)
+[mail](mailto:someone@example.invalid)
+
+```python
+x = 1
+```
+"""
+write("secret.txt", "SECRET")
+write("run.sh", "echo hi\n")
+P2 = write("other2.md", "# Other two\n")
+PH = write("hostile.md", HOSTILE)
+opened, asks, answer = [], [], [False]
+real_open = QDesktopServices.openUrl
+QDesktopServices.openUrl = staticmethod(lambda u: opened.append(u.toString()) or True)   # never start real apps
+w.ask = lambda *a: asks.append(a) or answer[0]
+w.open_path(PH)
+dh = w.doc
+check(until(lambda: js(dh, "var h=document.querySelector('h1');return h&&h.textContent") == "Safe page"), "safety: hostile page rendered")
+pump(1.5)
+title = js(dh, "return document.title")
+check(title == "hostile.md", "safety: the document's script, onerror and fetch did not run (title %r)" % title)
+check(js(dh, "return !!document.querySelector('.btn-copy')") is True, "safety: mdview's own script still runs")
+check(opened == [] and asks == [], "safety: nothing opened without a click: %r" % opened)
+click = lambda sel: js(dh, "document.querySelector('%s').click(); return 1" % sel)
+click('a[href="https://example.invalid/web"]')
+check(until(lambda: opened, 5) and opened == ["https://example.invalid/web"] and not asks, "safety: a clicked web link opens without asking")
+click('a[href="run.sh"]')
+check(until(lambda: asks, 5) and len(opened) == 1 and "run.sh" in asks[0][1], "safety: a local script link asks first; Cancel opens nothing")
+answer[0] = True
+click('a[href="steam://run/1"]')
+check(until(lambda: len(opened) == 2, 5) and len(asks) == 2 and opened[1] == "steam://run/1", "safety: another app's link asks; Open hands it over")
+click('a[href^="mailto:"]')
+check(until(lambda: len(opened) == 3, 5) and len(asks) == 2 and opened[2] == "mailto:someone@example.invalid",
+      "safety: a mailto: link opens without asking")
+opened.pop()
+click('#jslink'); click('#datalink'); pump(0.8)
+check(len(opened) == 2 and len(asks) == 2 and js(dh, "return document.title") == "hostile.md"
+      and js(dh, "return !!document.querySelector('#jslink')") is True, "safety: javascript: and data: links do nothing")
+dh.live_preview(HOSTILE.replace("missing.png", "missing2.png")); pump(1.0)
+check(js(dh, "return document.title") == "hostile.md", "safety: live preview doesn't run inline handlers either")
+click('a[href="other2.md"]')
+check(until(lambda: dh.path == P2, 5) and len(opened) == 2, "safety: a clicked .md link still opens in the tab")
+QDesktopServices.openUrl = real_open
+del w.ask
+
+# network shares: file://server/... requests from the page are blocked (checked by treating every file URL as one)
+import base64  # noqa: E402
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+for name in ("pic1.png", "pic2.png"):
+    with open(os.path.join(D, name), "wb") as f:
+        f.write(PNG)
+IMG = "return (function(){var i=document.querySelector('img');return i&&i.complete?i.naturalWidth:-1})()"
+check(getattr(QApplication.instance(), "share_guard", None) is not None, "share guard installed")
+w.open_path(write("pic1.md", "# Pic\n\n![p](pic1.png)\n"))
+check(until(lambda: js(w.doc, IMG) == 1), "a local image loads")
+real_share = M.network_share
+M.network_share = lambda scheme, host: (scheme or "").lower() == "file"
+w.open_path(write("pic2.md", "# Pic\n\n![p](pic2.png)\n"))
+check(until(lambda: js(w.doc, IMG) == 0), "an image the guard calls a share is not loaded")
+M.network_share = real_share
+
 # ---- Download and install: Windows hands over to the installer and quits; .deb installs with pkexec ----
 import hashlib  # noqa: E402
 blob = b"pretend installer " * 5000

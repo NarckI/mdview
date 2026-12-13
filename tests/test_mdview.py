@@ -500,6 +500,69 @@ class Shortcuts(unittest.TestCase):
         self.assertEqual(M.key_bindings({"shortcuts": {"open": ["Ctrl+N"]}})["Ctrl+N"], "new")
 
 
+class PageSafety(unittest.TestCase):
+    """Scripts inside a document must not run, and links may only open other apps when clicked (see the GUI tests
+    for the real pages)."""
+
+    HOSTILE = ("# T\n\n<script>document.title='x'</script>\n\n<img src=x onerror=\"document.title='y'\">\n\n"
+               "[js](javascript:alert(1))\n")
+
+    def nonces(self, html):
+        import re
+        csp = re.search(r"<meta http-equiv='Content-Security-Policy' content=\"([^\"]+)\">", html)
+        self.assertTrue(csp, "page has a Content-Security-Policy")
+        policy = csp.group(1)
+        self.assertIn("object-src 'none'", policy)
+        self.assertIn("base-uri 'none'", policy)
+        self.assertIn("connect-src 'none'", policy)
+        self.assertNotIn("unsafe", policy)
+        allowed = re.search(r"script-src 'nonce-([\w-]+)'", policy).group(1)
+        tags = re.findall(r"<script nonce='([\w-]+)'>", html)
+        self.assertLess(html.index("Content-Security-Policy"), html.index("<script"), "policy comes before any script")
+        return allowed, tags
+
+    def test_render_has_policy_and_nonce(self):
+        html = M.render(self.HOSTILE, "t")
+        allowed, tags = self.nonces(html)
+        self.assertEqual(tags, [allowed], "only our own script carries the nonce")
+        self.assertIn("<script>document.title='x'</script>", html, "the document's script stays (blocked by the policy)")
+        self.assertGreaterEqual(len(allowed), 20)
+        self.assertNotEqual(allowed, self.nonces(M.render(self.HOSTILE, "t"))[0], "a new nonce for every page")
+
+    def test_shell_has_policy_and_nonce(self):
+        allowed, tags = self.nonces(M.render_shell("t", "auto"))
+        self.assertEqual(tags, [allowed])
+
+    def test_link_action(self):
+        cases = [
+            (("https", "", ""), "web"), (("HTTP", "", ""), "web"), (("mailto", "", ""), "web"),
+            (("file", "/home/u/notes.md", ""), "md"), (("file", "/home/u/a.MARKDOWN", ""), "md"),
+            (("file", "/home/u/notes.md", "localhost"), "md"),
+            (("file", "//server/share/notes.md", "server"), "ask"),   # network share
+            (("file", "/home/u/run.sh", ""), "ask"), (("file", "C:/Users/u/setup.exe", ""), "ask"),
+            (("file", "/home/u/", ""), "ask"),
+            (("steam", "", ""), "ask"), (("ms-settings", "", ""), "ask"), (("tel", "", ""), "ask"),
+            (("javascript", "", ""), "block"), (("data", "", ""), "block"), (("about", "", ""), "block"),
+            (("blob", "", ""), "block"), (("", "", ""), "block"),
+        ]
+        for args, want in cases:
+            self.assertEqual(M.link_action(*args), want, args)
+
+    def test_network_share(self):
+        self.assertTrue(M.network_share("file", "server"))
+        self.assertTrue(M.network_share("FILE", "10.0.0.5"))
+        self.assertFalse(M.network_share("file", ""))
+        self.assertFalse(M.network_share("file", "localhost"))
+        self.assertFalse(M.network_share("https", "server"))
+
+    def test_link_question(self):
+        title, text = M.link_question("file:///home/u/run.sh")
+        self.assertIn("file", title)
+        self.assertIn("/home/u/run.sh", text)
+        title, text = M.link_question("steam://run/1")
+        self.assertIn("steam://run/1", text)
+
+
 class CommandLine(unittest.TestCase):
     def run_cli(self, *args):
         import subprocess

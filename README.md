@@ -36,6 +36,10 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Regular-expression find (in the editor and the preview, verbose `(?x)` mode included) and replace, with
   `\1` / `\g<name>` group references
 - Copy button on every code block (appears on hover)
+- Safe to open files from anywhere: raw HTML in a document is shown, but its scripts (including `onerror=` and
+  `javascript:` links), forms and plugins don't run. Web and e-mail links open in your browser or mail app when
+  you click them; links to other files (a program or script, say) or to other apps (`steam:`, `ms-settings:`...)
+  ask first, and nothing opens without a click
 - Menu (☰ at the right of the toolbar): **Preferences** (`Ctrl+,`), **Keyboard Shortcuts** (`Ctrl+?` or `F1`),
   **Check for Updates**, **Report an Issue** and **About** (version, library versions, license). See
   [Preferences](#preferences)
