@@ -4,8 +4,9 @@
 
 **Pinoy?** Tip via GCash or Maya: scan the [QR code](.github/gcash-qr.png) with your GCash, Maya or bank app.
 
-A small Markdown-only viewer and editor for Linux, Windows and macOS. On Linux it uses GTK 3 and WebKitGTK; on
-Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + QtWebEngine).
+A small Markdown-only viewer and editor for Linux, Windows, macOS and Android. On Linux it uses GTK 3 and WebKitGTK; on
+Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + QtWebEngine). The Android app
+(`mobile/`) is a separate, smaller app with the same look (see [Android](#android)).
 
 ## Features
 
@@ -59,6 +60,8 @@ Download from the [latest release](https://github.com/NarckI/mdview/releases/lat
   sudo apt install ./mdview_<version>_all.deb
   xdg-mime default mdview.desktop text/markdown   # optional: make it the default for .md files
   ```
+- **Android (7.0+):** `mdview-<version>-android.apk`. Open it on the phone and allow installing from your browser
+  or file manager when Android asks. Later versions install over it (same signature), keeping your settings.
 
 ## Update notifications
 
@@ -132,6 +135,38 @@ python3 tests/gui_test.py              # drives the real window off screen (need
 QT_QPA_PLATFORM=offscreen python3 tests/qt_gui_test.py   # the same for the Qt (Windows/macOS) version
 python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window, exit code 0 = OK
 ```
+
+## Android
+
+The Android app lives in `mobile/`: a [Capacitor](https://capacitorjs.com) app (the web UI in Android's WebView)
+plus a small native plugin for files. It is one document at a time rather than tabs.
+
+- Open `.md` files from the file manager (**Open with → mdview**), from **Share**, or with **☰ → Open**. Files opened
+  with ☰ → Open stay in **Recent**; files from other apps usually can't be reopened later (Android only lends them).
+- GitHub-style preview (light/dark/auto theme, text size, syntax colours, task lists, copy buttons on code blocks).
+- Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
+  quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
+- Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
+- Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
+  changes are kept as a draft and offered back if the app is closed.
+- Shows **⬆ x.y.z** when a newer release is out; **Download** fetches the APK in the browser.
+- Not yet: following links to other local files and showing images with relative paths (Android only gives the app
+  the one file, not its folder), large-file mode, editor colouring.
+
+Build it (needs Node 22, JDK 21 and the Android SDK):
+
+```bash
+cd mobile
+npm ci
+npm test                          # renderer, find, version checks
+npm run sync                      # bundles src/ into www/ and copies it into android/
+cd android && ./gradlew assembleDebug   # app/build/outputs/apk/debug/app-debug.apk
+```
+
+The version is the desktop's (`VERSION` in `src/mdview`): Gradle reads it, so a release covers every platform.
+CI (`.github/workflows/android.yml`) builds and signs the APK and installs it on an emulator as a smoke test.
+`node build.mjs --dev` plus any static server on `mobile/www` runs the UI in a desktop browser (with a file-input
+fallback instead of the native plugin).
 
 ## Build the .deb
 

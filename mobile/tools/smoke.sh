@@ -21,7 +21,8 @@ adb exec-out screencap -p > "$OUT/3-back.png"
 adb logcat -d > "$OUT/logcat.txt"
 grep -E "Capacitor|chromium|MdFile|AndroidRuntime" "$OUT/logcat.txt" | tail -80 || true
 if ! adb shell pidof $PKG >/dev/null; then echo "::error::the app is not running"; exit 1; fi
-if grep -E "FATAL EXCEPTION|Uncaught|TypeError|ReferenceError" "$OUT/logcat.txt"; then
+# Capacitor's own "Error injecting safe area CSS" runs before the page exists; it is caught and retried.
+if grep -E "FATAL EXCEPTION|Uncaught|TypeError|ReferenceError" "$OUT/logcat.txt" | grep -v "safe area CSS"; then
   echo "::error::errors in the log"; exit 1
 fi
 echo "smoke test OK"
