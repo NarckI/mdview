@@ -1,6 +1,6 @@
 # mdview
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/narck)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/narck)
 
 A small Markdown-only viewer and editor for Linux, Windows and macOS. On Linux it uses GTK 3 and WebKitGTK; on
 Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + QtWebEngine).
