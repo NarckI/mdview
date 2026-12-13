@@ -158,6 +158,9 @@ body:not(.has-doc) .doc-only { display: none; }
 .markdown table { border-collapse: collapse; display: block; overflow: auto; margin: 0 0 16px; }
 .markdown th, .markdown td { border: 1px solid var(--border); padding: 6px 13px; }
 .markdown tr:nth-child(2n) { background: var(--code); }
+.markdown table.front-matter { font-size: 85%; color: var(--muted); }
+.markdown table.front-matter th { text-align: left; vertical-align: top; white-space: nowrap; }
+.markdown table.front-matter td { white-space: pre-wrap; }
 .markdown img { max-width: 100%; }
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
 mark.mdfind { background: #ffe14d !important; color: #000 !important; border-radius: 2px; box-shadow: 0 0 0 1px #c9a400; }

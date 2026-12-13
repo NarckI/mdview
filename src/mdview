@@ -10,6 +10,7 @@ import re
 import secrets
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.parse
@@ -69,6 +70,9 @@ blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25
 table { border-collapse:collapse; display:block; overflow:auto; }
 th,td { border:1px solid var(--border); padding:6px 13px; }
 tr:nth-child(2n) { background:var(--code); }
+table.front-matter { font-size:85%; margin:0 0 16px; color:var(--muted); }
+table.front-matter th { text-align:left; vertical-align:top; white-space:nowrap; }
+table.front-matter td { white-space:pre-wrap; }
 img { max-width:100%; } hr { border:0; border-top:1px solid var(--border); margin:24px 0; }
 /* GitHub-like syntax colours (Pygments token classes) */
 .codehilite [class^="c"] { color:var(--t-comment); }
@@ -646,7 +650,60 @@ def wikilinks_to_anchors(text):
     return re.sub(r"\[\[#([^\]|]+)(?:\|([^\]]*))?\]\]", repl, text)
 
 
-def render_body(text):
+FRONT_KEY_RE = re.compile(r"[\w\"'][^:\n]*:(?:[ \t]|$)")
+
+
+def front_matter(text):
+    """(rows, end) for YAML front matter at the very start of the document: a "---" line, then
+    lines that start with a "key:", then a closing "---" or "..." line. rows: [key, value] pairs of
+    the top-level keys (a value keeps its indented or "- item" lines as written); end: the number of
+    source lines it takes. None when the document has none (a plain "---" rule stays a rule)."""
+    if not text.startswith("---"):
+        return None
+    lines = text.split("\n", 400)[:400]
+    if lines[0].rstrip() != "---":
+        return None
+    end = next((j for j in range(1, len(lines)) if lines[j].rstrip() in ("---", "...")), None)
+    if end is None:
+        return None
+    body = [x.rstrip("\r") for x in lines[1:end]]
+    first = next((x for x in body if x.strip() and not x.lstrip().startswith("#")), None)
+    if first is None or first[0] in " \t-" or not FRONT_KEY_RE.match(first):
+        return None
+    rows = []
+    for x in body:
+        if x[:1] not in ("", " ", "\t", "-", "#") and FRONT_KEY_RE.match(x):
+            k, _, v = x.partition(":")
+            rows.append([k.strip().strip("\"'"), v.strip()])
+        elif rows and not x.startswith("#"):
+            rows[-1][1] += "\n" + x
+    for r in rows:
+        head, _, more = r[1].partition("\n")
+        more = textwrap.dedent(more).strip("\n")
+        if head.rstrip("+-") == ">":     # YAML block text: folded (one line) or literal (as written)
+            v = " ".join(more.split())
+        elif head.rstrip("+-") == "|":
+            v = more
+        else:
+            v = (head + "\n" + more).strip("\n")
+        if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'" and "\n" not in v:
+            v = v[1:-1]
+        r[1] = v
+    return rows, end + 1
+
+
+def front_table(rows):
+    """Front matter shown as a small key / value table above the document."""
+    cells = "".join("<tr><th>%s</th><td>%s</td></tr>" % (htmlmod.escape(k), htmlmod.escape(v)) for k, v in rows)
+    return '<table class="front-matter"><tbody>%s</tbody></table>\n' % cells
+
+
+def render_body(text, front=True):
+    """HTML of a document. front: the text starts the document, so it may open with front matter."""
+    fm = front_matter(text) if front else None
+    if fm:
+        rest = text.split("\n", fm[1])
+        return front_table(fm[0]) + render_body(rest[fm[1]] if len(rest) > fm[1] else "", False)
     text = wikilinks_to_anchors(text)
     exts = ["fenced_code", "tables", "sane_lists"]
     try:
@@ -844,7 +901,7 @@ def _prune_render_cache():
 def render_chunk(chunk, refs, line):
     """[html, block tree, first line] for one chunk of a large file (called in worker threads).
     Results are cached in memory and on disk, so a large file opens quickly the second time."""
-    key = _render_key(chunk, refs)
+    key = _render_key(chunk, refs + ("\0front" if line == 0 else ""))
     hit = _render_mem.get(key)
     path = os.path.join(RENDER_CACHE_DIR, key)
     if hit is None:
@@ -856,10 +913,10 @@ def render_chunk(chunk, refs, line):
             hit = None
     if hit is None:
         try:
-            body = render_body(chunk + "\n\n" + refs if refs else chunk)
+            body = render_body(chunk + "\n\n" + refs if refs else chunk, line == 0)
         except Exception as e:   # keep going rather than leave the page half empty
-            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk)[0], line]
-        hit = [body, scan_tree(chunk)[0]]
+            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0)[0], line]
+        hit = [body, scan_tree(chunk, line == 0)[0]]
         try:
             os.makedirs(RENDER_CACHE_DIR, exist_ok=True)
             tmp = "%s.%d.tmp" % (path, threading.get_ident())
@@ -1478,12 +1535,16 @@ def _scan(lines, base, top, item=False):
     return out
 
 
-def scan_tree(text):
+def scan_tree(text, front=True):
     """(blocks, total_lines): the document's blocks as nested [line, kind, kids, key] nodes with
     0-based source lines (kids: the blocks inside a quote or list item, or 0). The preview pairs
     them with the rendered elements (see mdAlign); a block it cannot pair is skipped rather than
     throwing the whole mapping away, so being approximate here only costs a little precision."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    fm = front_matter(text) if front else None
+    if fm:   # one table, then the rest of the document scanned as usual
+        rest = _scan(lines[fm[1]:], fm[1], True)
+        return [[0, "table", 0, ""]] + rest, len(lines)
     return _scan(lines, 0, True), len(lines)
 
 

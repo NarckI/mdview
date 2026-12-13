@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ghSlug, wikilinksToAnchors, renderBody, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
+import { ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
 import { readVersion } from "../build.mjs";
 
 test("GitHub slugs, like the desktop gh_slug", () => {
@@ -70,4 +70,16 @@ test("task lists become checkboxes", () => {
   assert.match(h, /<li class="task-item"><input type="checkbox" class="task" disabled> todo/);
   assert.match(h, /<input type="checkbox" class="task" disabled checked> done/);
   assert.match(h, /<li><a href="x">link<\/a>/);
+});
+
+test("YAML front matter becomes a table, like the desktop", () => {
+  const doc = '---\ntitle: "Hi: there"\ntags:\n  - a\n  - b\nd: >\n  one\n  two\n# c\n---\n\n# Heading\n';
+  assert.deepEqual(frontMatter(doc), [[["title", "Hi: there"], ["tags", "- a\n- b"], ["d", "one two"]], 10]);
+  const html = renderBody(doc);
+  assert.match(html, /^<table class="front-matter" data-line="0">/);
+  assert.match(html, /<h1 data-line="11" id="heading">/);
+  assert.doesNotMatch(html, /<hr/);
+  for (const d of ["---\n\ntext\n\n---\n", "---\nSome para\n---\n", "a\n---\nb: c\n---\n", "---\ntitle: x\n"])
+    assert.equal(frontMatter(d), null, d);
+  assert.doesNotMatch(renderBody("---\ntitle: <b>x</b>\n---\n"), /<b>/);
 });

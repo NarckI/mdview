@@ -84,8 +84,53 @@ md.core.ruler.push("task_lists", (state) => {
   }
 });
 
+// YAML front matter at the very start ("---", "key: value" lines, "---" or "..."), like the desktop's
+// front_matter(): [rows, lines it takes] or null. A value keeps its indented / "- item" lines.
+const FRONT_KEY = /^[\w"'][^:\n]*:(?:[ \t]|$)/;
+function dedent(s) {
+  const ls = s.split("\n");
+  const ind = Math.min(...ls.filter((l) => l.trim()).map((l) => l.match(/^[ \t]*/)[0].length));
+  return Number.isFinite(ind) ? ls.map((l) => l.slice(ind)).join("\n") : s;
+}
+export function frontMatter(text) {
+  if (!text.startsWith("---")) return null;
+  const lines = text.split("\n", 400);
+  if (lines[0].trimEnd() !== "---") return null;
+  let end = -1;
+  for (let j = 1; j < lines.length; j++) if (["---", "..."].includes(lines[j].trimEnd())) { end = j; break; }
+  if (end < 0) return null;
+  const body = lines.slice(1, end).map((x) => x.replace(/\r$/, ""));
+  const first = body.find((x) => x.trim() && !x.trimStart().startsWith("#"));
+  if (!first || " \t-".includes(first[0]) || !FRONT_KEY.test(first)) return null;
+  const rows = [];
+  for (const x of body) {
+    if (x && !" \t-#".includes(x[0]) && FRONT_KEY.test(x)) {
+      const k = x.indexOf(":");
+      rows.push([x.slice(0, k).trim().replace(/^["']+|["']+$/g, ""), x.slice(k + 1).trim()]);
+    } else if (rows.length && !x.startsWith("#")) rows[rows.length - 1][1] += "\n" + x;
+  }
+  for (const r of rows) {
+    const nl = r[1].indexOf("\n");
+    const head = nl < 0 ? r[1] : r[1].slice(0, nl);
+    const more = nl < 0 ? "" : dedent(r[1].slice(nl + 1)).replace(/^\n+|\n+$/g, "");
+    const kind = head.replace(/[+-]+$/, "");
+    let v = kind === ">" ? more.split(/\s+/).filter(Boolean).join(" ")
+      : kind === "|" ? more : (head + "\n" + more).replace(/^\n+|\n+$/g, "");
+    if (v.length > 1 && v[0] === v[v.length - 1] && "\"'".includes(v[0]) && !v.includes("\n")) v = v.slice(1, -1);
+    r[1] = v;
+  }
+  return [rows, end + 1];
+}
+
 export function renderBody(text) {
-  return md.render(wikilinksToAnchors(text));
+  const fm = frontMatter(text);
+  if (!fm) return md.render(wikilinksToAnchors(text));
+  const [rows, n] = fm;
+  const cells = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
+  const rest = text.split("\n").slice(n).join("\n");
+  // blank lines in place of the front matter keep data-line equal to the source line
+  return `<table class="front-matter" data-line="0"><tbody>${cells}</tbody></table>\n` +
+    md.render("\n".repeat(n) + wikilinksToAnchors(rest));
 }
 
 // Version helpers for the update check (same rules as the desktop's version_tuple).

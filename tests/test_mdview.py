@@ -111,6 +111,37 @@ class ScanTree(unittest.TestCase):
         self.assertEqual(len(M.scan_tree(text)[0]), t.n)
 
 
+class FrontMatter(unittest.TestCase):
+    DOC = "---\ntitle: \"Hi: there\"\ntags:\n  - a\n  - b\n# a comment\n---\n\n# Heading\n\ntext\n"
+
+    def test_table_and_tree(self):
+        self.assertEqual(M.front_matter(self.DOC), ([["title", "Hi: there"], ["tags", "- a\n- b"]], 7))
+        body = M.render_body(self.DOC)
+        self.assertTrue(body.startswith('<table class="front-matter">'))
+        self.assertNotIn("<hr", body)
+        self.assertIn('<h1 id="heading">Heading</h1>', body)
+        self.assertEqual(kinds(M.scan_tree(self.DOC)[0]), [(0, "table"), (8, "h"), (10, "p")])
+
+    def test_not_front_matter(self):
+        for doc in ("---\n\ntext\n\n---\n", "---\nSome para\n---\n", "a\n---\nb: c\n---\n",
+                    "---\ntitle: never closed\n", "--- \n- item: x\n---\n"):
+            self.assertIsNone(M.front_matter(doc), doc)
+            self.assertNotIn("front-matter", M.render_body(doc))
+
+    def test_only_at_document_start(self):
+        doc = "---\ntitle: x\n---\n\npara\n"
+        self.assertNotIn("front-matter", M.render_body(doc, False))
+        self.assertEqual(kinds(M.scan_tree(doc, False)[0])[0], (0, "hr"))
+        self.assertEqual(kinds(M.scan_tree("---\r\ntitle: x\r\n---\r\n# H\r\n")[0]), [(0, "table"), (3, "h")])
+
+    def test_block_text(self):
+        rows = M.front_matter("---\na: >\n  one\n  two\nb: |-\n  x\n    y\n---\n")[0]
+        self.assertEqual(rows, [["a", "one two"], ["b", "x\n  y"]])
+
+    def test_escaped(self):
+        self.assertNotIn("<b>", M.render_body("---\ntitle: <b>x</b>\n---\n"))
+
+
 class Chunks(unittest.TestCase):
     def test_split_round_trip(self):
         text = "\n\n".join("para %d " % i * 5 for i in range(400))
