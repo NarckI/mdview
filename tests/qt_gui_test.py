@@ -308,6 +308,39 @@ check(msgs == ["mdview is up to date"], "check for updates: up to date")
 for k, v in M.DEFAULT_SETTINGS.items():
     w.set_setting(k, v)
 
+# ---- Download and install: Windows hands over to the installer and quits; .deb installs with pkexec ----
+import hashlib  # noqa: E402
+blob = b"pretend installer " * 5000
+fake = os.path.join(TMP, "fake-setup.exe")
+open(fake, "wb").write(blob)
+rel = {"version": "99.0.0", "download": QUrl.fromLocalFile(fake).toString(), "name": "mdview-99.0.0-windows-setup.exe",
+       "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest(), "page": "", "notes": ""}
+real_kind, real_cmd = M.update_kind, M.install_command
+M.update_kind = lambda: "exe"
+M.REOPEN_FILE = os.path.join(TMP, "reopen.json")
+ran, quits, msgs = [], [], []
+M.install_command = lambda path, kind: ran.append((path, kind)) or [sys.executable, "-c", "pass"]
+w.quit_for_update = lambda: quits.append(1)
+w.message = lambda t: msgs.append(t)
+for x in w.docs:
+    x.editor.document().setModified(False)
+check(M.can_install(rel), "an .exe release can be installed by this copy")
+w.install_release(rel)
+check(until(lambda: quits, 15), "installer started, mdview quits")
+check(ran and open(ran[0][0], "rb").read() == blob and ran[0][1] == "exe", "the checked download is what runs")
+files, _ = M.take_reopen()
+check(files and all(os.path.isfile(f) for f in files), "open tabs saved for after the update (%d)" % len(files))
+w.installing = None
+w.install_release(dict(rel, sha256="0" * 64))
+check(until(lambda: msgs, 15) and "damaged" in msgs[-1], "a damaged download is not run")
+M.update_kind = lambda: "deb"
+asks, restarts = [], []
+w.ask = lambda *a: asks.append(a) or True
+w.restart_into = lambda src: restarts.append(src)
+w.install_release(dict(rel, name="mdview_99.0.0_all.deb"))
+check(until(lambda: asks, 15) and restarts == [M.DEB_PATH], ".deb under Qt: installed, restart offered")
+M.update_kind, M.install_command = real_kind, real_cmd
+
 print("\n%d failure(s)" % len(fails))
 for d in w.docs:
     d.editor.document().setModified(False)

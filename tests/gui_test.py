@@ -293,6 +293,46 @@ def prefs_test(w):
     for k, v in M.DEFAULT_SETTINGS.items():
         w.set_setting(k, v)
 
+def update_test(w):
+    """Download and install (Linux .deb): download a fake release, check it, run a stand-in for pkexec apt-get."""
+    import hashlib
+    data = b"pretend .deb " * 5000
+    src = os.path.join(TMP, "fake.deb"); open(src, "wb").write(data)
+    rel = {"version": "99.0.0", "download": "file://" + src, "name": "mdview_99.0.0_all.deb", "size": len(data),
+           "sha256": hashlib.sha256(data).hexdigest(), "page": "", "notes": ""}
+    real_kind, real_cmd = M.update_kind, M.install_command
+    M.update_kind = lambda: "deb"
+    asks, msgs, infos, restarts = [], [], [], []
+    w.ask = lambda *a: asks.append(a) or True
+    w.message = lambda t: msgs.append(t)
+    w.info = lambda t, s="": infos.append((t, s))
+    w.restart_into = lambda src: restarts.append(src)
+    try:
+        check(M.can_install(rel), "a .deb release can be installed by this copy")
+        ran = []
+        M.install_command = lambda path, kind: ran.append((path, kind)) or [sys.executable, "-c", "pass"]
+        w.release = rel; w.sync_update_btn()
+        w.install_release(rel)
+        check(w.installing is not None, "progress window shown")
+        check(until(lambda: asks, 15), "installed: asks to restart")
+        check(ran and open(ran[0][0], "rb").read() == data and ran[0][1] == "deb", "the checked download was installed")
+        check(restarts == [M.DEB_PATH], "restart runs the installed app")
+        check(w.installing is None and not w.update_btn.get_visible(), "progress closed, update button hidden")
+        M.install_command = lambda path, kind: [sys.executable, "-c", "import sys; sys.stderr.write('E: dpkg lock'); sys.exit(100)"]
+        w.install_release(rel)
+        check(until(lambda: msgs, 15) and "E: dpkg lock" in msgs[-1] and "sudo apt install" in msgs[-1],
+              "a failed install shows apt's error and the manual command")
+        M.install_command = lambda path, kind: [sys.executable, "-c", "import sys; sys.exit(126)"]
+        w.install_release(rel)
+        check(until(lambda: infos, 15) and "not installed" in infos[-1][0], "closing the password dialog is reported")
+        n = len(msgs)
+        w.install_release(dict(rel, sha256="0" * 64))
+        check(until(lambda: len(msgs) > n, 15) and "damaged" in msgs[-1], "a damaged download is not installed")
+    finally:
+        M.update_kind, M.install_command = real_kind, real_cmd
+        for k in ("ask", "message", "info", "restart_into"):
+            w.__dict__.pop(k, None)
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
@@ -311,6 +351,7 @@ def fake_main():
         w.sync_update_btn()
         check(not w.update_btn.get_visible(), "same version: no update button")
         prefs_test(w)
+        update_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

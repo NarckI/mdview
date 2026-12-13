@@ -7,6 +7,7 @@ import json
 import os
 import posixpath
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -366,7 +367,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.13.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.14.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -428,10 +429,139 @@ def parse_release(data, plat=None):
     if not version_tuple(ver):
         return None
     ext = {"windows": ".exe", "macos": ".dmg", "linux": ".deb"}[plat or platform_key()]
-    dl = next((a.get("browser_download_url") for a in data.get("assets") or []
-               if isinstance(a, dict) and str(a.get("name", "")).lower().endswith(ext)), None)
+    asset = next((a for a in data.get("assets") or []
+                  if isinstance(a, dict) and str(a.get("name", "")).lower().endswith(ext)
+                  and a.get("browser_download_url")), {})
+    digest = str(asset.get("digest") or "")
+    size = asset.get("size")
     return {"version": ver, "page": data.get("html_url") or RELEASES_PAGE,
-            "notes": str(data.get("body") or "").strip(), "download": dl}
+            "notes": str(data.get("body") or "").strip(), "download": asset.get("browser_download_url"),
+            "name": os.path.basename(str(asset.get("name") or "")) or None,
+            "size": size if isinstance(size, int) and size > 0 else None,
+            "sha256": digest[7:].lower() if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) else None}
+
+
+# ---------- installing a downloaded release ("Download and install") ----------
+DEB_PATH = "/usr/bin/mdview"   # where the .deb puts the app
+
+
+def update_kind():
+    """How this copy can install a release itself: "deb" (installed from the .deb, pkexec + apt-get
+    available), "exe" (the Windows installer build), or None (only download it: macOS, running
+    from source, ...)."""
+    if sys.platform == "win32":
+        return "exe" if getattr(sys, "frozen", False) else None
+    if sys.platform.startswith("linux") and not getattr(sys, "frozen", False):
+        import shutil
+        if os.path.realpath(os.path.abspath(__file__)) == DEB_PATH and shutil.which("pkexec") and shutil.which("apt-get"):
+            return "deb"
+    return None
+
+
+def can_install(rel, kind=None):
+    """True when `rel` has an installer this copy can install by itself."""
+    kind = kind if kind is not None else update_kind()
+    name = (rel or {}).get("name") or ""
+    return bool(kind and rel.get("download") and name.lower().endswith("." + kind))
+
+
+def update_file(rel):
+    """Where the installer of `rel` is downloaded to."""
+    d = os.path.join(cache_home(), "updates")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, rel["name"])
+
+
+def verify_download(path, rel):
+    """None if the file at `path` is the release's installer (size and SHA-256 from GitHub, when it
+    gives them), else what is wrong."""
+    try:
+        size = os.path.getsize(path)
+        if rel.get("size") and size != rel["size"]:
+            return f"the download is {size} bytes, expected {rel['size']}"
+        if size == 0:
+            return "the download is empty"
+        if rel.get("sha256"):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            if h.hexdigest() != rel["sha256"]:
+                return "the download is damaged (its SHA-256 does not match the release)"
+    except OSError as e:
+        return str(e)
+    return None
+
+
+def download_release(rel, progress=None, cancelled=lambda: False, timeout=30):
+    """Download the installer of `rel` (urllib; GTK uses it from a worker thread). progress(done, total)
+    is called as it goes. Returns the file's path; raises OSError (also when cancelled) or ValueError."""
+    import urllib.request
+    dest = update_file(rel)
+    part = dest + ".part"
+    req = urllib.request.Request(rel["download"], headers={"User-Agent": "mdview/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0) or rel.get("size") or 0
+        done = 0
+        while True:
+            if cancelled():
+                raise OSError("cancelled")
+            block = r.read(1 << 16)
+            if not block:
+                break
+            f.write(block)
+            done += len(block)
+            if progress:
+                progress(done, total)
+    err = verify_download(part, rel)
+    if err:
+        os.remove(part)
+        raise ValueError(err)
+    os.replace(part, dest)
+    return dest
+
+
+def install_command(path, kind):
+    """The command that installs a downloaded release."""
+    if kind == "deb":   # pkexec shows the desktop's password dialog
+        return ["pkexec", "apt-get", "install", "-y", "--allow-downgrades", os.path.abspath(path)]
+    if kind == "exe":   # Inno Setup: no questions, keep the install folder and choices, start mdview again
+        return [path, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1"]
+    raise ValueError(kind)
+
+
+REOPEN_FILE = os.path.join(os.path.dirname(CONFIG), "reopen.json")
+REOPEN_FOR = 600   # seconds: tabs to reopen are forgotten if mdview isn't started again by then
+
+
+def save_reopen(paths, active=0, path=None):
+    """Remember the open files for the next start (the Windows installer restarts mdview without them)."""
+    path = path or REOPEN_FILE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"files": list(paths), "active": active, "until": time.time() + REOPEN_FOR}, f)
+    except OSError:
+        pass
+
+
+def take_reopen(path=None):
+    """(files, active) saved by save_reopen if still fresh, and forget them; else ([], 0)."""
+    path = path or REOPEN_FILE
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return [], 0
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    if not isinstance(data, dict) or not isinstance(data.get("until"), (int, float)) or data["until"] < time.time():
+        return [], 0
+    files = [p for p in data.get("files") or [] if isinstance(p, str) and os.path.isfile(p)]
+    active = data.get("active") if isinstance(data.get("active"), int) else 0
+    return files, active if 0 <= active < len(files) else 0
 
 
 def update_check_enabled():
@@ -3170,6 +3300,7 @@ def run(argv):
             hb.pack_end(self.update_btn)
             self.repo_src, self.update_sig = repo_source(), None
             self.repo_update, self.release = False, None   # newer code in the watched repo / on GitHub
+            self.installing = None   # progress window of "Download and install"
 
             # one notebook page per file; the tab bar only appears once a second file is open
             self.notebook = Gtk.Notebook()
@@ -4249,20 +4380,122 @@ def run(argv):
 
         def show_release(self):
             rel = self.release
+            auto = can_install(rel)
             dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.INFO,
                                     text=f"mdview {rel['version']} is available. You have {VERSION}.")
             notes = rel["notes"]
-            dlg.format_secondary_text((notes[:900] + ("..." if len(notes) > 900 else "")) if notes else
-                                      "Download the new version and install it over this one.")
+            notes = (notes[:900] + ("..." if len(notes) > 900 else "")) if notes else ""
+            how = ("Download and install gets it from GitHub, checks it and installs it (your password is asked). "
+                   "Your settings are kept." if auto else "Download the new version and install it over this one.")
+            dlg.format_secondary_text((notes + "\n\n" if notes else "") + how)
             dlg.add_buttons("Later", Gtk.ResponseType.CANCEL, "Release page", Gtk.ResponseType.HELP,
-                            "Download", Gtk.ResponseType.OK)
+                            "Download and install" if auto else "Download", Gtk.ResponseType.OK)
             dlg.set_default_response(Gtk.ResponseType.OK)
             r = dlg.run()
             dlg.destroy()
             if r == Gtk.ResponseType.OK:
-                Gio.AppInfo.launch_default_for_uri(rel["download"] or rel["page"], None)
+                if auto:
+                    self.install_release(rel)
+                else:
+                    self.open_uri(rel["download"] or rel["page"])
             elif r == Gtk.ResponseType.HELP:
-                Gio.AppInfo.launch_default_for_uri(rel["page"], None)
+                self.open_uri(rel["page"])
+
+        def ask(self, text, secondary, yes, no):
+            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.QUESTION, text=text)
+            dlg.format_secondary_text(secondary)
+            dlg.add_buttons(no, Gtk.ResponseType.CANCEL, yes, Gtk.ResponseType.OK)
+            dlg.set_default_response(Gtk.ResponseType.OK)
+            r = dlg.run()
+            dlg.destroy()
+            return r == Gtk.ResponseType.OK
+
+        def install_release(self, rel):
+            """Download the release's .deb (worker thread, progress window), check it, install it with
+            pkexec apt-get, then offer to restart on it."""
+            if getattr(self, "installing", None):
+                self.installing.present()
+                return
+            dlg = Gtk.Dialog(title="Updating mdview", transient_for=self, modal=False)
+            dlg.set_default_size(420, -1)
+            box = dlg.get_content_area()
+            box.set_spacing(10)
+            box.set_border_width(16)
+            label = Gtk.Label(label=f"Downloading mdview {rel['version']}...", xalign=0)
+            bar = Gtk.ProgressBar(show_text=True)
+            box.add(label)
+            box.add(bar)
+            cancel = dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            state = {"cancel": False, "busy": False}
+            dlg.connect("response", lambda d, r: state.__setitem__("cancel", True))
+            dlg.connect("delete-event", lambda *a: True)   # only Cancel stops it
+            self.installing = dlg
+            self.install_label, self.install_bar = label, bar
+            dlg.show_all()
+
+            def show_progress(done, total):
+                if total:
+                    bar.set_fraction(min(1.0, done / total))
+                    bar.set_text("%.1f of %.1f MB" % (done / 1e6, total / 1e6))
+                else:
+                    bar.pulse()
+                    bar.set_text("%.1f MB" % (done / 1e6))
+                return False
+
+            def pulse():
+                bar.pulse()
+                return state["busy"]
+
+            def installing_ui():
+                state["busy"] = True
+                cancel.set_sensitive(False)
+                label.set_text(f"Installing mdview {rel['version']}... Enter your password if asked.")
+                bar.set_text("")
+                GLib.timeout_add(120, pulse)
+                return False
+
+            def work():
+                try:
+                    path = download_release(rel, lambda done, total: GLib.idle_add(show_progress, done, total),
+                                            lambda: state["cancel"])
+                except (OSError, ValueError) as e:
+                    GLib.idle_add(self.install_done, rel, None, None,
+                                  None if state["cancel"] else f"Could not download the update: {e}")
+                    return
+                GLib.idle_add(installing_ui)
+                try:
+                    r = subprocess.run(install_command(path, "deb"), capture_output=True, text=True,
+                                       stdin=subprocess.DEVNULL)
+                except OSError as e:
+                    r = None
+                    GLib.idle_add(self.install_done, rel, path, None, f"Could not start the installer: {e}")
+                state["busy"] = False
+                if r is not None:
+                    GLib.idle_add(self.install_done, rel, path, r, None)
+            threading.Thread(target=work, daemon=True).start()
+
+        def install_done(self, rel, path, result, err):
+            if self.installing:
+                self.installing.destroy()
+                self.installing = None
+            hint = f"\n\nYou can install it from a terminal instead:\nsudo apt install {path}" if path else ""
+            if err:
+                self.message(err + hint)
+            elif result is None:
+                pass   # cancelled
+            elif result.returncode == 0:
+                self.release = None
+                self.sync_update_btn()
+                if self.ask(f"mdview {rel['version']} is installed", "Restart now to use it? Open tabs are reopened "
+                            "(you are asked about unsaved changes first).", "Restart", "Later"):
+                    self.restart_into(DEB_PATH)
+            elif result.returncode == 126:   # the password dialog was closed
+                self.info("The update was not installed", "The password dialog was closed. Click the update "
+                          "button to try again." + hint)
+            else:
+                out = (result.stderr or result.stdout or "").strip().splitlines()
+                self.message("The update could not be installed:\n" + "\n".join(out[-6:]) + hint)
+            return False
 
         def apply_update(self):
             """Restart on the repo's version, reopening the current tabs (or, with no newer repo code,
@@ -4271,8 +4504,12 @@ def run(argv):
                 if self.release:
                     self.show_release()
                 return
-            src = self.repo_src
-            if not src or not self.confirm_all():
+            if self.repo_src:
+                self.restart_into(self.repo_src)
+
+        def restart_into(self, src):
+            """Start mdview again from `src` with the open files, replacing this process."""
+            if not self.confirm_all():
                 return
             docs = [self.doc_for(self.notebook.get_nth_page(i)) for i in range(self.notebook.get_n_pages())]
             docs = [d for d in docs if d is not None and d.path]
@@ -4346,7 +4583,7 @@ def run_qt(argv):
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                    QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                    QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
-                                   QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
+                                   QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
                                    QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
     MAC = sys.platform == "darwin"
@@ -5124,6 +5361,7 @@ def run_qt(argv):
             self.flash, self._dark, self.custom_palette = None, None, False
             self.untitled_count = 0
             self.release = None
+            self.installing = None   # progress window of "Download and install"
             self.setUnifiedTitleAndToolBarOnMac(True)
 
             tb = QToolBar("Main")
@@ -5531,7 +5769,7 @@ def run_qt(argv):
             return all(self.confirm_discard(d) for d in list(self.docs))
 
         def closeEvent(self, ev):
-            if not self.confirm_all():
+            if not getattr(self, "updating", False) and not self.confirm_all():
                 ev.ignore()
                 return
             for d in self.docs:
@@ -6172,18 +6410,175 @@ def run_qt(argv):
             box.setIcon(QMessageBox.Icon.Information)
             box.setWindowTitle("Update available")
             box.setText(f"mdview {rel['version']} is available. You have {VERSION}.")
+            auto = can_install(rel)
             notes = rel["notes"]
-            box.setInformativeText((notes[:900] + ("..." if len(notes) > 900 else "")) if notes else
-                                   "Download the new version and install it over this one.")
-            dl = box.addButton("Download", QMessageBox.ButtonRole.AcceptRole)
+            notes = (notes[:900] + ("..." if len(notes) > 900 else "")) if notes else ""
+            if not auto:
+                how = "Download the new version and install it over this one."
+            elif update_kind() == "exe":
+                how = ("Download and install gets it from GitHub, checks it, closes mdview, installs it and starts "
+                       "mdview again with your tabs. Your settings are kept.")
+            else:
+                how = ("Download and install gets it from GitHub, checks it and installs it (your password is "
+                       "asked). Your settings are kept.")
+            box.setInformativeText((notes + "\n\n" if notes else "") + how)
+            dl = box.addButton("Download and install" if auto else "Download", QMessageBox.ButtonRole.AcceptRole)
             page = box.addButton("Release page", QMessageBox.ButtonRole.HelpRole)
             box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(dl)
             box.exec()
             if box.clickedButton() is dl:
-                QDesktopServices.openUrl(QUrl(rel["download"] or rel["page"]))
+                if auto:
+                    self.install_release(rel)
+                else:
+                    QDesktopServices.openUrl(QUrl(rel["download"] or rel["page"]))
             elif box.clickedButton() is page:
                 QDesktopServices.openUrl(QUrl(rel["page"]))
+
+        def ask(self, text, secondary, yes, no):
+            box = QMessageBox(QMessageBox.Icon.Question, "mdview", text, parent=self)
+            box.setInformativeText(secondary)
+            y = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(no, QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(y)
+            box.exec()
+            return box.clickedButton() is y
+
+        def install_release(self, rel):
+            """Download the release's installer (QNetworkAccessManager, progress window), check it, then
+            run it: Windows hands over to the installer and quits; Linux (.deb) installs with pkexec."""
+            if getattr(self, "installing", None):
+                self.installing.raise_()
+                return
+            try:
+                dest = update_file(rel)
+                out = open(dest + ".part", "wb")
+            except OSError as e:
+                self.message(f"Could not download the update: {e}")
+                return
+            prog = QProgressDialog(f"Downloading mdview {rel['version']}...", "Cancel", 0, 0, self)
+            prog.setWindowTitle("Updating mdview")
+            prog.setMinimumDuration(0)
+            prog.setAutoClose(False)
+            prog.setAutoReset(False)
+            self.installing = prog
+            req = QNetworkRequest(QUrl(rel["download"]))
+            req.setRawHeader(b"User-Agent", ("mdview/" + VERSION).encode())
+            reply = self.net.get(req)
+
+            def progress(done, total):
+                total = total if total > 0 else rel.get("size") or 0
+                if total:
+                    prog.setMaximum(1000)
+                    prog.setValue(int(1000 * min(1.0, done / total)))
+                    prog.setLabelText(f"Downloading mdview {rel['version']}... "
+                                      "%.1f of %.1f MB" % (done / 1e6, total / 1e6))
+
+            def finished():
+                out.write(bytes(reply.readAll()))
+                out.close()
+                cancelled = reply.error() == QNetworkReply.NetworkError.OperationCanceledError
+                err = None if reply.error() == QNetworkReply.NetworkError.NoError else reply.errorString()
+                reply.deleteLater()
+                if not err:
+                    err = verify_download(dest + ".part", rel)
+                if err:
+                    try:
+                        os.remove(dest + ".part")
+                    except OSError:
+                        pass
+                    self.install_done(rel, None, None, None if cancelled else f"Could not download the update: {err}")
+                    return
+                os.replace(dest + ".part", dest)
+                self.run_installer(rel, dest)
+
+            reply.readyRead.connect(lambda: out.write(bytes(reply.readAll())))
+            reply.downloadProgress.connect(progress)
+            reply.finished.connect(finished)
+            prog.canceled.connect(reply.abort)
+            prog.show()
+
+        def run_installer(self, rel, path):
+            kind = update_kind()
+            if kind == "exe":
+                # tabs come back after the installer restarts mdview (take_reopen at start)
+                if not self.confirm_all():
+                    self.install_done(rel, path, None, None)
+                    return
+                docs = [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
+                docs = [d for d in docs if d is not None and d.path]
+                save_reopen([d.path for d in docs], docs.index(self.doc) if self.doc in docs else 0)
+                try:
+                    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0   # DETACHED, NEW_PROCESS_GROUP
+                    subprocess.Popen(install_command(path, "exe"), creationflags=flags, close_fds=True)
+                except OSError as e:
+                    take_reopen()
+                    self.install_done(rel, path, None, f"Could not start the installer: {e}")
+                    return
+                self.quit_for_update()
+                return
+            self.installing.setLabelText(f"Installing mdview {rel['version']}... Enter your password if asked.")
+            self.installing.setRange(0, 0)
+            self.installing.setCancelButton(None)
+
+            def work():
+                try:
+                    r = subprocess.run(install_command(path, "deb"), capture_output=True, text=True,
+                                       stdin=subprocess.DEVNULL)
+                    RELAY.call.emit(lambda: self.install_done(rel, path, r, None))
+                except OSError as e:
+                    RELAY.call.emit(lambda: self.install_done(rel, path, None, f"Could not start the installer: {e}"))
+            threading.Thread(target=work, daemon=True).start()
+
+        def quit_for_update(self):
+            """Close without asking again (confirm_all already ran) so the installer can replace the files."""
+            self.updating = True
+            for d in self.docs:
+                d.editor.document().setModified(False)
+            if self.installing:
+                self.installing.close()
+                self.installing = None
+            QApplication.instance().quit()
+
+        def install_done(self, rel, path, result, err):
+            if self.installing:
+                self.installing.close()
+                self.installing = None
+            hint = ""
+            if path and update_kind() == "deb":
+                hint = f"\n\nYou can install it from a terminal instead:\nsudo apt install {path}"
+            elif path:
+                hint = f"\n\nYou can run the installer yourself:\n{path}"
+            if err:
+                self.message(err + hint)
+            elif result is None:
+                pass   # cancelled
+            elif result.returncode == 0:
+                self.release = None
+                self.update_act.setVisible(False)
+                if self.ask(f"mdview {rel['version']} is installed", "Restart now to use it? Open tabs are reopened "
+                            "(you are asked about unsaved changes first).", "Restart", "Later"):
+                    self.restart_into(DEB_PATH)
+            elif result.returncode == 126:
+                self.info("The update was not installed", "The password dialog was closed. Click the update "
+                          "button to try again." + hint)
+            else:
+                out = (result.stderr or result.stdout or "").strip().splitlines()
+                self.message("The update could not be installed:\n" + "\n".join(out[-6:]) + hint)
+
+        def restart_into(self, src):
+            """Linux: start mdview again from `src` with the open files, replacing this process."""
+            if not self.confirm_all():
+                return
+            docs = [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
+            paths = [d.path for d in docs if d is not None and d.path]
+            for d in self.docs:
+                d.editor.document().setModified(False)
+            try:
+                py = sys.executable or "python3"
+                os.execv(py, [py, src, "--qt"] + paths)
+            except OSError as e:
+                self.message(f"Could not restart: {e}")
 
         # ---------- background ----------
         def poll(self):  # auto-reload files that change on disk (never over unsaved edits)
@@ -6284,7 +6679,13 @@ def run_qt(argv):
             else:
                 w.open_path(p)
     elif not getattr(app, "pending", None):
-        w.new_blank()
+        again, active = take_reopen()   # after an update by the Windows installer
+        for p in again:
+            w.open_path(p)
+        if again:
+            w.tabs.setCurrentIndex(min(active, w.tabs.count() - 1))
+        else:
+            w.new_blank()
     for p in getattr(app, "pending", []):
         w.open_path(p)
     w.refresh_palette()

@@ -54,3 +54,11 @@ Root: HKA; Subkey: "Software\Classes\Applications\mdview.exe\SupportedTypes"; Va
 
 [Run]
 Filename: "{app}\mdview.exe"; Description: "{cm:LaunchProgram,mdview}"; Flags: nowait postinstall skipifsilent
+; "Download and install" in the app runs this installer with /SILENT /relaunch=1: start mdview again afterwards
+Filename: "{app}\mdview.exe"; Flags: nowait runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+end;

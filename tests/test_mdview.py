@@ -446,3 +446,71 @@ class CommandLine(unittest.TestCase):
     def test_usage_lists_every_option(self):
         for opt in ("--version", "--qt", "--convert", "--set-repo", "--unset-repo", "--smoke-test"):
             self.assertIn(opt, M.USAGE)
+
+
+class SelfUpdate(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.tmp = tempfile.mkdtemp()
+        self.real_cache = M.cache_home
+        M.cache_home = lambda: self.tmp
+        self.data = b"fake installer " * 1000
+        self.src = os.path.join(self.tmp, "src.deb")
+        open(self.src, "wb").write(self.data)
+        self.rel = {"version": "99.0.0", "download": "file://" + self.src, "name": "mdview_99.0.0_all.deb",
+                    "size": len(self.data), "sha256": hashlib.sha256(self.data).hexdigest(), "page": "", "notes": ""}
+
+    def tearDown(self):
+        M.cache_home = self.real_cache
+        shutil.rmtree(self.tmp)
+
+    def test_parse_release_asset_details(self):
+        data = {"tag_name": "v2.0.0", "assets": [
+            {"name": "mdview_2.0.0_all.deb", "browser_download_url": "https://x/a.deb", "size": 10,
+             "digest": "sha256:" + "AB" * 32},
+            {"name": "mdview-2.0.0-windows-setup.exe", "browser_download_url": "https://x/a.exe", "size": 20}]}
+        rel = M.parse_release(data, "linux")
+        self.assertEqual((rel["name"], rel["size"], rel["sha256"]), ("mdview_2.0.0_all.deb", 10, "ab" * 32))
+        rel = M.parse_release(data, "windows")
+        self.assertEqual((rel["download"], rel["sha256"]), ("https://x/a.exe", None))
+        self.assertIsNone(M.parse_release(data, "macos")["download"])
+
+    def test_can_install(self):
+        self.assertTrue(M.can_install(self.rel, "deb"))
+        self.assertFalse(M.can_install(self.rel, "exe"))
+        self.assertFalse(M.can_install(dict(self.rel, download=None), "deb"))
+        self.assertIsNone(M.update_kind())   # running from the repo, not the installed .deb
+
+    def test_download_and_verify(self):
+        seen = []
+        path = M.download_release(self.rel, lambda d, t: seen.append((d, t)))
+        self.assertEqual(open(path, "rb").read(), self.data)
+        self.assertEqual(seen[-1], (len(self.data), len(self.data)))
+        self.assertFalse(os.path.exists(path + ".part"))
+        with self.assertRaises(ValueError):
+            M.download_release(dict(self.rel, sha256="0" * 64))
+        with self.assertRaises(ValueError):
+            M.download_release(dict(self.rel, size=5))
+        with self.assertRaises(OSError):
+            M.download_release(self.rel, cancelled=lambda: True)
+
+    def test_install_command(self):
+        self.assertEqual(M.install_command("/a/b.deb", "deb")[:3], ["pkexec", "apt-get", "install"])
+        self.assertEqual(M.install_command("/a/b.deb", "deb")[-1], "/a/b.deb")
+        cmd = M.install_command("C:/x/setup.exe", "exe")
+        self.assertEqual(cmd[0], "C:/x/setup.exe")
+        self.assertIn("/SILENT", cmd)
+        self.assertIn("/relaunch=1", cmd)
+
+    def test_reopen(self):
+        p = os.path.join(self.tmp, "reopen.json")
+        M.save_reopen([self.src, "/no/such/file.md"], 1, p)
+        self.assertEqual(M.take_reopen(p), ([self.src], 0))
+        self.assertEqual(M.take_reopen(p), ([], 0))   # used once
+        M.save_reopen([self.src], 0, p)
+        real = M.time.time
+        M.time.time = lambda: real() + M.REOPEN_FOR + 5
+        try:
+            self.assertEqual(M.take_reopen(p), ([], 0))   # too old
+        finally:
+            M.time.time = real

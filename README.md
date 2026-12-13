@@ -60,9 +60,20 @@ Download from the [latest release](https://github.com/NarckI/mdview/releases/lat
 
 ## Update notifications
 
-mdview checks the GitHub releases when it starts and every 6 hours. When there is a newer version, the toolbar shows
-**⬆ Update to x.y.z**; click it to see what changed and download the installer for your system (install it over the
-old version; your settings stay). Set `MDVIEW_NO_UPDATE_CHECK=1` to turn the check off.
+mdview checks the GitHub releases when it starts and every 6 hours (or now: ☰ → **Check for Updates**). When there
+is a newer version, the toolbar shows **⬆ Update to x.y.z**; click it to see what changed. Nothing is installed
+until you choose to:
+
+- **Linux (installed from the .deb) and Windows:** **Download and install** downloads the new version, checks it
+  against the SHA-256 that GitHub publishes for the file, and installs it.
+  - Linux: installs with `pkexec apt-get install` (your desktop asks for your password), then offers to restart
+    mdview with your tabs reopened.
+  - Windows: closes mdview, runs the installer silently (same folder and choices as before) and starts mdview again
+    with your tabs.
+- **macOS, or running from source:** **Download** opens the download in your browser; install it over the old
+  version.
+
+Your settings stay. Set `MDVIEW_NO_UPDATE_CHECK=1` (or untick it in Preferences) to turn the automatic check off.
 
 ### Publishing a new version (maintainers)
 
