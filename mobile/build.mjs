@@ -1,7 +1,7 @@
 // Bundles src/app.js into www/app.js. The version comes from the desktop app (VERSION in ../src/mdview),
 // so phone and desktop releases always share one number.
 import { build } from "esbuild";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdirSync, copyFileSync, readdirSync, writeFileSync } from "node:fs";
 
 export function readVersion() {
   const src = readFileSync(new URL("../src/mdview", import.meta.url), "utf8");
@@ -23,5 +23,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     define: { __VERSION__: JSON.stringify(version) },
     logLevel: "info",
   });
+  // KaTeX's stylesheet and fonts (woff2 only: the WebView reads it) for app.js renderMath
+  const kd = new URL("node_modules/katex/dist/", import.meta.url), out = new URL("www/katex/", import.meta.url);
+  mkdirSync(new URL("fonts/", out), { recursive: true });
+  const css = readFileSync(new URL("katex.min.css", kd), "utf8")
+    .replace(/,url\(fonts\/[^)]*\) format\("(?:woff|truetype)"\)/g, "");
+  writeFileSync(new URL("katex.min.css", out), css);
+  for (const f of readdirSync(new URL("fonts/", kd))) {
+    if (f.endsWith(".woff2")) copyFileSync(new URL("fonts/" + f, kd), new URL("fonts/" + f, out));
+  }
   console.log(`built www/app.js (mdview ${version})`);
 }

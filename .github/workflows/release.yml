@@ -62,7 +62,7 @@ jobs:
         run: |
           mkdir -p build && cp src/mdview build/mdview.py
           pyinstaller --noconfirm --windowed --name mdview --icon packaging/mdview.png \
-            --add-data "packaging/mdview.png:." --collect-submodules markdown \
+            --add-data "packaging/mdview.png:." --add-data "src/vendor:vendor" --collect-submodules markdown \
             --exclude-module gi --exclude-module tkinter build/mdview.py
           python packaging/prune_bundle.py dist/mdview
       - name: Smoke test (renders a page in the built app)
@@ -102,7 +102,7 @@ jobs:
         run: |
           mkdir -p build && cp src/mdview build/mdview.py
           pyinstaller --noconfirm --windowed --name mdview --icon packaging/mdview.png \
-            --add-data "packaging/mdview.png:." --collect-submodules markdown \
+            --add-data "packaging/mdview.png:." --add-data "src/vendor:vendor" --collect-submodules markdown \
             --exclude-module gi --exclude-module tkinter \
             --osx-bundle-identifier io.github.narcki.mdview build/mdview.py
           python packaging/prune_bundle.py dist/mdview.app

@@ -14,6 +14,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
 - GitHub extras: task lists, `~~strikethrough~~`, bare `https://` links, footnotes (`[^1]`), and YAML front
   matter shown as a small table
+- Math with KaTeX (bundled, works offline), following GitHub's rules: `$x^2$` and `` $`x^2`$ `` inline, `$$...$$`
+  and ` ```math ` blocks for display. Dollar amounts such as "$5 and $10" stay text; write `\$` for a plain dollar
 - Light, dark and auto themes (`Ctrl+D`), with GitHub-like syntax colours in code blocks
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
@@ -150,7 +152,7 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Open `.md` files from the file manager (**Open with → mdview**), from **Share**, or with **☰ → Open**. Files opened
   with ☰ → Open stay in **Recent**; files from other apps usually can't be reopened later (Android only lends them).
 - GitHub-style preview (light/dark/auto theme, text size, syntax colours, task lists, strikethrough, bare links,
-  footnotes, front matter as a table, copy buttons on code blocks).
+  footnotes, front matter as a table, math, copy buttons on code blocks).
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
@@ -249,12 +251,14 @@ on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is s
   possessive quantifiers and scoped flags `(?i:...)` show "Not supported in the preview" (they work in the
   editor). Replace works on the editor text, so `Ctrl+H` switches Edit on
 - In large-file mode a footnote only resolves when its `[^label]:` text is in the same piece as the reference
+- Inline `$...$` math must start and end on the same line (`$$...$$` may span lines); a formula with a `|` inside
+  a table cell splits the cell, as on GitHub
 - Undo histories are kept for up to 20 files until the window is closed (not across restarts), and not for
   files in large-file mode
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). Bundled: [KaTeX](https://katex.org) (MIT, `src/vendor/katex/LICENSE`).
 
 ## Converting Word and OpenDocument files
 

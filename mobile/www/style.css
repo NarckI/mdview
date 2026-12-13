@@ -178,3 +178,6 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
 .hljs-emphasis { font-style: italic; } .hljs-strong { font-weight: 600; }
 .markdown li.task-item { list-style: none; }
 .markdown li.task-item input.task { margin: 0 .3em 0 -1.4em; vertical-align: middle; accent-color: var(--accent); }
+.markdown .math-display, .markdown .math-block { display: block; overflow-x: auto; overflow-y: hidden; }
+.markdown .math-block { margin: 0 0 16px; }
+.markdown .math-error { color: #cf222e; font-family: ui-monospace, monospace; }

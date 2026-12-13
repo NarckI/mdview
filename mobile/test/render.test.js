@@ -97,3 +97,13 @@ test("GitHub extras: strikethrough, bare links (scheme needed), footnotes", () =
   assert.equal((html.match(/The note/g) || []).length, 1);
   assert.doesNotMatch(renderBody("x[^none]\n"), /<sup/);
 });
+
+test("math: inline, $$ and ```math, GitHub's dollar rules (same as the desktop)", () => {
+  const html = renderBody("E $e^{i\\pi}_1$ and $`a_b`$.\n\n$$\nx_1 * y_2\n$$\n\n```math\na < b\n```\n");
+  assert.match(html, /E <span class="math-inline">e\^\{i\\pi\}_1<\/span> and <span class="math-inline">a_b<\/span>\./);
+  assert.match(html, /<p data-line="2"><span class="math-display">x_1 \* y_2<\/span><\/p>/);
+  assert.match(html, /<div class="math-block" data-line="6">a &lt; b<\/div>/);
+  assert.doesNotMatch(html, /<em>/);
+  for (const t of ["costs $5 and $10\n", "a $ b $ c\n", "US$5\n", "\\$x$\n", "`$x$`\n", "    $a_b$\n", "say '$ns'\nlater x$.\n"])
+    assert.doesNotMatch(renderBody(t), /math-/, t);
+});

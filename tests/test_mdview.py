@@ -177,6 +177,37 @@ class GitHubExtras(unittest.TestCase):
         self.assertEqual(M.doc_refs("[^n]: note\n[a]: http://a\n"), "[a]: http://a")
 
 
+class Math(unittest.TestCase):
+    def test_inline_and_display(self):
+        body = M.render_body("E $e^{i\\pi}_1$ and $`a_b`$.\n\n$$\nx_1 * y_2\n$$\n\n```math\na < b\n```\n")
+        self.assertIn('E <span class="math-inline">e^{i\\pi}_1</span> and <span class="math-inline">a_b</span>.', body)
+        self.assertIn('<p><span class="math-display">x_1 * y_2</span></p>', body)
+        self.assertIn('<div class="math-block">a &lt; b</div>', body)
+        self.assertNotIn("<em>", body)
+
+    def test_not_math(self):
+        for src, want in [("costs $5 and $10\n", "costs $5 and $10"), ("a $ b $ c\n", "a $ b $ c"),
+                          ("US$5\n", "US$5"), ("\\$x$\n", "&#36;x$"), ("`$x$`\n", "<code>$x$</code>"),
+                          ("    $a_b$\n", "$a_b$\n</code>"), ("[l](http://x/$a$b)\n", 'href="http://x/$a$b"'),
+                          ('<span title="$a$">t</span>\n', 'title="$a$"'), ("$a\n\nb$\n", "<p>$a</p>"),
+                          ("say '$ns'\nlater x$.\n", "'$ns'")]:
+            body = M.render_body(src)
+            self.assertIn(want, body, src)
+            self.assertNotIn("math-", body, src)
+
+    def test_scroll_keys(self):
+        self.assertEqual(M.block_key("The value $x^2$ is big"), "the value")
+        tree, _ = M.scan_tree("Para $x$\n\n```math\na\n```\n")
+        self.assertEqual([b[1] for b in tree], ["p", "code"])
+
+    def test_katex_bundle(self):
+        js = M.lib_js("katex")
+        self.assertIsNotNone(js, "src/vendor/katex missing")
+        self.assertIn("data:font/woff2;base64,", js)
+        self.assertNotIn("url(fonts/", js)
+        self.assertIsNone(M.lib_js("nope"))
+
+
 class Chunks(unittest.TestCase):
     def test_split_round_trip(self):
         text = "\n\n".join("para %d " % i * 5 for i in range(400))

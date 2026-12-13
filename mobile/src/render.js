@@ -101,6 +101,48 @@ function renderMd(src) {
 
 // ~~strikethrough~~ is on in markdown-it by default.
 
+// Math, GitHub rules as on the desktop (math_extract): $$...$$ (display), $...$ and $`...`$ (inline). Output is
+// <span class="math-inline|math-display">tex</span>, which app.js renders with KaTeX. $...$ needs no space just
+// inside the dollars, no letter or digit right after, and closes on the same line, so "$5 and $10" stays text.
+// Code spans come first in markdown-it, and its escape rule turns \$ into a plain $.
+const isAlnum = (c) => !!c && /[\p{L}\p{N}]/u.test(c);
+md.inline.ruler.before("escape", "math", (state, silent) => {
+  const s = state.src, i = state.pos, max = state.posMax;
+  if (s[i] !== "$") return false;
+  let kind = "inline", tex, end;
+  if (s[i + 1] === "$") {
+    const close = s.indexOf("$$", i + 2);
+    if (close < 0 || close > max - 2 || !s.slice(i + 2, close).trim()) return false;
+    kind = "display"; tex = s.slice(i + 2, close).trim(); end = close + 2;
+  } else if (s[i + 1] === "`") {
+    const m = /^\$(`+)([\s\S]+?)(?<!`)\1\$/.exec(s.slice(i, max));
+    if (!m) return false;
+    tex = m[2].trim(); end = i + m[0].length;
+  } else {
+    if (isAlnum(s[i - 1]) || i + 1 >= max || /\s/.test(s[i + 1])) return false;
+    let j = i + 1;
+    for (;;) {
+      j = s.indexOf("$", j);
+      if (j < 0 || j >= max || s.slice(i, j).includes("\n")) return false;
+      if (s[j - 1] === "\\") { j++; continue; }
+      if (/\s/.test(s[j - 1]) || isAlnum(s[j + 1]) || s[j + 1] === "$") {
+        if (/\d/.test(s[j + 1] || "")) return false;   // "$5 and $10": the second $ opens nothing either
+        j++; continue;
+      }
+      break;
+    }
+    tex = s.slice(i + 1, j); end = j + 1;
+  }
+  if (!silent) {
+    const t = state.push("math_" + kind, "", 0);
+    t.content = tex;
+  }
+  state.pos = end;
+  return true;
+});
+md.renderer.rules.math_inline = (toks, i) => `<span class="math-inline">${escapeHtml(toks[i].content)}</span>`;
+md.renderer.rules.math_display = (toks, i) => `<span class="math-display">${escapeHtml(toks[i].content)}</span>`;
+
 // data-line on every block (source line, 0-based) so edit <-> preview can keep the same place.
 md.core.ruler.push("data_line", (state) => {
   for (const t of state.tokens) {
@@ -111,6 +153,9 @@ md.core.ruler.push("data_line", (state) => {
 const fence = md.renderer.rules.fence;
 md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
   const line = tokens[idx].attrGet("data-line");
+  if (tokens[idx].info.trim().toLowerCase() === "math") {   // ```math: a display formula (see app.js renderMath)
+    return `<div class="math-block"${line !== null ? ` data-line="${line}"` : ""}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;
+  }
   const html = fence(tokens, idx, opts, env, self);
   return `<div class="wrap-code"${line !== null ? ` data-line="${line}"` : ""}>${html.replace(/ data-line="\d+"/, "")}</div>\n`;
 };

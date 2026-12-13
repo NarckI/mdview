@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """mdview - a small Markdown-only viewer with GitHub-style rendering and anchors."""
+import base64
 import bisect
 import hashlib
 import html as htmlmod
@@ -49,6 +50,10 @@ code { background:var(--code); padding:.2em .4em; border-radius:6px; font-size:8
 pre { background:var(--code); padding:16px; overflow:auto; border-radius:6px; line-height:1.45; margin:0 0 16px; }
 pre code { background:none; padding:0; font-size:85%; }
 .codehilite { margin:0 0 16px; } .codehilite pre { margin:0; }
+.math-inline:not(.math-done), .math-display:not(.math-done), .math-block:not(.math-done), .math-error {
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:85%; white-space:pre-wrap; }
+.math-display, .math-block { display:block; overflow-x:auto; overflow-y:hidden; }
+.math-block { margin:0 0 16px; } .math-error { color:#cf222e; }
 /* copy button on code blocks (class names avoid the c/k/s/m prefixes used by the token colours) */
 .codehilite, .wrap-code { position:relative; }
 .wrap-code { margin:0 0 16px; } .wrap-code pre { margin:0; }
@@ -104,6 +109,7 @@ document.addEventListener('click', function (e) {
    the scroll-sync block mapping below is unaffected). Re-run after each render / appended chunk. */
 function mdDecorate() {
   var art = document.querySelector('article'); if (!art) return;
+  mdMath();
   var pres = art.querySelectorAll('pre');
   for (var i = 0; i < pres.length; i++) {
     var pre = pres[i], box = pre.parentNode, cl = box.classList;
@@ -116,6 +122,28 @@ function mdDecorate() {
     b.type = 'button'; b.className = 'btn-copy'; b.title = 'Copy code';
     box.appendChild(b);
   }
+}
+/* Libraries (KaTeX) aren't in the page: when it has math, it asks Python once through the "lib" handler,
+   which runs the library and then mdMath() again (code run from Python isn't subject to the page's CSP). */
+var MDLIB = {};
+function mdNeed(name) {
+  if (MDLIB[name]) return; MDLIB[name] = 1;
+  var w = window.webkit;
+  if (w && w.messageHandlers && w.messageHandlers.lib) w.messageHandlers.lib.postMessage(name);
+}
+function mdMath() {
+  var els = document.querySelectorAll('.math-inline:not(.math-done), .math-display:not(.math-done), .math-block:not(.math-done)');
+  if (!els.length) return;
+  if (!window.katex) { mdNeed('katex'); return; }
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i], tex = el.textContent;
+    el.classList.add('math-done'); el.title = tex;
+    try {
+      katex.render(tex, el, {displayMode: !mdHas(el, 'math-inline'), throwOnError: false, trust: false,
+                            strict: 'ignore', maxSize: 50, maxExpand: 1000});
+    } catch (err) { el.textContent = tex; el.classList.add('math-error'); }
+  }
+  MD.pts = null;
 }
 function mdCopy(t) {
   var w = window.webkit;
@@ -148,7 +176,7 @@ function mdKind(el, k) {
     case 'p': return t === 'P';
     case 'h': return t.length === 2 && t.charAt(0) === 'H' && t.charAt(1) >= '1' && t.charAt(1) <= '6';
     case 'hr': return t === 'HR';
-    case 'code': return t === 'PRE' || (t === 'DIV' && (mdHas(el, 'codehilite') || mdHas(el, 'wrap-code')));
+    case 'code': return t === 'PRE' || (t === 'DIV' && (mdHas(el, 'codehilite') || mdHas(el, 'wrap-code') || mdHas(el, 'math-block')));
     case 'quote': return t === 'BLOCKQUOTE';
     case 'ul': return t === 'UL';
     case 'ol': return t === 'OL';
@@ -374,7 +402,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.17.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.18.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -743,6 +771,206 @@ def task_boxes(body):
                        % (m.group(1) or "", "" if m.group(2) == " " else " checked"), body)
 
 
+MATH_TOKEN = "\x1aM%d\x1a"
+MATH_TOKEN_RE = re.compile("\x1aM(\\d+)\x1a")
+MATH_SKIP_RE = re.compile(r"\]\([^)\n]*\)|<[A-Za-z/!][^<>\n]*>")   # link targets and HTML tags keep their $
+
+
+def _math_spans(s, items):
+    """Math in a piece of text outside fenced code (GitHub rules): $$...$$ (display), $...$ and
+    $`...`$ (inline). Each is replaced by a MATH_TOKEN and appended to items as (kind, tex, source).
+    Code spans, link targets and HTML tags are left alone, \\$ is a plain dollar sign, and $...$ needs
+    no space just inside the dollars, no digit or letter right after and must close on the same line,
+    so "$5 and $10" stays text."""
+    out, i, n = [], 0, len(s)
+
+    def token(kind, tex, src):
+        items.append((kind, tex, src))
+        return MATH_TOKEN % (len(items) - 1)
+
+    while i < n:
+        c = s[i]
+        if c == "\\" and s.startswith("$", i + 1):
+            out.append("&#36;")
+            i += 2
+            continue
+        if c == "\\":
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if c in "]<":
+            m = MATH_SKIP_RE.match(s, i)
+            if m:
+                out.append(m.group())
+                i = m.end()
+                continue
+        if c == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            ticks = s[i:j]
+            close = re.compile(r"(?<!`)%s(?!`)" % ticks).search(s, j)
+            if close is None:
+                out.append(ticks)
+                i = j
+                continue
+            out.append(s[i:close.end()])
+            i = close.end()
+            continue
+        if c != "$":
+            out.append(c)
+            i += 1
+            continue
+        if s.startswith("$$", i):
+            end = s.find("$$", i + 2)
+            if end > i + 2 and "\n\n" not in s[i:end] and s[i + 2:end].strip():
+                out.append(token("display", s[i + 2:end].strip(), s[i:end + 2]))
+                i = end + 2
+                continue
+            out.append("$$")
+            i += 2
+            continue
+        if s.startswith("$`", i):   # $`a^2`$
+            m = re.compile(r"\$(`+)(.+?)(?<!`)\1\$", re.S).match(s, i)
+            if m and "\n\n" not in m.group(2):
+                out.append(token("inline", m.group(2).strip(), m.group()))
+                i = m.end()
+                continue
+        prev = s[i - 1] if i else " "
+        if prev.isalnum() or i + 1 >= n or s[i + 1].isspace():
+            out.append(c)
+            i += 1
+            continue
+        j = i + 1
+        while True:
+            j = s.find("$", j)
+            if j < 0 or "\n" in s[i:j]:   # $...$ stays on one line: a stray $ can't pair with one lines later
+                j = -1
+                break
+            if s[j - 1] == "\\":
+                j += 1
+                continue
+            if s[j - 1].isspace() or (j + 1 < n and (s[j + 1].isalnum() or s[j + 1] == "$")):
+                if j + 1 < n and s[j + 1].isdigit():   # "$5 and $10": the second $ opens nothing either
+                    j = -1
+                    break
+                j += 1
+                continue
+            break
+        if j < 0:
+            out.append(c)
+            i += 1
+            continue
+        out.append(token("inline", s[i + 1:j], s[i:j + 1]))
+        i = j + 1
+    return "".join(out)
+
+
+def math_extract(text):
+    """(text with math replaced by MATH_TOKENs, [(kind, tex, source)]). kind: inline, display, or
+    block (a ```math fence). Math must be taken out before Markdown runs, or its _ and * would
+    become emphasis; math_restore puts it back as elements the page renders with KaTeX."""
+    if "$" not in text and "```math" not in text and "~~~math" not in text:
+        return text, []
+    items, out, part = [], [], []
+    lines = text.split("\n")
+    i, n = 0, len(lines)
+    while i < n:
+        ln = lines[i]
+        m = FENCE_RE.match(ln.lstrip(" ")) if len(ln) - len(ln.lstrip(" ")) < 4 else None
+        if not m:
+            part.append(ln)
+            i += 1
+            continue
+        if part:
+            out.append(_math_spans("\n".join(part), items))
+            part = []
+        fence = m.group(1)
+        j = i + 1
+        while j < n and not (lines[j].strip().startswith(fence[0] * len(fence))
+                             and lines[j].strip().strip(fence[0]) == ""):
+            j += 1
+        block = lines[i:j + 1]
+        if ln.strip()[len(fence):].strip().lower() == "math":
+            items.append(("block", "\n".join(lines[i + 1:j]), "\n".join(block)))
+            out.append("\n" + MATH_TOKEN % (len(items) - 1) + "\n")
+        else:
+            out.append("\n".join(block))
+        i = j + 1
+    if part:
+        out.append(_math_spans("\n".join(part), items))
+    return "\n".join(out), items
+
+
+def math_restore(body, items):
+    """Put the math math_extract took out back into the HTML: as KaTeX placeholders (the source shown
+    until the page renders them), or as the plain source where it ended up inside code or a link."""
+    if not items:
+        return body
+
+    def plain(m):
+        return MATH_TOKEN_RE.sub(lambda t: htmlmod.escape(items[int(t.group(1))][2], False), m.group())
+    body = re.sub(r"<(pre|code)\b.*?</\1>|<[^<>]*>", plain, body, flags=re.S)
+
+    def elem(m):
+        alone = m.group(1) is not None
+        kind, tex, _ = items[int(m.group(1) or m.group(2))]
+        tex = htmlmod.escape(tex, False)
+        if kind == "block" and alone:
+            return '<div class="math-block">%s</div>' % tex
+        el = '<span class="math-%s">%s</span>' % ("inline" if kind == "inline" else "display", tex)
+        return "<p>%s</p>" % el if alone else el
+    return re.sub("<p>\x1aM(\\d+)\x1a</p>|\x1aM(\\d+)\x1a", elem, body)
+
+
+def vendor_dirs():
+    """Where the bundled libraries (KaTeX) may be: next to the script (a checkout: src/vendor), in a
+    PyInstaller bundle, or where the .deb puts them."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    dirs = [os.path.join(here, "vendor")]
+    if getattr(sys, "_MEIPASS", None):
+        dirs.append(os.path.join(sys._MEIPASS, "vendor"))
+    dirs.append("/usr/share/mdview/vendor")
+    return dirs
+
+
+_libs = {}
+
+
+def lib_js(name):
+    """Script that adds a bundled library to an open preview, then renders what needed it. None when the
+    library isn't installed (the page keeps showing the source). KaTeX's fonts go in as data: URLs."""
+    if name in _libs:
+        return _libs[name]
+    js = None
+    if name == "katex":
+        for d in vendor_dirs():
+            base = os.path.join(d, "katex")
+            try:
+                with open(os.path.join(base, "katex.min.js"), encoding="utf-8") as f:
+                    code = f.read()
+                with open(os.path.join(base, "katex.min.css"), encoding="utf-8") as f:
+                    css = f.read()
+            except OSError:
+                continue
+
+            def font(m):
+                try:
+                    with open(os.path.join(base, "fonts", m.group(1) + ".woff2"), "rb") as f:
+                        data = base64.b64encode(f.read()).decode("ascii")
+                except OSError:
+                    return ""
+                return 'url(data:font/woff2;base64,%s) format("woff2")' % data
+            css = re.sub(r'url\(fonts/([\w-]+)\.woff2\) format\("woff2"\)', font, css)
+            css = re.sub(r',url\(fonts/[^)]*\) format\("(?:woff|truetype)"\)', "", css)
+            js = ("(function(){%s\n}).call(window);"
+                  "(function(){var s=document.createElement('style');s.textContent=%s;document.head.appendChild(s);})();"
+                  "if(window.mdMath)mdMath();" % (code, json.dumps(css)))
+            break
+    _libs[name] = js
+    return js
+
+
 def render_body(text, front=True):
     """HTML of a document. front: the text starts the document, so it may open with front matter."""
     fm = front_matter(text) if front else None
@@ -750,6 +978,7 @@ def render_body(text, front=True):
         rest = text.split("\n", fm[1])
         return front_table(fm[0]) + render_body(rest[fm[1]] if len(rest) > fm[1] else "", False)
     text = wikilinks_to_anchors(text)
+    text, maths = math_extract(text)
     exts = ["fenced_code", "tables", "sane_lists", "footnotes", gfm_extension()]
     try:
         import pygments  # noqa: F401
@@ -758,7 +987,7 @@ def render_body(text, front=True):
         pass
     body = markdown.markdown(text, extensions=exts,
                              extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
-    return task_boxes(add_heading_ids(body))
+    return task_boxes(add_heading_ids(math_restore(body, maths)))
 
 
 def page_attrs(theme, width="normal"):
@@ -1393,6 +1622,8 @@ def block_key(line):
     fn = re.search(r"[^\W_]*\[\^[^\]\s]+\]", line)   # a footnote mark renders as a number glued to the word
     if fn:
         line = line[:fn.start()]
+    if "$" in line:   # math renders as symbols: only the words before it can be compared
+        line = line[:line.index("$")]
     parts = CODE_SPAN_RE.split(line)    # [text, ticks, code, text, ...]: code is shown as written
     text = "".join(p if k % 3 == 2 else KEY_STRIP_RE.sub(" ", p).replace("*", "") for k, p in enumerate(parts))
     words = KEY_WORD_RE.findall(text)
@@ -3149,6 +3380,8 @@ def run(argv):
             ucm.connect("script-message-received::copy", self.on_copy)
             ucm.register_script_message_handler("find")
             ucm.connect("script-message-received::find", self.on_find_msg)
+            ucm.register_script_message_handler("lib")
+            ucm.connect("script-message-received::lib", self.on_lib)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
             self.view.connect("decide-policy", self.on_policy)
             self.view.connect("load-changed", self.on_load_changed)
@@ -3616,6 +3849,15 @@ def run(argv):
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(val.to_string(), -1)
             except (AttributeError, TypeError):
                 pass
+
+        def on_lib(self, ucm, result):   # the page has math and asks for KaTeX (see mdNeed)
+            val = result.get_js_value() if hasattr(result, "get_js_value") else result
+            try:
+                code = lib_js(val.to_string())
+            except (TypeError, AttributeError):
+                return
+            if code:
+                self.js(code)
 
         def on_find_msg(self, ucm, result):   # results of a regex search in the preview
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
@@ -5112,7 +5354,7 @@ def run_qt(argv):
     # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find')}};"
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib')}};"
               " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
               " document.addEventListener('click', function(e){"
               "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
@@ -5898,6 +6140,10 @@ def run_qt(argv):
                     pass
             elif name == "scroll":
                 self.on_preview_scroll(data)
+            elif name == "lib":   # the page has math and asks for KaTeX (see mdNeed)
+                code = lib_js(data)
+                if code:
+                    self.js(code)
             elif name == "link":   # a clicked link to another app's URL scheme (see BRIDGE)
                 url = QUrl(data)
                 what = link_action(url.scheme(), "", url.host())
@@ -7320,11 +7566,12 @@ def run_qt(argv):
         tmp = tempfile.mkdtemp(prefix="mdview-smoke-")
         sample = os.path.join(tmp, "smoke.md")
         with open(sample, "w", encoding="utf-8") as f:
-            f.write("# Smoke test\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nprint('ok')\n```\n")
+            f.write("# Smoke test\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nprint('ok')\n```\n\nMath: $x^2$\n")
         d = w.open_path(sample)
         w.edit_btn.setChecked(True)
         probe = ("JSON.stringify({h: (document.querySelector('h1') || {}).textContent, "
                  "code: !!document.querySelector('.codehilite .nb'), table: !!document.querySelector('table'), "
+                 "math: !!document.querySelector('.katex'), "
                  "bridge: !!(window.webkit && window.webkit.messageHandlers)})")
         start = time.monotonic()
 
@@ -7348,7 +7595,7 @@ def run_qt(argv):
                 r = json.loads(v or "{}")
             except ValueError:
                 r = {}
-            if r.get("h") == "Smoke test" and r.get("code") and r.get("table") and r.get("bridge") and d.hl_lines:
+            if r.get("h") == "Smoke test" and r.get("code") and r.get("table") and r.get("bridge") and r.get("math") and d.hl_lines:
                 finish(True, v)
             elif time.monotonic() - start > 90:
                 finish(False, v)

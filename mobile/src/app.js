@@ -1,6 +1,7 @@
 // mdview for Android: the whole UI. One document at a time, preview / edit (side by side on wide screens),
 // find and replace, recent files, themes, text size, update notice from GitHub releases.
 import DOMPurify from "dompurify";
+import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
 import { renderBody, findAll, parseRelease, newer } from "./render.js";
@@ -102,12 +103,31 @@ function render(force) {
   renderedText = t;
   const html = DOMPurify.sanitize(renderBody(t), { ADD_ATTR: ["data-line", "target"], FORBID_TAGS: ["style", "form"] });
   el.article.innerHTML = html;
+  renderMath(el.article);
   for (const box of el.article.querySelectorAll(".wrap-code")) {
     const b = document.createElement("button");
     b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
     box.appendChild(b);
   }
   if (findState.open && findState.q) runFind(true);
+}
+// Math: render.js leaves the TeX in .math-inline / .math-display / .math-block elements (after DOMPurify);
+// KaTeX draws them here. Its stylesheet and fonts (www/katex, copied by build.mjs) load with the first formula.
+function renderMath(root) {
+  const els = root.querySelectorAll(".math-inline, .math-display, .math-block");
+  if (!els.length) return;
+  if (!document.getElementById("katex-css")) {
+    const link = document.createElement("link");
+    link.id = "katex-css"; link.rel = "stylesheet"; link.href = "katex/katex.min.css";
+    document.head.appendChild(link);
+  }
+  for (const m of els) {
+    const tex = m.textContent;
+    try {
+      katex.render(tex, m, { displayMode: !m.classList.contains("math-inline"), throwOnError: false, trust: false,
+        strict: "ignore", maxSize: 50, maxExpand: 1000 });
+    } catch { m.textContent = tex; m.classList.add("math-error"); }
+  }
 }
 function scheduleRender() {
   clearTimeout(renderTimer);

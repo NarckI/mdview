@@ -463,6 +463,40 @@ def safety_test(w):
         for k in ("open_uri", "ask"):
             w.__dict__.pop(k, None)
 
+MATH = """# Math
+
+Euler: $e^{i\\pi} + 1 = 0$ and costs $5 and $10.
+
+$$
+\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}
+$$
+
+```math
+a_1 + b_2
+```
+
+Broken: $\\frac{1$ ok.
+"""
+
+def math_test(w):
+    """Math renders with KaTeX (loaded on demand), also when live preview adds it, and bad TeX shows as text."""
+    p = os.path.join(D, "math.md"); open(p, "w").write("# Math\n\nNo math yet.\n")
+    w.open_path(p); d = w.doc
+    check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Math"), "math: page loaded")
+    check(js(d, "return !!window.katex") is False, "math: KaTeX not loaded for a page without math")
+    d.buffer.set_text(MATH); d.live_preview()
+    check(until(lambda: js(d, "return document.querySelectorAll('.katex').length") == 3, 10),
+          "math: live preview renders inline, $$ and ```math with KaTeX (%r)" % js(d, "return document.querySelectorAll('.katex').length"))
+    check(js(d, "return document.querySelectorAll('.katex-display').length") == 2, "math: two display formulas")
+    check(js(d, "var e=document.querySelector('.katex-error');return e&&e.textContent") == "\\frac{1",
+          "math: broken TeX shows its source (in red)")
+    check("costs $5 and $10" in js(d, "return document.querySelector('article').textContent"), "math: dollar amounts stay text")
+    w.open_path(p); open(p, "w").write(MATH); d.dirty = False
+    d.reload(MATH)
+    fonts = js(d, "var f=0;document.fonts.forEach(function(x){if(x.family.indexOf('KaTeX')>=0&&x.status==='loaded')f++});return f")
+    check(isinstance(fonts, int) and fonts > 0, "math: KaTeX fonts load (%r)" % fonts)
+    d.dirty = False
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
@@ -483,6 +517,7 @@ def fake_main():
         prefs_test(w)
         update_test(w)
         safety_test(w)
+        math_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))
