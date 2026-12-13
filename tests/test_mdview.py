@@ -103,7 +103,9 @@ class ScanTree(unittest.TestCase):
                     self.depth += 1
 
             def handle_endtag(self, tag):
-                self.depth -= 1
+                # <img ... /> also arrives here (via handle_startendtag); void tags never raised depth
+                if tag not in ("hr", "br", "img"):
+                    self.depth -= 1
         t = Top()
         t.feed(body)
         self.assertEqual(len(M.scan_tree(text)[0]), t.n)
