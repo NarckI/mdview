@@ -369,3 +369,53 @@ class Updates(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Settings(unittest.TestCase):
+    def test_defaults_and_bad_values(self):
+        self.assertEqual(M.clean_settings(None), M.DEFAULT_SETTINGS)
+        s = M.clean_settings({"wrap": "no", "editor_size": 3, "preview_width": "huge", "editor_font": 5, "junk": 1})
+        self.assertEqual(s, M.DEFAULT_SETTINGS)
+
+    def test_valid_values_kept(self):
+        raw = {"wrap": False, "editor_size": 14, "preview_width": "wide", "editor_font": " Fira Code ",
+               "open_in_edit": True, "scroll_sync": False, "check_updates": False}
+        s = M.clean_settings(raw)
+        self.assertEqual(s["editor_font"], "Fira Code")
+        self.assertEqual({k: s[k] for k in raw if k != "editor_font"}, {k: v for k, v in raw.items() if k != "editor_font"})
+
+    def test_round_trip_and_broken_file(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "sub", "settings.json")
+            self.assertEqual(M.load_settings(p), M.DEFAULT_SETTINGS)
+            M.save_settings(dict(M.DEFAULT_SETTINGS, preview_width="full"), p)
+            self.assertEqual(M.load_settings(p)["preview_width"], "full")
+            open(p, "w").write("{not json")
+            self.assertEqual(M.load_settings(p), M.DEFAULT_SETTINGS)
+        finally:
+            shutil.rmtree(d)
+
+    def test_page_width(self):
+        self.assertTrue(M.render("x").startswith("<!doctype html><html><head>"))
+        self.assertIn('data-width="wide"', M.render("x", width="wide"))
+        self.assertIn('data-theme="dark" data-width="full"', M.render_shell("t", "dark", "full"))
+        self.assertIn("removeAttribute", M.width_js("normal"))
+
+
+class Shortcuts(unittest.TestCase):
+    def test_mac_keys(self):
+        linux = dict(r for _, rows in M.shortcut_sections() for r in rows)
+        mac = dict((a, k) for _, rows in M.shortcut_sections(mac=True) for k, a in rows)
+        self.assertEqual(linux["Ctrl+S"], "Save")
+        self.assertEqual(mac["Save"], "Cmd+S")
+        self.assertEqual(mac["Find and replace"], "Cmd+Option+F")
+        self.assertTrue(mac["Most recently used tab (hold Ctrl, tap Tab)"].startswith("Ctrl+Tab"))
+
+    def test_readme_lists_the_same_keys(self):
+        readme = open(os.path.join(os.path.dirname(SRC), "..", "README.md"), encoding="utf-8").read()
+        for _, rows in M.SHORTCUTS:
+            for keys, _, _ in rows:
+                first = keys.split(" / ")[0].split(" ...")[0]
+                if not first.startswith("Mouse"):
+                    self.assertTrue("`%s`" % first in readme, first + " missing from the README")

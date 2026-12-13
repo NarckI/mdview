@@ -33,6 +33,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Regular-expression find (in the editor and the preview, verbose `(?x)` mode included) and replace, with
   `\1` / `\g<name>` group references
 - Copy button on every code block (appears on hover)
+- Menu (☰ at the right of the toolbar): **Preferences** (`Ctrl+,`), **Keyboard Shortcuts** (`Ctrl+?` or `F1`),
+  **Check for Updates**, **Report an Issue** and **About** (version, library versions, license). See
+  [Preferences](#preferences)
 - Update notice: when a new version is released on GitHub, an **⬆ Update to x.y.z** button appears (Windows, macOS
   and Linux; see [Update notifications](#update-notifications)). On Linux, running from a clone also offers
   **Update available** whenever your repo changes, and restarts on the new code with your tabs reopened
@@ -122,6 +125,21 @@ python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window,
 ./build-deb.sh        # writes dist/mdview_<version>_all.deb
 ```
 
+## Preferences
+
+Open them from the ☰ menu or with `Ctrl+,` (`Cmd+,` on macOS). Changes apply at once, to every open tab:
+
+- **Theme**: follow the system, light or dark (same as `Ctrl+D`)
+- **Preview width**: normal (900 px), wide (1200 px) or the full window
+- **Editor font**: the system monospace font, or any monospaced font and size (zoom still scales it)
+- **Wrap long lines** in the editor (on by default)
+- **Open files in edit mode**: show the editor next to the preview whenever a file is opened
+- **Sync scrolling** between the editor and the preview (on by default)
+- **Check GitHub for new versions** (on by default; **Check for Updates** in the menu always works)
+
+They are saved in `settings.json` in the config folder (`~/.config/mdview` on Linux, `%APPDATA%\mdview` on
+Windows, `~/Library/Application Support/mdview` on macOS), next to the theme and zoom level.
+
 ## Shortcuts
 
 | Key | Action |
@@ -144,6 +162,8 @@ python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window,
 | `Ctrl+0` | Reset zoom to 100% |
 | `Ctrl+R` | Reload from disk |
 | `Ctrl+Q` | Quit |
+| `Ctrl+,` | Preferences |
+| `Ctrl+?` / `F1` | Keyboard shortcuts window |
 
 ## Troubleshooting
 

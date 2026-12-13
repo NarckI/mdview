@@ -26,6 +26,7 @@ M.RENDER_CACHE_DIR = os.path.join(TMP, "cache")   # rendered chunks stay out of 
 if sys.platform == "darwin":
     M.CONFIG = os.path.join(TMP, "cfg", "mdview", "theme")
     M.ZOOM_FILE = os.path.join(TMP, "cfg", "mdview", "zoom")
+    M.SETTINGS_FILE = os.path.join(TMP, "cfg", "mdview", "settings.json")
 
 from PySide6.QtCore import QEvent, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication, QTextCursor  # noqa: E402
@@ -268,6 +269,44 @@ db.editor.document().setModified(False)
 # ---- new blank document ----
 dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
+
+# ---- menu: preferences, shortcuts, about, check for updates ----
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 5, "menu has its items")
+w.show_preferences()
+pump(0.2)
+check(w.prefs is not None and w.prefs.isVisible(), "preferences window opens")
+dp = w.doc
+w.set_setting("preview_width", "full")
+check(until(lambda: js(dp, "return document.documentElement.getAttribute('data-width')") == "full"), "preview width applied live")
+check(M.load_settings()["preview_width"] == "full", "setting saved")
+w.set_setting("wrap", False)
+check(dp.editor.lineWrapMode() == dp.editor.LineWrapMode.NoWrap, "wrap off")
+w.set_setting("editor_size", 17)
+check(abs(dp.editor.font().pointSizeF() - 17 * w.zoom) < 0.1, "editor size applied")
+w.prefs_theme.setCurrentIndex(M.THEMES.index("dark"))
+check(w.theme == "dark" and M.load_theme() == "dark", "theme set from preferences")
+w.cycle_theme()
+check(w.prefs_theme.currentData() == "auto", "cycling the theme updates the preferences box")
+w.prefs.close()
+pump(0.2)
+check(w.prefs is None, "preferences window closes")
+w.set_setting("open_in_edit", True)
+OE = write("open-in-edit.md", "# hi\n")
+w.open_path(OE)
+check(w.doc.path == os.path.realpath(OE) and w.doc.editing(), "open in edit mode")
+w.set_setting("open_in_edit", False)
+w.show_shortcuts()
+check("Ctrl+Shift+T" in w.keys_label.text() or "Cmd+Shift+T" in w.keys_label.text(), "shortcuts window lists the keys")
+w.keys_win.close()
+w.show_about()
+check(M.VERSION in w.about_box.text() and "Qt " in w.about_box.informativeText(), "about box shows version and libraries")
+w.about_box.close()
+msgs = []
+w.info = lambda t, s="": msgs.append(t)
+w.on_release({"version": M.VERSION, "notes": "", "page": "", "download": None}, True)
+check(msgs == ["mdview is up to date"], "check for updates: up to date")
+for k, v in M.DEFAULT_SETTINGS.items():
+    w.set_setting(k, v)
 
 print("\n%d failure(s)" % len(fails))
 for d in w.docs:

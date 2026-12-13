@@ -36,6 +36,7 @@ CSS = """
 body { background:var(--bg); color:var(--fg); margin:0; padding:32px 16px;
        font:16px/1.6 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif; }
 article { max-width:900px; margin:0 auto; }
+:root[data-width="wide"] article { max-width:1200px; } :root[data-width="full"] article { max-width:none; }
 h1,h2,h3,h4,h5,h6 { margin:1.5em 0 .6em; line-height:1.25; font-weight:600; }
 h1,h2 { padding-bottom:.3em; border-bottom:1px solid var(--border); }
 h1 { font-size:2em; } h2 { font-size:1.5em; } h3 { font-size:1.25em; }
@@ -365,11 +366,14 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.12.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.13.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+PROJECT_PAGE = f"https://github.com/{GITHUB_REPO}"
+ISSUES_PAGE = f"https://github.com/{GITHUB_REPO}/issues/new"
+COPYRIGHT = "© 2026 NarckI"
 UPDATE_EVERY = 6 * 3600   # seconds between checks for a new release
 
 
@@ -524,9 +528,22 @@ def render_body(text):
     return add_heading_ids(body)
 
 
-def render(text, title="Markdown", theme="auto"):
-    body = render_body(text)
+def page_attrs(theme, width="normal"):
+    """Attributes of <html>: the theme (none = follow the system) and the preview width."""
     attr = "" if theme == "auto" else f' data-theme="{theme}"'
+    return attr + (f' data-width="{width}"' if width in ("wide", "full") else "")
+
+
+def width_js(width):
+    """Script that switches an open page to another preview width."""
+    if width in ("wide", "full"):
+        return f"document.documentElement.setAttribute('data-width','{width}')"
+    return "document.documentElement.removeAttribute('data-width')"
+
+
+def render(text, title="Markdown", theme="auto", width="normal"):
+    body = render_body(text)
+    attr = page_attrs(theme, width)
     return (f"<!doctype html><html{attr}><head><meta charset='utf-8'><title>{htmlmod.escape(title)}</title>"
             f"<style>{CSS}</style></head><body><article>{body}</article><script>{JS}{tag_call(text)}</script></body></html>")
 
@@ -536,9 +553,9 @@ KEEP_HISTORIES = 20      # undo histories kept for files left by a link or in cl
 CHUNK_CHARS = 150000
 
 
-def render_shell(title, theme):
+def render_shell(title, theme, width="normal"):
     """Empty page that large files are streamed into chunk by chunk (see mdSplice)."""
-    attr = "" if theme == "auto" else f' data-theme="{theme}"'
+    attr = page_attrs(theme, width)
     return (f"<!doctype html><html{attr}><head><meta charset='utf-8'><title>{htmlmod.escape(title)}</title>"
             f"<style>{CSS}</style></head><body><article></article>"
             f"<script>{JS}mdStatus('Large file: rendering...');</script></body></html>")
@@ -762,6 +779,126 @@ def save_theme(t):
         open(CONFIG, "w").write(t)
     except OSError:
         pass
+
+
+# ---------- preferences (theme and zoom keep their own files, as before) ----------
+SETTINGS_FILE = os.path.join(os.path.dirname(CONFIG), "settings.json")
+PREVIEW_WIDTHS = ["normal", "wide", "full"]
+WIDTH_LABELS = {"normal": "Normal (900 px)", "wide": "Wide (1200 px)", "full": "Full window"}
+DEFAULT_SETTINGS = {
+    "editor_font": "",        # font family for the editor; "" = the system monospace font
+    "editor_size": 0,         # point size at 100% zoom; 0 = the system size
+    "wrap": True,             # wrap long lines in the editor
+    "open_in_edit": False,    # open files with the editor shown
+    "scroll_sync": True,      # keep editor and preview scrolled to the same place
+    "check_updates": True,    # look for new GitHub releases
+    "preview_width": "normal",
+}
+
+
+def clean_settings(raw):
+    """DEFAULT_SETTINGS with every valid value from `raw` (a dict read from disk) applied."""
+    s = dict(DEFAULT_SETTINGS)
+    if not isinstance(raw, dict):
+        return s
+    for k, default in DEFAULT_SETTINGS.items():
+        v = raw.get(k)
+        if isinstance(default, bool):
+            if isinstance(v, bool):
+                s[k] = v
+        elif k == "editor_size":
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and (v == 0 or 6 <= v <= 72):
+                s[k] = int(v)
+        elif k == "preview_width":
+            if v in PREVIEW_WIDTHS:
+                s[k] = v
+        elif isinstance(v, str) and len(v) < 200:
+            s[k] = v.strip()
+    return s
+
+
+def load_settings(path=None):
+    try:
+        with open(path or SETTINGS_FILE, encoding="utf-8") as f:
+            return clean_settings(json.load(f))
+    except (OSError, ValueError):
+        return dict(DEFAULT_SETTINGS)
+
+
+def save_settings(s, path=None):
+    path = path or SETTINGS_FILE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(clean_settings(s), f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+# ---------- keyboard shortcuts (shown in the Keyboard Shortcuts window; README has the same table) ----------
+# (keys, keys on macOS or None for "Ctrl" -> "Cmd", what it does)
+SHORTCUTS = [
+    ("Files and tabs", [
+        ("Ctrl+N", None, "New blank file in a new tab"),
+        ("Ctrl+O", None, "Open a file in a new tab"),
+        ("Ctrl+S", None, "Save"),
+        ("Ctrl+R", None, "Reload from disk"),
+        ("Ctrl+W", None, "Close the current tab"),
+        ("Ctrl+Shift+T", None, "Reopen the last closed tab"),
+        ("Ctrl+Tab / Ctrl+Shift+Tab", "Ctrl+Tab / Ctrl+Shift+Tab", "Most recently used tab (hold Ctrl, tap Tab)"),
+        ("Ctrl+PgDn / Ctrl+PgUp", None, "Next / previous tab"),
+        ("Alt+1 ... Alt+9", "Cmd+1 ... Cmd+9", "Jump to that tab"),
+        ("Ctrl+Q", None, "Quit"),
+    ]),
+    ("Navigation", [
+        ("Alt+Left / Alt+Right", "Cmd+[ / Cmd+]", "Back / forward through followed links"),
+        ("Mouse back / forward", "Mouse back / forward", "Back / forward"),
+    ]),
+    ("Editing", [
+        ("Ctrl+E", None, "Toggle edit mode (live preview)"),
+        ("Ctrl+Z", None, "Undo"),
+        ("Ctrl+Y / Ctrl+Shift+Z", "Cmd+Shift+Z", "Redo"),
+    ]),
+    ("Find", [
+        ("Ctrl+F", None, "Find"),
+        ("Ctrl+H", "Cmd+Option+F", "Find and replace"),
+        ("F3 / Shift+F3", "Cmd+G / Cmd+Shift+G", "Next / previous match"),
+        ("Esc", "Esc", "Close the find bar"),
+    ]),
+    ("View", [
+        ("Ctrl+D", None, "Cycle theme (Auto, Light, Dark)"),
+        ("Ctrl+= / Ctrl+-", None, "Zoom in / out (also Ctrl+scroll)"),
+        ("Ctrl+0", None, "Reset zoom to 100%"),
+    ]),
+    ("Help", [
+        ("Ctrl+,", None, "Preferences"),
+        ("Ctrl+? / F1", "Cmd+? / F1", "Keyboard shortcuts"),
+    ]),
+]
+
+
+def shortcut_sections(mac=False):
+    """SHORTCUTS with the keys for this platform: [(section, [(keys, action), ...]), ...]."""
+    out = []
+    for title, rows in SHORTCUTS:
+        out.append((title, [((m if m else k.replace("Ctrl", "Cmd").replace("Alt+", "Option+")) if mac else k, a)
+                            for k, m, a in rows]))
+    return out
+
+
+def about_text(toolkit=""):
+    """One line of version information for the About window (useful in bug reports)."""
+    parts = [f"Python {sys.version.split()[0]}", f"Python-Markdown {getattr(markdown, '__version__', '?')}"]
+    try:
+        import pygments
+        parts.append(f"Pygments {pygments.__version__}")
+    except ImportError:
+        pass
+    if toolkit:
+        parts.append(toolkit)
+    return " · ".join(parts)
 
 
 # ---------- source <-> preview line mapping (for scroll sync) ----------
@@ -2450,7 +2587,7 @@ def run(argv):
             self.editor.set_top_margin(10)
             self.editor.set_bottom_margin(10)
             pt = self.editor.get_pango_context().get_font_description().get_size() / Pango.SCALE
-            self.editor_pt = pt if 6 <= pt <= 30 else 11.0   # editor size at 100% zoom
+            self.editor_pt = pt if 6 <= pt <= 30 else 11.0   # system editor size (Preferences can override it)
             self.zoom_css = Gtk.CssProvider()
             self.editor.get_style_context().add_provider(self.zoom_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.editor.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
@@ -2496,9 +2633,12 @@ def run(argv):
 
         def apply_zoom(self):
             """Zoom the preview and scale the editor text to the window's zoom level."""
-            z = self.win.zoom
+            z, s = self.win.zoom, self.win.settings
             self.view.set_zoom_level(z)
-            css = "textview, textview text { font-size: %.1fpt; }" % (self.editor_pt * z)
+            self.editor.set_wrap_mode(Gtk.WrapMode.WORD_CHAR if s["wrap"] else Gtk.WrapMode.NONE)
+            fam = s["editor_font"].replace('"', "").replace("\\", "")
+            css = "textview, textview text { font-size: %.1fpt;%s }" % (
+                (s["editor_size"] or self.editor_pt) * z, ' font-family: "%s";' % fam if fam else "")
             try:
                 self.zoom_css.load_from_data(css.encode())
             except GLib.Error:
@@ -2525,7 +2665,7 @@ def run(argv):
             self.dirty = False
             self.update_label()
             self.shown = self.path
-            self.view.load_html(render("", self.title(), self.win.theme), self.base_uri())
+            self.view.load_html(render("", self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
 
         def js(self, code):
             self.view.run_javascript(code, None, None, None)
@@ -2680,7 +2820,7 @@ def run(argv):
             self.update_label()
             if first:   # it has a folder now, so relative links and images must resolve against it
                 self.shown = self.path
-                self.view.load_html(render(text, self.title(), self.win.theme), self.base_uri())
+                self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
             if self.large and self.preview_id:   # bring the preview up to date now
                 GLib.source_remove(self.preview_id)
                 self.update_large()
@@ -2731,7 +2871,7 @@ def run(argv):
                 self.loading = False
             self.dirty = False
             self.update_label()
-            self.view.load_html(render(text, os.path.basename(path), self.win.theme),
+            self.view.load_html(render(text, os.path.basename(path), self.win.theme, self.win.settings["preview_width"]),
                                 Gio.File.new_for_path(path).get_uri())
             self.run_highlight()
 
@@ -2754,7 +2894,7 @@ def run(argv):
                 else:
                     if not self.ready:
                         self.ensure_buffer()
-                    self.view.load_html(render(text, self.title(), self.win.theme), self.base_uri())
+                    self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
             elif large:
                 self.update_large()
             else:
@@ -2794,7 +2934,7 @@ def run(argv):
             self.shell_ready, self.queue = False, []
             self.chunks, self.refs = [], doc_refs(text)
             self.streaming, self.stale = True, False
-            self.view.load_html(render_shell(os.path.basename(self.path), self.win.theme),
+            self.view.load_html(render_shell(os.path.basename(self.path), self.win.theme, self.win.settings["preview_width"]),
                                 Gio.File.new_for_path(self.path).get_uri())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
@@ -2927,7 +3067,7 @@ def run(argv):
         def on_editor_scroll(self, adj):
             if self.ready and not self.hl_id and self.buffer.get_char_count() > HL_MAX_CHARS:
                 self.hl_id = GLib.timeout_add(60, self.run_highlight)   # colour what scrolls into view
-            if not self.editor_sw.get_visible() or self.locked("preview"):
+            if not self.editor_sw.get_visible() or self.locked("preview") or not self.win.settings["scroll_sync"]:
                 return
             self.lock, self.lock_until = "editor", time.monotonic() + 0.25
             rng = adj.get_upper() - adj.get_page_size()
@@ -2949,7 +3089,7 @@ def run(argv):
                 pass
 
         def on_preview_scroll(self, ucm, result):
-            if not self.editor_sw.get_visible() or self.locked("editor"):
+            if not self.editor_sw.get_visible() or self.locked("editor") or not self.win.settings["scroll_sync"]:
                 return
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
             try:
@@ -2978,6 +3118,7 @@ def run(argv):
             super().__init__(title="mdview")
             self.set_default_size(1100, 800)
             self.theme = load_theme()
+            self.settings = load_settings()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None   # open tabs, most-recently-used order, current
             self.saved = {}            # path -> (undo history, text) of files left by a link or closed
@@ -3013,6 +3154,7 @@ def run(argv):
             self.save_btn.set_no_show_all(True)
             self.save_btn.connect("clicked", lambda *a: self.save())
             hb.pack_start(self.save_btn)
+            hb.pack_end(self.build_menu())
             self.theme_btn = Gtk.Button()
             self.theme_btn.set_tooltip_text("Switch theme: Auto / Light / Dark (Ctrl+D)")
             self.theme_btn.connect("clicked", lambda *a: self.cycle_theme())
@@ -3048,7 +3190,8 @@ def run(argv):
             shortcuts = (("n", self.new_blank), ("o", self.open_dialog), ("r", self.reload), ("d", self.cycle_theme), ("s", self.save),
                          ("e", lambda: self.edit_btn.set_active(not self.edit_btn.get_active())),
                          ("f", self.open_find), ("h", lambda: self.open_find(True)),
-                         ("w", self.close_current), ("q", self.close), ("<Shift>t", self.reopen_closed))
+                         ("w", self.close_current), ("q", self.close), ("<Shift>t", self.reopen_closed),
+                         ("comma", self.show_preferences))
             for key, fn in shortcuts:
                 k, mod = Gtk.accelerator_parse("<Control>" + key)
                 ag.connect(k, mod, 0, lambda *a, fn=fn: fn() or True)
@@ -3077,6 +3220,240 @@ def run(argv):
             self.connect("delete-event", lambda *a: not self.confirm_all())
             self.connect("destroy", Gtk.main_quit)
 
+        # ---------- menu: preferences, shortcuts, about ----------
+        def build_menu(self):
+            btn = Gtk.MenuButton()
+            btn.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
+            btn.set_tooltip_text("Menu")
+            menu = Gtk.Menu()
+            for label, accel, fn in (("Preferences", "<Control>comma", self.show_preferences),
+                                     ("Keyboard Shortcuts", "<Control>question", self.show_shortcuts),
+                                     (None, None, None),
+                                     ("Check for Updates", None, self.check_updates_now),
+                                     ("Report an Issue", None, lambda: self.open_uri(ISSUES_PAGE)),
+                                     ("About mdview", None, self.show_about)):
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                item = Gtk.MenuItem(label=label)
+                if accel:
+                    k, mod = Gtk.accelerator_parse(accel)
+                    item.get_child().set_accel(k, mod)
+                item.connect("activate", lambda *a, fn=fn: fn())
+                menu.append(item)
+            menu.show_all()
+            btn.set_popup(menu)
+            self.menu = menu
+            return btn
+
+        def open_uri(self, uri):
+            try:
+                Gio.AppInfo.launch_default_for_uri(uri, None)
+            except GLib.Error as e:
+                self.message(f"Could not open {uri}:\n{e.message}")
+
+        def info(self, text, secondary=""):
+            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                    buttons=Gtk.ButtonsType.OK, text=text)
+            if secondary:
+                dlg.format_secondary_text(secondary)
+            dlg.run()
+            dlg.destroy()
+
+        def set_editing(self, on):
+            self.edit_btn.set_active(on)
+
+        def set_setting(self, key, value):
+            """Change one preference, save it and apply it to every open tab."""
+            if self.settings.get(key) == value:
+                return
+            self.settings[key] = value
+            self.settings = clean_settings(self.settings)
+            save_settings(self.settings)
+            if key == "preview_width":
+                for d in self.docs:
+                    d.view.run_javascript(width_js(value), None, None, None)
+            elif key == "check_updates" and value and update_check_enabled():
+                self.check_release()
+            else:
+                for d in self.docs:
+                    d.apply_zoom()   # font, size and wrapping
+
+        def show_preferences(self):
+            if getattr(self, "prefs", None):
+                self.prefs.present()
+                return
+            dlg = Gtk.Dialog(title="Preferences", transient_for=self, modal=False)
+            dlg.set_default_size(460, -1)
+            dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+            dlg.connect("response", lambda d, r: d.destroy())
+            dlg.connect("destroy", lambda *a: setattr(self, "prefs", None))
+            grid = Gtk.Grid(row_spacing=8, column_spacing=16, border_width=18)
+            dlg.get_content_area().add(grid)
+            row = [0]
+            s = self.settings
+
+            def section(title):
+                lbl = Gtk.Label(xalign=0)
+                lbl.set_markup("<b>%s</b>" % GLib.markup_escape_text(title))
+                if row[0]:
+                    lbl.set_margin_top(10)
+                grid.attach(lbl, 0, row[0], 2, 1)
+                row[0] += 1
+
+            def line(label, widget):
+                if label:
+                    grid.attach(Gtk.Label(label=label, xalign=0, margin_start=12), 0, row[0], 1, 1)
+                    widget.set_hexpand(True)
+                    grid.attach(widget, 1, row[0], 1, 1)
+                else:
+                    widget.set_margin_start(12)
+                    grid.attach(widget, 0, row[0], 2, 1)
+                row[0] += 1
+
+            def combo(options, labels, current, on_change):
+                c = Gtk.ComboBoxText()
+                for o in options:
+                    c.append(o, labels[o])
+                c.set_active_id(current)
+                c.connect("changed", lambda c: on_change(c.get_active_id()))
+                return c
+
+            def check(label, key, tip=""):
+                b = Gtk.CheckButton(label=label)
+                b.set_active(s[key])
+                if tip:
+                    b.set_tooltip_text(tip)
+                b.connect("toggled", lambda b: self.set_setting(key, b.get_active()))
+                return b
+
+            section("Appearance")
+            self.prefs_theme = combo(THEMES, {"auto": "Follow the system", "light": "Light", "dark": "Dark"},
+                                     self.theme, self.set_theme)
+            line("Theme", self.prefs_theme)
+            line("Preview width", combo(PREVIEW_WIDTHS, WIDTH_LABELS, s["preview_width"],
+                                        lambda v: self.set_setting("preview_width", v)))
+
+            section("Editor")
+            system = Gtk.CheckButton(label="Use the system monospace font")
+            system.set_active(not s["editor_font"] and not s["editor_size"])
+            fb = Gtk.FontButton()
+            fb.set_filter_func(lambda fam, face, *a: fam.is_monospace())
+            pt = s["editor_size"] or (self.doc.editor_pt if self.doc else 11)
+            fb.set_font("%s %g" % (s["editor_font"] or "Monospace", pt))
+            fb.set_sensitive(system.get_active() is False)
+
+            def font_set(*a):
+                fam = fb.get_font_family()
+                size = fb.get_font_size() // Pango.SCALE
+                self.set_setting("editor_size", size if 6 <= size <= 72 else 0)
+                self.set_setting("editor_font", fam.get_name() if fam else "")
+
+            def system_toggled(b):
+                fb.set_sensitive(not b.get_active())
+                if b.get_active():
+                    self.set_setting("editor_size", 0)
+                    self.set_setting("editor_font", "")
+                else:
+                    font_set()
+            fb.connect("font-set", font_set)
+            system.connect("toggled", system_toggled)
+            line(None, system)
+            line("Font", fb)
+            line(None, check("Wrap long lines", "wrap"))
+            line(None, check("Open files in edit mode", "open_in_edit",
+                             "Show the editor next to the preview whenever a file is opened"))
+            line(None, check("Sync scrolling between editor and preview", "scroll_sync"))
+
+            section("Updates")
+            upd = check("Check GitHub for new versions", "check_updates",
+                        "Asks GitHub for the latest release at start and every 6 hours. Nothing installs by itself.")
+            if not update_check_enabled():
+                upd.set_sensitive(False)
+                upd.set_tooltip_text("Turned off by MDVIEW_NO_UPDATE_CHECK")
+            line(None, upd)
+
+            note = Gtk.Label(xalign=0, margin_top=10)
+            note.set_markup("<small>Saved in %s</small>" % GLib.markup_escape_text(os.path.dirname(SETTINGS_FILE)))
+            note.get_style_context().add_class("dim-label")
+            note.set_selectable(True)
+            grid.attach(note, 0, row[0], 2, 1)
+            self.prefs = dlg
+            dlg.show_all()
+
+        def show_shortcuts(self):
+            if getattr(self, "keys_win", None):
+                self.keys_win.present()
+                return
+            win = Gtk.Window(title="Keyboard Shortcuts", transient_for=self)
+            win.set_default_size(560, 760)
+            win.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+            win.connect("destroy", lambda *a: setattr(self, "keys_win", None))
+            win.connect("key-press-event", lambda w, ev: ev.keyval == Gdk.KEY_Escape and (w.destroy() or True))
+            grid = Gtk.Grid(row_spacing=6, column_spacing=24, border_width=20)
+            row = 0
+            for title, rows in shortcut_sections():
+                lbl = Gtk.Label(xalign=0)
+                lbl.set_markup("<b>%s</b>" % GLib.markup_escape_text(title))
+                if row:
+                    lbl.set_margin_top(12)
+                grid.attach(lbl, 0, row, 2, 1)
+                row += 1
+                for keys, action in rows:
+                    k = Gtk.Label(xalign=0, margin_start=12)
+                    k.set_markup("<tt>%s</tt>" % GLib.markup_escape_text(keys))
+                    grid.attach(k, 0, row, 1, 1)
+                    grid.attach(Gtk.Label(label=action, xalign=0, wrap=True), 1, row, 1, 1)
+                    row += 1
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sw.add(grid)
+            win.add(sw)
+            self.keys_win = win
+            win.show_all()
+
+        def show_about(self):
+            dlg = Gtk.AboutDialog(transient_for=self, modal=True)
+            dlg.set_program_name("mdview")
+            dlg.set_version(VERSION)
+            gtk = "GTK %d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version())
+            wk = "WebKitGTK %d.%d.%d" % (WebKit2.get_major_version(), WebKit2.get_minor_version(),
+                                        WebKit2.get_micro_version())
+            dlg.set_comments("Markdown viewer and editor with GitHub-style rendering.\n\n" + about_text(gtk + " · " + wk))
+            dlg.set_website(PROJECT_PAGE)
+            dlg.set_website_label("github.com/" + GITHUB_REPO)
+            dlg.set_copyright(COPYRIGHT)
+            dlg.set_license_type(Gtk.License.MIT_X11)
+            icon = app_icon_path()
+            try:
+                from gi.repository import GdkPixbuf
+                dlg.set_logo(GdkPixbuf.Pixbuf.new_from_file_at_size(icon, 96, 96)) if icon else dlg.set_logo_icon_name("text-markdown")
+            except (ImportError, ValueError, GLib.Error):
+                dlg.set_logo_icon_name("text-markdown")
+            dlg.run()
+            dlg.destroy()
+
+        def check_updates_now(self):
+            """Menu > Check for Updates: ask GitHub now and say what was found."""
+            def work():
+                try:
+                    rel, err = fetch_release(), None
+                except Exception as e:
+                    rel, err = None, e
+                GLib.idle_add(self.on_manual_release, rel, err)
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_manual_release(self, rel, err):
+            if err is not None:
+                self.message(f"Could not check for updates:\n{err}")
+            elif rel and is_newer(rel["version"]):
+                self.release = rel
+                self.sync_update_btn()
+                self.show_release()
+            else:
+                self.info("mdview is up to date", f"You have version {VERSION}, the latest release.")
+            return False
+
         # ---------- theme ----------
         def is_dark(self):
             if self.theme != "auto":
@@ -3097,6 +3474,8 @@ def run(argv):
 
         def sync_theme_ui(self):
             self.theme_btn.set_label(LABELS[self.theme])
+            if getattr(self, "prefs", None) and self.prefs_theme.get_active_id() != self.theme:
+                self.prefs_theme.set_active_id(self.theme)
             gs = Gtk.Settings.get_default()
             if self.theme == "auto":
                 gs.reset_property("gtk-application-prefer-dark-theme")
@@ -3104,7 +3483,10 @@ def run(argv):
                 gs.set_property("gtk-application-prefer-dark-theme", self.theme == "dark")
 
         def cycle_theme(self):
-            self.theme = THEMES[(THEMES.index(self.theme) + 1) % len(THEMES)]
+            self.set_theme(THEMES[(THEMES.index(self.theme) + 1) % len(THEMES)])
+
+        def set_theme(self, theme):
+            self.theme = theme
             save_theme(self.theme)
             self.sync_theme_ui()
             if self.theme == "auto":
@@ -3250,6 +3632,8 @@ def run(argv):
                     return d
             d = self.add_doc()
             d.load(path)
+            if self.settings["open_in_edit"] and d is self.doc:
+                self.set_editing(True)
             return d
 
         def convert_and_open(self, src):
@@ -3447,6 +3831,9 @@ def run(argv):
                 return True
             if self.switching and key == Gdk.KEY_Escape:
                 self.mru_cancel()
+                return True
+            if (state & CTRL and key in (Gdk.KEY_question, Gdk.KEY_slash)) or (not state and key == Gdk.KEY_F1):
+                self.show_shortcuts()
                 return True
             if state == CTRL and key in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
                 self.step_tab(1 if key == Gdk.KEY_Page_Down else -1)
@@ -3843,6 +4230,8 @@ def run(argv):
 
         def check_release(self):
             """Ask GitHub for the latest release in a worker thread; returns True to keep the timer."""
+            if not self.settings["check_updates"]:
+                return True
             def work():
                 try:
                     rel = fetch_release()
@@ -3954,10 +4343,11 @@ def run_qt(argv):
     from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
     from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                                   QMainWindow, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
-                                   QPushButton, QSizePolicy, QSplitter, QStyleFactory, QTabBar, QTabWidget, QTextEdit,
-                                   QToolBar, QVBoxLayout, QWidget)
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                                   QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                                   QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
+                                   QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
+                                   QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
     MAC = sys.platform == "darwin"
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
@@ -4149,9 +4539,10 @@ def run_qt(argv):
 
             self.editor = Editor(win)
             self.proxy = None   # the web view's input widget, once it exists (see watch_input)
-            self.editor_pt = self.editor.font().pointSizeF()
+            self.editor_pt = self.editor.font().pointSizeF()   # system size (Preferences can override it)
             if not 6 <= self.editor_pt <= 30:
                 self.editor_pt = 11.0
+            self.editor_family = self.editor.font().family()
             self.highlighter = Highlighter(self)
             self.set_document(self.make_document())
             self.apply_palette(win.is_dark())
@@ -4238,8 +4629,13 @@ def run_qt(argv):
             z = self.win.zoom
             if hasattr(self, "view"):
                 self.view.setZoomFactor(z)
+            s = self.win.settings
+            self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth if s["wrap"]
+                                        else QPlainTextEdit.LineWrapMode.NoWrap)
             f = self.editor.font()
-            f.setPointSizeF(self.editor_pt * z)
+            f.setFamily(s["editor_font"] or self.editor_family)
+            f.setStyleHint(f.StyleHint.Monospace)
+            f.setPointSizeF((s["editor_size"] or self.editor_pt) * z)
             self.editor.setFont(f)
             self.editor.document().setDefaultFont(f)
 
@@ -4253,11 +4649,11 @@ def run_qt(argv):
 
         def load_html(self, text, title):
             """Show `text` rendered as a whole page."""
-            html = render(text, title, self.win.page_theme())
+            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"])
             self.pending_text = None
             if len(html) > HTML_LIMIT:
                 self.pending_text = text
-                html = render("", title, self.win.page_theme())
+                html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
             self.view.setHtml(html, self.base_url())
 
@@ -4520,7 +4916,7 @@ def run_qt(argv):
             self.chunks, self.refs = [], doc_refs(text)
             self.streaming, self.stale = True, False
             self.pending_text = None
-            self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme()), self.base_url())
+            self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
             def work():
@@ -4654,7 +5050,7 @@ def run_qt(argv):
         def on_editor_scroll(self, value):
             if self.ready and not self.hl_timer.isActive() and self.editor.document().characterCount() > HL_MAX_CHARS:
                 self.hl_timer.start(60)   # colour what scrolls into view
-            if not self.editing() or self.locked("preview"):
+            if not self.editing() or self.locked("preview") or not self.win.settings["scroll_sync"]:
                 return
             self.lock, self.lock_until = "editor", time.monotonic() + 0.25
             sb = self.editor.verticalScrollBar()
@@ -4673,7 +5069,7 @@ def run_qt(argv):
                 self.on_preview_scroll(data)
 
         def on_preview_scroll(self, data):
-            if not self.editing() or self.locked("editor"):
+            if not self.editing() or self.locked("editor") or not self.win.settings["scroll_sync"]:
                 return
             try:
                 data = json.loads(data)
@@ -4719,6 +5115,7 @@ def run_qt(argv):
             self.setWindowTitle("mdview")
             self.resize(1100, 800)
             self.theme = load_theme()
+            self.settings = load_settings()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None
             self.saved = {}            # path -> (QTextDocument with its undo history, text) of files left or closed
@@ -4770,6 +5167,7 @@ def run_qt(argv):
             tb.addWidget(self.zoom_btn)
             self.theme_btn = button("", f"Switch theme: Auto / Light / Dark ({mod}+D)", lambda: self.cycle_theme())
             tb.addWidget(self.theme_btn)
+            tb.addWidget(self.build_menu())
 
             # one tab per file; the tab bar only appears once a second file is open
             self.tabs = QTabWidget()
@@ -4813,6 +5211,8 @@ def run_qt(argv):
             key("Ctrl+W", self.close_current)
             key("Ctrl+Shift+T", self.reopen_closed)
             key("Ctrl+Q", self.close)
+            key("Ctrl+,", self.show_preferences)
+            key(["Ctrl+?", "Ctrl+/", "F1"], self.show_shortcuts)
             key(["F3", "Ctrl+G"], lambda: self.find_step(False))
             key(["Shift+F3", "Ctrl+Shift+G"], lambda: self.find_step(True))
             key(["Ctrl+=", "Ctrl++"], lambda: self.zoom_by(1))
@@ -4866,6 +5266,8 @@ def run_qt(argv):
 
         def sync_theme_ui(self):
             self.theme_btn.setText(LABELS[self.theme])
+            if getattr(self, "prefs", None) and self.prefs_theme.currentData() != self.theme:
+                self.prefs_theme.setCurrentIndex(THEMES.index(self.theme))
             hints = QGuiApplication.styleHints()
             if hasattr(hints, "setColorScheme"):   # Qt 6.8+
                 if self.theme == "auto":
@@ -4918,7 +5320,10 @@ def run_qt(argv):
                 d.js(js)   # no reload: scroll position is kept
 
         def cycle_theme(self):
-            self.theme = THEMES[(THEMES.index(self.theme) + 1) % len(THEMES)]
+            self.set_theme(THEMES[(THEMES.index(self.theme) + 1) % len(THEMES)])
+
+        def set_theme(self, theme):
+            self.theme = theme
             save_theme(self.theme)
             self.sync_theme_ui()
             self.apply_page_theme()
@@ -5020,6 +5425,8 @@ def run_qt(argv):
                     return d
             d = self.add_doc()
             d.load(path)
+            if self.settings["open_in_edit"] and d is self.doc:
+                self.set_editing(True)
             return d
 
         def convert_and_open(self, src):
@@ -5133,6 +5540,215 @@ def run_qt(argv):
 
         def message(self, text):
             QMessageBox.critical(self, "mdview", text)
+
+        def info(self, text, secondary=""):
+            box = QMessageBox(QMessageBox.Icon.Information, "mdview", text, QMessageBox.StandardButton.Ok, self)
+            box.setInformativeText(secondary)
+            box.exec()
+
+        # ---------- menu: preferences, shortcuts, about ----------
+        def build_menu(self):
+            self.menu = QMenu(self)
+            items = (("Preferences...", "Ctrl+,", self.show_preferences, "PreferencesRole"),
+                     ("Keyboard Shortcuts", "Ctrl+?", self.show_shortcuts, None),
+                     (None, None, None, None),
+                     ("Check for Updates", None, lambda: self.check_release(True), "ApplicationSpecificRole"),
+                     ("Report an Issue", None, lambda: QDesktopServices.openUrl(QUrl(ISSUES_PAGE)), None),
+                     ("About mdview", None, self.show_about, "AboutRole"))
+            mac_menu = self.menuBar().addMenu("Help") if MAC else None   # roles move items to the app menu
+            for label, keys, fn, role in items:
+                if label is None:
+                    self.menu.addSeparator()
+                    continue
+                a = self.menu.addAction(label)
+                a.triggered.connect(fn)
+                if keys:   # shown in the menu; the window's QShortcut does the work
+                    a.setShortcut(QKeySequence(keys))
+                    a.setShortcutVisibleInContextMenu(True)
+                    a.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+                if mac_menu is not None:
+                    m = mac_menu.addAction(label)
+                    m.triggered.connect(fn)
+                    m.setMenuRole(getattr(m.MenuRole, role or "NoRole"))
+            btn = QToolButton()
+            btn.setText("☰")
+            btn.setToolTip("Menu")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            btn.setStyleSheet("QToolButton { padding:2px 8px; } QToolButton::menu-indicator { image:none; width:0; }")
+            btn.setMenu(self.menu)
+            return btn
+
+        def set_editing(self, on):
+            self.edit_btn.setChecked(on)
+
+        def set_setting(self, key, value):
+            """Change one preference, save it and apply it to every open tab."""
+            if self.settings.get(key) == value:
+                return
+            self.settings[key] = value
+            self.settings = clean_settings(self.settings)
+            save_settings(self.settings)
+            if key == "preview_width":
+                for d in self.docs:
+                    d.js(width_js(value))
+            elif key == "check_updates" and value and update_check_enabled():
+                self.check_release()
+            else:
+                for d in self.docs:
+                    d.apply_zoom()   # font, size and wrapping
+
+        def show_preferences(self):
+            if getattr(self, "prefs", None):
+                self.prefs.raise_()
+                self.prefs.activateWindow()
+                return
+            s = self.settings
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Preferences")
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dlg.destroyed.connect(lambda *a: setattr(self, "prefs", None))
+            col = QVBoxLayout(dlg)
+
+            def section(title):
+                lbl = QLabel("<b>%s</b>" % htmlmod.escape(title))
+                col.addWidget(lbl)
+                form = QFormLayout()
+                form.setContentsMargins(12, 0, 0, 8)
+                col.addLayout(form)
+                return form
+
+            def combo(options, labels, current, on_change):
+                c = QComboBox()
+                for o in options:
+                    c.addItem(labels[o], o)
+                c.setCurrentIndex(options.index(current))
+                c.currentIndexChanged.connect(lambda i: on_change(c.itemData(i)))
+                return c
+
+            def check(label, key, tip=""):
+                b = QCheckBox(label)
+                b.setChecked(s[key])
+                b.setToolTip(tip)
+                b.toggled.connect(lambda on: self.set_setting(key, on))
+                return b
+
+            form = section("Appearance")
+            self.prefs_theme = combo(THEMES, {"auto": "Follow the system", "light": "Light", "dark": "Dark"},
+                                     self.theme, self.set_theme)
+            form.addRow("Theme", self.prefs_theme)
+            form.addRow("Preview width", combo(PREVIEW_WIDTHS, WIDTH_LABELS, s["preview_width"],
+                                               lambda v: self.set_setting("preview_width", v)))
+
+            form = section("Editor")
+            system = QCheckBox("Use the system monospace font")
+            system.setChecked(not s["editor_font"] and not s["editor_size"])
+            fonts = QFontComboBox()
+            fonts.setFontFilters(QFontComboBox.FontFilter.MonospacedFonts)
+            base = self.doc.editor_family if self.doc else QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+            fonts.setCurrentFont(QFontDatabase.font(s["editor_font"] or base, "", 11))
+            size = QSpinBox()
+            size.setRange(6, 72)
+            size.setSuffix(" pt")
+            size.setValue(int(s["editor_size"] or (self.doc.editor_pt if self.doc else 11)))
+            row = QHBoxLayout()
+            row.addWidget(fonts, 1)
+            row.addWidget(size)
+
+            def font_set(*a):
+                if system.isChecked():
+                    return
+                self.set_setting("editor_size", size.value())
+                self.set_setting("editor_font", fonts.currentFont().family())
+
+            def system_toggled(on):
+                fonts.setEnabled(not on)
+                size.setEnabled(not on)
+                if on:
+                    self.set_setting("editor_size", 0)
+                    self.set_setting("editor_font", "")
+                else:
+                    font_set()
+            fonts.setEnabled(not system.isChecked())
+            size.setEnabled(not system.isChecked())
+            fonts.currentFontChanged.connect(font_set)
+            size.valueChanged.connect(font_set)
+            system.toggled.connect(system_toggled)
+            form.addRow(system)
+            form.addRow("Font", row)
+            form.addRow(check("Wrap long lines", "wrap"))
+            form.addRow(check("Open files in edit mode", "open_in_edit",
+                              "Show the editor next to the preview whenever a file is opened"))
+            form.addRow(check("Sync scrolling between editor and preview", "scroll_sync"))
+
+            form = section("Updates")
+            upd = check("Check GitHub for new versions", "check_updates",
+                        "Asks GitHub for the latest release at start and every 6 hours. Nothing installs by itself.")
+            if not update_check_enabled():
+                upd.setEnabled(False)
+                upd.setToolTip("Turned off by MDVIEW_NO_UPDATE_CHECK")
+            form.addRow(upd)
+
+            note = QLabel("<small>Saved in %s</small>" % htmlmod.escape(os.path.dirname(SETTINGS_FILE)))
+            note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            note.setEnabled(False)
+            col.addWidget(note)
+            bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            bb.rejected.connect(dlg.close)
+            col.addWidget(bb)
+            self.prefs = dlg
+            dlg.show()
+
+        def show_shortcuts(self):
+            if getattr(self, "keys_win", None):
+                self.keys_win.raise_()
+                self.keys_win.activateWindow()
+                return
+            rows = []
+            for title, items in shortcut_sections(MAC):
+                rows.append("<tr><td colspan='2' style='padding-top:12px'><b>%s</b></td></tr>" % htmlmod.escape(title))
+                rows += ["<tr><td style='padding:3px 24px 3px 12px; white-space:nowrap'><code>%s</code></td>"
+                         "<td style='padding:3px 0'>%s</td></tr>" % (htmlmod.escape(k), htmlmod.escape(a))
+                         for k, a in items]
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Keyboard Shortcuts")
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dlg.destroyed.connect(lambda *a: setattr(self, "keys_win", None))
+            dlg.resize(560, 760)
+            lbl = QLabel("<table>%s</table>" % "".join(rows))
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            lbl.setContentsMargins(12, 0, 12, 12)
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(area.Shape.NoFrame)
+            area.setWidget(lbl)
+            col = QVBoxLayout(dlg)
+            col.addWidget(area)
+            bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            bb.rejected.connect(dlg.close)
+            col.addWidget(bb)
+            self.keys_win = dlg
+            self.keys_label = lbl
+            dlg.show()
+
+        def show_about(self):
+            from PySide6 import __version__ as pyside
+            from PySide6.QtCore import qVersion
+            box = QMessageBox(self)
+            box.setWindowTitle("About mdview")
+            box.setTextFormat(Qt.TextFormat.RichText)
+            box.setText(f"<h3>mdview {VERSION}</h3>"
+                        "<p>Markdown viewer and editor with GitHub-style rendering.</p>"
+                        f"<p><a href='{PROJECT_PAGE}'>github.com/{GITHUB_REPO}</a></p>"
+                        f"<p><small>{htmlmod.escape(COPYRIGHT)} · MIT License</small></p>")
+            box.setInformativeText(about_text(f"Qt {qVersion()} · PySide6 {pyside}"))
+            icon = app_icon_path()
+            if icon:
+                box.setIconPixmap(QIcon(icon).pixmap(96, 96))
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self.about_box = box
+            box.open()
 
         # ---------- most-recently-used tab switching (Ctrl+Tab) ----------
         def mru_step(self, delta):
@@ -5511,27 +6127,42 @@ def run_qt(argv):
             self.find_update_timer.start(0)
 
         # ---------- updates from GitHub releases ----------
-        def check_release(self):
+        def check_release(self, manual=False):
+            """Ask GitHub for the latest release. manual (Menu > Check for Updates): always ask, and say
+            what was found."""
+            if not manual and not self.settings["check_updates"]:
+                return
             req = QNetworkRequest(QUrl(RELEASE_API))
             req.setRawHeader(b"Accept", b"application/vnd.github+json")
             req.setRawHeader(b"User-Agent", ("mdview/" + VERSION).encode())
             reply = self.net.get(req)
-            reply.finished.connect(lambda: self.on_release_reply(reply))
+            reply.finished.connect(lambda: self.on_release_reply(reply, manual))
 
-        def on_release_reply(self, reply):
+        def on_release_reply(self, reply, manual=False):
             try:
                 if reply.error() != QNetworkReply.NetworkError.NoError:
+                    if manual:
+                        self.message("Could not check for updates:\n" + reply.errorString())
                     return
                 rel = parse_release(json.loads(bytes(reply.readAll()).decode("utf-8")))
             except ValueError:
+                if manual:
+                    self.message("Could not check for updates: GitHub sent an unexpected answer.")
                 return
             finally:
                 reply.deleteLater()
+            self.on_release(rel, manual)
+
+        def on_release(self, rel, manual=False):
             if rel and is_newer(rel["version"]):
                 self.release = rel
                 self.update_btn.setText("⬆ Update to " + rel["version"])
                 self.update_btn.setToolTip(f"mdview {rel['version']} is out (you have {VERSION}). Click for details.")
                 self.update_act.setVisible(True)
+                if manual:
+                    self.show_update()
+            elif manual:
+                self.info("mdview is up to date", f"You have version {VERSION}, the latest release.")
 
         def show_update(self):
             rel = self.release

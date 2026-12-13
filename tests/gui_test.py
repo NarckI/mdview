@@ -247,6 +247,52 @@ def main_test(w):
     d3.step_history(True)
     check("FROM-DISK" not in text_of(d3), "large file: Ctrl+Z undoes the reload")
 
+def prefs_test(w):
+    """Menu items: Preferences (applied live and saved), Keyboard Shortcuts, About, Check for Updates."""
+    from gi.repository import Pango
+    check(len(w.menu.get_children()) == 6, "menu has its items")
+    w.show_preferences(); pump(0.2)
+    check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
+    d = w.doc
+    w.set_setting("preview_width", "wide")
+    check(until(lambda: js(d, "return document.documentElement.getAttribute('data-width')") == "wide"), "preview width applied live")
+    check(js(d, "return getComputedStyle(document.querySelector('article')).maxWidth") == "1200px", "wide preview is 1200px")
+    check(M.load_settings()["preview_width"] == "wide", "setting saved to settings.json")
+    w.set_setting("wrap", False)
+    check(d.editor.get_wrap_mode() == Gtk.WrapMode.NONE, "wrap off")
+    w.set_setting("editor_font", "DejaVu Sans Mono"); w.set_setting("editor_size", 15); pump(0.2)
+    fd = d.editor.get_style_context().get_property("font", Gtk.StateFlags.NORMAL)
+    check(fd.get_family() == "DejaVu Sans Mono" and abs(fd.get_size() / Pango.SCALE - 15 * w.zoom) < 0.6,
+          f"editor font applied ({fd.get_family()} {fd.get_size() / Pango.SCALE})")
+    w.prefs_theme.set_active_id("dark"); pump(0.1)
+    check(w.theme == "dark" and M.load_theme() == "dark", "theme set from preferences")
+    w.cycle_theme(); pump(0.1)
+    check(w.prefs_theme.get_active_id() == "auto", "Ctrl+D keeps the preferences theme box in step")
+    w.prefs.destroy(); pump(0.1)
+    check(w.prefs is None, "preferences window closes")
+    w.set_setting("open_in_edit", True)
+    p = os.path.join(D, "open-in-edit.md"); open(p, "w").write("# hi\n")
+    w.open_path(p); pump(0.2)
+    check(w.doc.path == os.path.realpath(p) and w.edit_btn.get_active(), "open in edit mode")
+    w.set_setting("open_in_edit", False)
+    w.show_shortcuts(); pump(0.1)
+    labels = [c for c in w.keys_win.get_child().get_child().get_child().get_children() if isinstance(c, Gtk.Label)]
+    check(any(l.get_text() == "Ctrl+Shift+T" for l in labels), "shortcuts window lists the keys")
+    w.keys_win.destroy(); pump(0.1)
+    seen = []
+    Gtk.AboutDialog.run = lambda self: seen.append((self.get_version(), self.get_comments())) or 0
+    w.show_about()
+    check(seen and seen[0][0] == M.VERSION and "WebKitGTK" in seen[0][1], "about dialog shows version and libraries")
+    msgs = []
+    w.info = lambda t, s="": msgs.append(t)
+    real = M.fetch_release
+    M.fetch_release = lambda timeout=15: {"version": M.VERSION, "notes": "", "page": "", "download": None}
+    w.check_updates_now()
+    check(until(lambda: msgs, 5) and msgs[0] == "mdview is up to date", "check for updates: up to date")
+    M.fetch_release = real
+    for k, v in M.DEFAULT_SETTINGS.items():
+        w.set_setting(k, v)
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
@@ -264,6 +310,7 @@ def fake_main():
         w.on_release({"version": M.VERSION, "notes": "", "page": "", "download": None})
         w.sync_update_btn()
         check(not w.update_btn.get_visible(), "same version: no update button")
+        prefs_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))
