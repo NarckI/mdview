@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src * data: blob:; connect-src https://api.github.com; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>mdview</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar">
+  <button id="b-menu" class="ib" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  <div id="title"><span id="name">mdview</span><span id="dirty" hidden> •</span></div>
+  <button id="b-update" class="pill" hidden aria-label="Update available">⬆ <span></span></button>
+  <button id="b-save" class="pill primary" hidden>Save</button>
+  <button id="b-find" class="ib" aria-label="Find" hidden><svg viewBox="0 0 24 24"><path d="M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L21 21"/></svg></button>
+  <button id="b-mode" class="ib" aria-label="Edit" hidden></button>
+</header>
+
+<div id="findbar" hidden>
+  <div class="frow">
+    <input id="f-q" type="search" placeholder="Find" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+    <span id="f-count"></span>
+    <button id="f-case" class="tb" aria-label="Match case">Aa</button>
+    <button id="f-regex" class="tb" aria-label="Regular expression">.*</button>
+    <button id="f-prev" class="ib" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+    <button id="f-next" class="ib" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+    <button id="f-close" class="ib" aria-label="Close find"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="frow" id="f-replace-row" hidden>
+    <input id="f-r" type="text" placeholder="Replace with" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button id="f-one" class="tb">Replace</button>
+    <button id="f-all" class="tb">All</button>
+  </div>
+</div>
+
+<main id="main">
+  <section id="welcome">
+    <h1>mdview</h1>
+    <p class="muted">Markdown viewer and editor</p>
+    <div class="wbuttons">
+      <button id="w-open" class="big primary">Open a file</button>
+      <button id="w-new" class="big">New file</button>
+    </div>
+    <p class="muted small">Tip: open .md files from your file manager with “Open with → mdview”.</p>
+    <div class="recentbox"><h3>Recent</h3><ul id="w-recent"></ul><p class="muted small none">No recent files yet.</p></div>
+  </section>
+  <textarea id="editor" spellcheck="false" autocapitalize="sentences" aria-label="Markdown source"></textarea>
+  <div id="preview"><article class="markdown"></article></div>
+</main>
+
+<div id="fmt" hidden>
+  <button data-fmt="undo" aria-label="Undo"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+  <button data-fmt="redo" aria-label="Redo"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+  <button data-fmt="h" aria-label="Heading"><b>H</b></button>
+  <button data-fmt="bold" aria-label="Bold"><b>B</b></button>
+  <button data-fmt="italic" aria-label="Italic"><i>I</i></button>
+  <button data-fmt="code" aria-label="Code"><code>&lt;/&gt;</code></button>
+  <button data-fmt="link" aria-label="Link"><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></svg></button>
+  <button data-fmt="ul" aria-label="Bullet list"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg></button>
+  <button data-fmt="ol" aria-label="Numbered list"><small>1.</small></button>
+  <button data-fmt="task" aria-label="Task"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 12l3 3 5-6"/></svg></button>
+  <button data-fmt="quote" aria-label="Quote"><b>❝</b></button>
+  <button data-fmt="tab" aria-label="Indent"><svg viewBox="0 0 24 24"><path d="M4 6h16M10 12h10M4 18h16M4 9l3 3-3 3"/></svg></button>
+</div>
+
+<div id="scrim" hidden></div>
+<nav id="drawer" aria-label="Menu">
+  <div class="dhead"><b>mdview</b> <span class="muted small" id="about-ver"></span></div>
+  <button id="d-open" class="ditem">Open…</button>
+  <button id="d-new" class="ditem">New file</button>
+  <button id="d-saveas" class="ditem doc-only">Save a copy…</button>
+  <button id="d-replace" class="ditem doc-only">Find and replace</button>
+  <button id="d-close" class="ditem doc-only">Close file</button>
+  <div class="recentbox"><h3>Recent</h3><ul id="recent"></ul><p class="muted small none">No recent files yet.</p></div>
+  <h3>Settings</h3>
+  <div class="srow"><span>Theme</span>
+    <span class="seg"><button data-theme-set="auto">Auto</button><button data-theme-set="light">Light</button><button data-theme-set="dark">Dark</button></span></div>
+  <div class="srow"><span>Text size</span><span class="step"><button id="s-size-dn">−</button><span id="s-size"></span><button id="s-size-up">+</button></span></div>
+  <div class="srow"><span>Editor font</span><span class="step"><button id="s-esize-dn">−</button><span id="s-esize"></span><button id="s-esize-up">+</button></span></div>
+  <label class="srow"><span>Wrap long lines</span><input type="checkbox" id="s-wrap"></label>
+  <label class="srow"><span>Open files in the editor</span><input type="checkbox" id="s-openedit"></label>
+  <label class="srow"><span>Check for updates</span><input type="checkbox" id="s-updates"></label>
+  <button id="d-updates" class="ditem">Check for updates now</button>
+  <button id="d-about" class="ditem">About</button>
+</nav>
+
+<div id="dialog" hidden><div class="dbox" role="dialog" aria-modal="true"><h2></h2><div class="dbody"></div><div class="dbuttons"></div></div></div>
+<div id="toast" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>

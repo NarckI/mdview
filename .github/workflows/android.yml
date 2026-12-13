@@ -1,0 +1,90 @@
+# Builds the Android app (mobile/). Runs on pushes to branches that touch mobile/ (debug or signed APK as an
+# artifact) and is called by release.yml, which attaches the signed APK to the GitHub release.
+name: Android
+
+on:
+  push:
+    branches-ignore: [main]
+    paths: ["mobile/**", "src/mdview", ".github/workflows/android.yml"]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Build the web app and copy it into the Android project
+        run: node build.mjs && npx cap sync android
+      - name: Build the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.MDVIEW_KEYSTORE_B64 }}
+          MDVIEW_KEYSTORE_PASSWORD: ${{ secrets.MDVIEW_KEYSTORE_PASSWORD }}
+        run: |
+          ver=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' ../src/mdview)
+          cd android
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export MDVIEW_KEYSTORE="$RUNNER_TEMP/release.jks"
+            ./gradlew --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "../mdview-$ver-android.apk"
+          elif [ "${{ inputs.release }}" = "true" ]; then
+            echo "::error::release builds need the MDVIEW_KEYSTORE_B64 and MDVIEW_KEYSTORE_PASSWORD secrets"; exit 1
+          else
+            ./gradlew --no-daemon assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../mdview-$ver-android-debug.apk"
+          fi
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: mobile/mdview-*.apk
+
+  smoke:
+    needs: apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: android
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: sh mobile/tools/smoke.sh "$(ls apk/*.apk | head -1)" smoke
+      - uses: actions/upload-artifact@v7
+        if: always() && !inputs.release   # a release attaches every artifact of the run
+        with:
+          name: android-smoke
+          path: smoke/

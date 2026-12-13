@@ -1,0 +1,73 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { ghSlug, wikilinksToAnchors, renderBody, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
+import { readVersion } from "../build.mjs";
+
+test("GitHub slugs, like the desktop gh_slug", () => {
+  assert.equal(ghSlug("Hello, World!"), "hello-world");
+  assert.equal(ghSlug("Ünïcode 2 go"), "ünïcode-2-go");
+  assert.equal(ghSlug("a <b>bold</b> one"), "a-bold-one");
+});
+
+test("heading ids, duplicates numbered", () => {
+  const h = renderBody("# Intro\n\n## Intro\n\n### `code` here");
+  assert.match(h, /<h1 [^>]*id="intro"/);
+  assert.match(h, /<h2 [^>]*id="intro-1"/);
+  assert.match(h, /<h3 [^>]*id="code-here"/);
+});
+
+test("Obsidian [[#Heading|label]] links", () => {
+  assert.equal(wikilinksToAnchors("see [[#My Part|here]] and [[#Other]]"), "see [here](#my-part) and [Other](#other)");
+});
+
+test("fenced code: colours only when the language is named", () => {
+  const named = renderBody("```python\ndef f(): pass\n```");
+  assert.match(named, /class="wrap-code" data-line="0"/);
+  assert.match(named, /hljs-keyword/);
+  const plain = renderBody("```\ndef f(): pass\n```");
+  assert.doesNotMatch(plain, /hljs-/);
+  assert.match(plain, /<pre><code>def f\(\): pass/);
+});
+
+test("tables and data-line on top-level blocks", () => {
+  const h = renderBody("para\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+  assert.match(h, /<p data-line="0">/);
+  assert.match(h, /<table data-line="2">/);
+  assert.match(h, /<td>1<\/td>/);
+});
+
+test("version compare and release parsing", () => {
+  assert.deepEqual(versionTuple("v1.2"), [1, 2, 0]);
+  assert.equal(versionTuple("1.2.x"), null);
+  assert.ok(newer("1.16.0", "1.15.9"));
+  assert.ok(!newer("1.15.0", "1.15.0"));
+  assert.ok(!newer("bad", "1.0.0"));
+  const rel = parseRelease({ tag_name: "v1.16.0", html_url: "page", body: " notes ",
+    assets: [{ name: "mdview_1.16.0_all.deb", browser_download_url: "deb" }, { name: "mdview-1.16.0.apk", browser_download_url: "apk" }] });
+  assert.deepEqual(rel, { version: "1.16.0", page: "page", notes: "notes", download: "apk" });
+  assert.equal(parseRelease({ tag_name: "v2.0.0", prerelease: true }), null);
+  assert.equal(parseRelease({ tag_name: "v2.0.0", assets: [] }).download, null);
+});
+
+test("find: plain text is escaped, regex and case options, zero-width safe", () => {
+  assert.deepEqual(findAll("a.b a.b axb", "a.b").matches, [[0, 3], [4, 7]]);
+  assert.equal(findAll("a.b axb", "a.b", { regex: true }).matches.length, 2);
+  assert.equal(findAll("Foo foo", "foo", { caseSensitive: true }).matches.length, 1);
+  assert.equal(findAll("abc", "x*", { regex: true }).matches.length, 0);
+  assert.equal(findAll("abc", "(", { regex: true }).error, "Invalid regular expression");
+});
+
+test("app version comes from the desktop VERSION and Gradle reads the same line", () => {
+  const v = readVersion();
+  assert.match(v, /^\d+\.\d+\.\d+$/);
+  const control = readFileSync(new URL("../../packaging/DEBIAN/control", import.meta.url), "utf8");
+  assert.match(control, new RegExp(`^Version: ${v.replace(/\./g, "\\.")}$`, "m"));
+});
+
+test("task lists become checkboxes", () => {
+  const h = renderBody("- [ ] todo\n- [x] done\n- [link](x)\n");
+  assert.match(h, /<li class="task-item"><input type="checkbox" class="task" disabled> todo/);
+  assert.match(h, /<input type="checkbox" class="task" disabled checked> done/);
+  assert.match(h, /<li><a href="x">link<\/a>/);
+});

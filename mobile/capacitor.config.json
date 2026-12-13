@@ -1,0 +1,9 @@
+{
+  "appId": "io.github.narcki.mdview",
+  "appName": "mdview",
+  "webDir": "www",
+  "android": { "allowMixedContent": false },
+  "plugins": {
+    "SystemBars": { "insetsHandling": "css", "initialViewportFitValueHint": "cover" }
+  }
+}

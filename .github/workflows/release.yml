@@ -1,4 +1,4 @@
-# Builds mdview for Windows, macOS and Linux and publishes a GitHub release whenever a push to main
+# Builds mdview for Windows, macOS, Linux and Android (android.yml) and publishes a GitHub release whenever a push to main
 # carries a version (VERSION in src/mdview) that has no release yet. Running copies of mdview check
 # the latest release and show an "Update to x.y.z" button.
 name: Release
@@ -135,8 +135,16 @@ jobs:
           name: linux
           path: dist/*.deb
 
+  android:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    uses: ./.github/workflows/android.yml
+    with:
+      release: true
+    secrets: inherit
+
   release:
-    needs: [check, windows, macos, linux]
+    needs: [check, windows, macos, linux, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

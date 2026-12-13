@@ -1,0 +1,746 @@
+// mdview for Android: the whole UI. One document at a time, preview / edit (side by side on wide screens),
+// find and replace, recent files, themes, text size, update notice from GitHub releases.
+import DOMPurify from "dompurify";
+import { App } from "@capacitor/app";
+import { SystemBars } from "@capacitor/core";
+import { renderBody, findAll, parseRelease, newer } from "./render.js";
+import { MdFile, isNative } from "./files.js";
+
+const VERSION = __VERSION__;
+const REPO = "https://github.com/NarckI/mdview";
+const LATEST = "https://api.github.com/repos/NarckI/mdview/releases/latest";
+const UPDATE_EVERY = 6 * 3600 * 1000;
+const MAX_RECENT = 15;
+
+const $ = (s) => document.querySelector(s);
+const el = {
+  bar: $("#bar"), name: $("#name"), dirty: $("#dirty"), main: $("#main"),
+  welcome: $("#welcome"), editor: $("#editor"), preview: $("#preview"), article: $("#preview article"),
+  mode: $("#b-mode"), save: $("#b-save"), find: $("#b-find"), update: $("#b-update"),
+  findbar: $("#findbar"), fq: $("#f-q"), fr: $("#f-r"), fcount: $("#f-count"), frow: $("#f-replace-row"),
+  fmt: $("#fmt"), drawer: $("#drawer"), scrim: $("#scrim"), recent: $("#recent"), wrecent: $("#w-recent"),
+  dialog: $("#dialog"), toast: $("#toast"),
+};
+
+// ---------- settings ----------
+const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, openInEdit: false, checkUpdates: true };
+function loadSettings() {
+  let s = {};
+  try { s = JSON.parse(localStorage.getItem("mdview.settings") || "{}") || {}; } catch { s = {}; }
+  const out = { ...DEFAULTS };
+  if (["auto", "light", "dark"].includes(s.theme)) out.theme = s.theme;
+  if (Number.isFinite(s.textSize)) out.textSize = Math.min(200, Math.max(60, s.textSize));
+  if (Number.isFinite(s.editorSize)) out.editorSize = Math.min(28, Math.max(10, s.editorSize));
+  for (const k of ["wrap", "openInEdit", "checkUpdates"]) if (typeof s[k] === "boolean") out[k] = s[k];
+  return out;
+}
+let settings = loadSettings();
+function setSetting(k, v) {
+  settings[k] = v;
+  localStorage.setItem("mdview.settings", JSON.stringify(settings));
+  applySettings();
+}
+function applySettings() {
+  const root = document.documentElement;
+  if (settings.theme === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", settings.theme);
+  root.style.setProperty("--text-size", settings.textSize + "%");
+  root.style.setProperty("--editor-size", settings.editorSize + "px");
+  el.editor.wrap = settings.wrap ? "soft" : "off";
+  el.editor.classList.toggle("nowrap", !settings.wrap);
+  if (isNative) {
+    const style = settings.theme === "dark" ? "DARK" : settings.theme === "light" ? "LIGHT" : "DEFAULT";
+    SystemBars.setStyle({ style }).catch(() => {});
+  }
+}
+
+// ---------- document state ----------
+const doc = { open: false, uri: null, name: "untitled.md", saved: "", writable: false, mode: "view" };
+let renderTimer = 0, draftTimer = 0, renderedText = null;
+
+function text() { return el.editor.value; }
+function isDirty() { return doc.open && text() !== doc.saved; }
+
+function showDoc(file, { mode } = {}) {
+  doc.open = true;
+  doc.uri = file.uri || null;
+  doc.name = file.name || "untitled.md";
+  doc.saved = file.text || "";
+  doc.writable = !!file.writable;
+  el.editor.value = doc.saved;
+  renderedText = null;
+  closeFind();
+  setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
+  el.preview.scrollTop = 0; el.editor.scrollTop = 0;
+  updateTitle();
+  if (doc.uri) { if (file.persisted !== false) addRecent(doc.uri, doc.name); offerDraft(); }
+}
+
+function closeDoc() {
+  if (doc.uri) localStorage.removeItem("draft:" + doc.uri);
+  doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
+  el.article.innerHTML = ""; renderedText = null;
+  closeFind();
+  setMode("view", { keepPlace: false });
+  updateTitle(); renderRecent();
+}
+
+function updateTitle() {
+  el.name.textContent = doc.open ? doc.name : "mdview";
+  const d = isDirty();
+  el.dirty.hidden = !d;
+  el.save.hidden = !d;
+  document.body.classList.toggle("has-doc", doc.open);
+  el.welcome.hidden = doc.open;
+  el.mode.hidden = !doc.open;
+  el.find.hidden = !doc.open;
+}
+
+// ---------- rendering ----------
+function render(force) {
+  const t = text();
+  if (!force && t === renderedText) return;
+  renderedText = t;
+  const html = DOMPurify.sanitize(renderBody(t), { ADD_ATTR: ["data-line", "target"], FORBID_TAGS: ["style", "form"] });
+  el.article.innerHTML = html;
+  for (const box of el.article.querySelectorAll(".wrap-code")) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
+    box.appendChild(b);
+  }
+  if (findState.open && findState.q) runFind(true);
+}
+function scheduleRender() {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => render(), text().length > 200000 ? 400 : 120);
+}
+
+// ---------- modes and keeping the place ----------
+function isWide() { return window.innerWidth >= 840; }
+function lineAtCaret() { return text().slice(0, el.editor.selectionStart).split("\n").length - 1; }
+function previewTopLine() {
+  const blocks = el.article.querySelectorAll("[data-line]");
+  const top = el.preview.getBoundingClientRect().top;
+  let line = 0;
+  for (const b of blocks) {
+    if (b.getBoundingClientRect().bottom > top + 4) { line = +b.dataset.line; break; }
+    line = +b.dataset.line;
+  }
+  return line;
+}
+function scrollPreviewToLine(line) {
+  let best = null;
+  for (const b of el.article.querySelectorAll("[data-line]")) {
+    if (+b.dataset.line <= line) best = b; else break;
+  }
+  el.preview.scrollTop = best ? best.offsetTop - 8 : 0;
+}
+function editorLineOffset(line) {
+  const t = text();
+  let pos = 0;
+  for (let i = 0; i < line && pos >= 0; i++) pos = t.indexOf("\n", pos) + 1 || t.length;
+  return pos;
+}
+function scrollEditorToLine(line, moveCaret) {
+  const total = Math.max(1, text().split("\n").length);
+  el.editor.scrollTop = (line / total) * el.editor.scrollHeight - 8;
+  if (moveCaret) { const p = editorLineOffset(line); el.editor.setSelectionRange(p, p); }
+}
+
+function setMode(mode, { keepPlace = true } = {}) {
+  const from = doc.mode;
+  let line = null;
+  if (keepPlace && from !== mode) line = from === "edit" ? lineAtCaret() : previewTopLine();
+  doc.mode = mode;
+  const split = mode === "edit" && isWide();
+  document.body.dataset.mode = split ? "split" : mode;
+  el.mode.innerHTML = mode === "edit" ? ICONS.eye : ICONS.edit;
+  el.mode.setAttribute("aria-label", mode === "edit" ? "Preview" : "Edit");
+  el.fmt.hidden = mode !== "edit";
+  if (mode === "view" || split) render();
+  if (line !== null) {
+    requestAnimationFrame(() => {
+      if (mode === "view") scrollPreviewToLine(line);
+      else scrollEditorToLine(line, from === "view");
+    });
+  }
+}
+
+// ---------- recent files and drafts ----------
+function recentList() {
+  try { const r = JSON.parse(localStorage.getItem("mdview.recent") || "[]"); return Array.isArray(r) ? r : []; }
+  catch { return []; }
+}
+function saveRecent(r) { localStorage.setItem("mdview.recent", JSON.stringify(r.slice(0, MAX_RECENT))); renderRecent(); }
+function addRecent(uri, name) {
+  if (!isNative && uri.startsWith("web:")) return;
+  const r = recentList().filter((x) => x.uri !== uri);
+  r.unshift({ uri, name, t: Date.now() });
+  const dropped = r.slice(MAX_RECENT);
+  saveRecent(r);
+  for (const d of dropped) MdFile.release({ uri: d.uri }).catch(() => {});
+}
+function removeRecent(uri) {
+  saveRecent(recentList().filter((x) => x.uri !== uri));
+  MdFile.release({ uri }).catch(() => {});
+}
+function renderRecent() {
+  const r = recentList();
+  for (const list of [el.recent, el.wrecent]) {
+    list.innerHTML = "";
+    for (const it of r) {
+      const li = document.createElement("li");
+      const b = document.createElement("button");
+      b.className = "recent-item";
+      b.innerHTML = `${ICONS.file}<span class="rname"></span><span class="rtime"></span>`;
+      b.querySelector(".rname").textContent = it.name;
+      b.querySelector(".rtime").textContent = ago(it.t);
+      b.onclick = () => { closeDrawer(); openRecent(it); };
+      const x = document.createElement("button");
+      x.className = "recent-x"; x.innerHTML = ICONS.close; x.setAttribute("aria-label", "Remove from recent");
+      x.onclick = (e) => { e.stopPropagation(); removeRecent(it.uri); };
+      li.append(b, x);
+      list.appendChild(li);
+    }
+    list.parentElement.classList.toggle("empty", r.length === 0);
+  }
+}
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  if (s < 86400 * 30) return Math.floor(s / 86400) + " d ago";
+  return new Date(t).toLocaleDateString();
+}
+function saveDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    const key = "draft:" + (doc.uri || "new");
+    try {
+      if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.saved.length, t: Date.now() }));
+      else localStorage.removeItem(key);
+    } catch { /* storage full: drafts are best effort */ }
+  }, 800);
+}
+function readDraft(key) {
+  try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
+}
+async function offerDraft() {
+  const key = "draft:" + doc.uri;
+  const d = readDraft(key);
+  if (!d || typeof d.text !== "string" || d.text === doc.saved) { localStorage.removeItem(key); return; }
+  const ok = await ask("Unsaved changes", `You have changes to ${doc.name} from ${ago(d.t)} that were never saved.`,
+    ["Discard", "Restore"]);
+  if (ok === 1) { el.editor.value = d.text; renderedText = null; updateTitle(); if (doc.mode !== "edit") render(); }
+  else localStorage.removeItem(key);
+}
+
+// ---------- opening and saving ----------
+async function confirmLeave() {
+  if (!isDirty()) return true;
+  const c = await ask("Save changes?", `${doc.name} has unsaved changes.`, ["Cancel", "Discard", "Save"]);
+  if (c === 2) return await save();
+  if (c === 1) { if (doc.uri) localStorage.removeItem("draft:" + doc.uri); return true; }
+  return false;
+}
+async function openPicker() {
+  if (!(await confirmLeave())) return;
+  try {
+    const f = await MdFile.pick();
+    if (f && f.uri) showDoc(f);
+  } catch (e) {
+    if (!/cancel/i.test(String(e && e.message))) toast("Could not open the file: " + msg(e));
+  }
+}
+async function openRecent(it) {
+  if (doc.open && doc.uri === it.uri) return;
+  if (!(await confirmLeave())) return;
+  try {
+    showDoc(await MdFile.read({ uri: it.uri }));
+  } catch (e) {
+    const c = await ask("Can't open " + it.name, "It may have been moved or deleted, or access was taken away. " + msg(e),
+      ["Keep in list", "Remove"]);
+    if (c === 1) removeRecent(it.uri);
+  }
+}
+async function newDoc() {
+  if (!(await confirmLeave())) return;
+  showDoc({ uri: null, name: "untitled.md", text: "" }, { mode: "edit" });
+  const d = readDraft("draft:new");
+  if (d && d.text) {
+    const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
+    if (c === 1) { el.editor.value = d.text; updateTitle(); } else localStorage.removeItem("draft:new");
+  }
+  el.editor.focus();
+}
+async function save() {
+  if (!doc.open) return false;
+  const t = text();
+  if (doc.uri && doc.writable !== false) {
+    try {
+      await MdFile.write({ uri: doc.uri, text: t });
+      doc.saved = t; doc.writable = true;
+      localStorage.removeItem("draft:" + doc.uri);
+      updateTitle(); toast("Saved");
+      return true;
+    } catch (e) {
+      const c = await ask("Can't save here", `${doc.name} can't be changed in place (${msg(e)}). Save a copy instead?`, ["Cancel", "Save a copy"]);
+      if (c !== 1) return false;
+    }
+  }
+  return await saveAs();
+}
+async function saveAs() {
+  const t = text();
+  const old = doc.uri || "new";
+  try {
+    const f = await MdFile.saveAs({ name: doc.name || "untitled.md", text: t });
+    if (!f || !f.uri) return false;
+    localStorage.removeItem("draft:" + old);
+    doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
+    addRecent(doc.uri, doc.name);
+    updateTitle(); toast("Saved as " + doc.name);
+    return true;
+  } catch (e) {
+    if (!/cancel/i.test(String(e && e.message))) toast("Could not save: " + msg(e));
+    return false;
+  }
+}
+function msg(e) { return (e && (e.message || e.errorMessage)) || String(e); }
+
+// ---------- find and replace ----------
+const findState = { open: false, q: "", marks: [], cur: -1, matches: [], regex: false, caseSensitive: false };
+
+function openFind(replace) {
+  if (!doc.open) return;
+  findState.open = true;
+  el.findbar.hidden = false;
+  el.frow.hidden = !(replace && doc.mode === "edit");
+  document.body.classList.add("finding");
+  const sel = doc.mode === "edit" ? text().slice(el.editor.selectionStart, el.editor.selectionEnd) : String(getSelection());
+  if (sel && !sel.includes("\n") && sel.length < 200) el.fq.value = sel;
+  el.fq.focus(); el.fq.select();
+  runFind(true);
+}
+function closeFind() {
+  findState.open = false;
+  el.findbar.hidden = true;
+  document.body.classList.remove("finding");
+  clearMarks();
+  findState.matches = []; findState.cur = -1;
+}
+function clearMarks() {
+  const parents = new Set();
+  for (const m of el.article.querySelectorAll("mark.mdfind")) {
+    const p = m.parentNode;
+    while (m.firstChild) p.insertBefore(m.firstChild, m);
+    p.removeChild(m); parents.add(p);
+  }
+  for (const p of parents) p.normalize();
+  findState.marks = [];
+}
+function findInPreview() {
+  clearMarks();
+  const q = findState.q;
+  if (!q) return { n: 0 };
+  // Search the text of the whole article as one string, so matches may cross inline tags.
+  const walker = document.createTreeWalker(el.article, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  const nodes = [], starts = []; let all = "", n;
+  while ((n = walker.nextNode())) {
+    if (n.nodeType === 1) {
+      if (n.classList && n.classList.contains("btn-copy")) continue;
+      if (/^(P|DIV|LI|TR|TD|TH|H[1-6]|PRE|BLOCKQUOTE|BR|HR|TABLE|UL|OL)$/.test(n.tagName) && all && !all.endsWith("\n")) all += "\n";
+      continue;
+    }
+    nodes.push(n); starts.push(all.length); all += n.nodeValue;
+  }
+  const r = findAll(all, q, { regex: findState.regex, caseSensitive: findState.caseSensitive, limit: 2000 });
+  if (r.error) return { n: 0, error: r.error };
+  const pieces = []; let k = 0;
+  r.matches.forEach(([a, b], s) => {
+    while (k + 1 < nodes.length && starts[k + 1] <= a) k++;
+    for (let i = k; i < nodes.length && starts[i] < b; i++) {
+      const f = Math.max(a, starts[i]) - starts[i], t = Math.min(b, starts[i] + nodes[i].nodeValue.length) - starts[i];
+      if (t > f) pieces.push([s, i, f, t]);
+    }
+  });
+  const marks = r.matches.map(() => []);
+  for (let p = pieces.length - 1; p >= 0; p--) {
+    const [s, i, f, t] = pieces[p];
+    const mid = nodes[i].splitText(f); mid.splitText(t - f);
+    const mk = document.createElement("mark"); mk.className = "mdfind";
+    mid.parentNode.replaceChild(mk, mid); mk.appendChild(mid);
+    marks[s].unshift(mk);
+  }
+  findState.marks = marks.filter((x) => x.length);
+  return { n: findState.marks.length, more: r.more };
+}
+function runFind(fromStart) {
+  findState.q = el.fq.value;
+  let res;
+  if (doc.mode === "view") {
+    res = findInPreview();
+  } else {
+    const r = findAll(text(), findState.q, { regex: findState.regex, caseSensitive: findState.caseSensitive });
+    findState.matches = r.matches;
+    res = { n: r.matches.length, more: r.more, error: r.error };
+  }
+  if (res.error) { el.fcount.textContent = res.error; el.fcount.classList.add("err"); return; }
+  el.fcount.classList.remove("err");
+  if (!res.n) { findState.cur = -1; el.fcount.textContent = findState.q ? "No results" : ""; return; }
+  let c = 0;
+  if (doc.mode === "view") {
+    const top = el.preview.getBoundingClientRect().top;
+    const i = findState.marks.findIndex((m) => m[0].getBoundingClientRect().top >= top);
+    c = i >= 0 && fromStart ? i : 0;
+  } else {
+    const pos = el.editor.selectionStart;
+    const i = findState.matches.findIndex(([a]) => a >= pos);
+    c = i >= 0 ? i : 0;
+  }
+  goFind(c, res.more);
+}
+function goFind(i, more) {
+  const n = doc.mode === "view" ? findState.marks.length : findState.matches.length;
+  if (!n) return;
+  findState.cur = ((i % n) + n) % n;
+  el.fcount.textContent = `${findState.cur + 1} of ${n}${more ? "+" : ""}`;
+  if (doc.mode === "view") {
+    for (const m of el.article.querySelectorAll("mark.cur")) m.classList.remove("cur");
+    const ms = findState.marks[findState.cur];
+    for (const m of ms) m.classList.add("cur");
+    const r = ms[0].getBoundingClientRect(), box = el.preview.getBoundingClientRect();
+    if (r.top < box.top + 40 || r.bottom > box.bottom - 40) el.preview.scrollTop += r.top - box.top - box.height / 3;
+  } else {
+    const [a, b] = findState.matches[findState.cur];
+    el.editor.setSelectionRange(a, b);
+    const line = text().slice(0, a).split("\n").length - 1;
+    scrollEditorToLine(Math.max(0, line - 3), false);
+  }
+}
+function replaceOne() {
+  if (doc.mode !== "edit" || findState.cur < 0) return;
+  const [a, b] = findState.matches[findState.cur];
+  const rep = expandReplacement(text().slice(a, b));
+  el.editor.focus();
+  el.editor.setSelectionRange(a, b);
+  insertText(rep);
+  el.editor.setSelectionRange(a + rep.length, a + rep.length);
+  runFind(false);
+}
+function replaceAll() {
+  if (doc.mode !== "edit" || !findState.matches.length) return;
+  const t = text();
+  let out = "", last = 0;
+  for (const [a, b] of findState.matches) { out += t.slice(last, a) + expandReplacement(t.slice(a, b)); last = b; }
+  out += t.slice(last);
+  const n = findState.matches.length, top = el.editor.scrollTop, caret = el.editor.selectionStart;
+  el.editor.focus();
+  el.editor.select();
+  insertText(out);   // one undo step
+  el.editor.setSelectionRange(Math.min(caret, out.length), Math.min(caret, out.length));
+  el.editor.scrollTop = top;
+  runFind(false);
+  toast(`Replaced ${n}`);
+}
+function expandReplacement(matched) {
+  const rep = el.fr.value;
+  if (!findState.regex) return rep;
+  const r = findAll(matched, findState.q, { regex: true, caseSensitive: findState.caseSensitive });
+  return r.re ? matched.replace(new RegExp(r.re.source, r.re.flags.replace("g", "")), rep) : rep;
+}
+
+// ---------- editor helpers ----------
+function insertText(s) {
+  // execCommand keeps the textarea's own undo history; fall back to setRangeText.
+  if (!document.execCommand("insertText", false, s)) {
+    el.editor.setRangeText(s, el.editor.selectionStart, el.editor.selectionEnd, "end");
+    el.editor.dispatchEvent(new Event("input"));
+  }
+}
+function wrapSel(before, after = before, placeholder = "") {
+  const e = el.editor, a = e.selectionStart, b = e.selectionEnd;
+  const sel = text().slice(a, b) || placeholder;
+  e.focus();
+  insertText(before + sel + after);
+  e.setSelectionRange(a + before.length, a + before.length + sel.length);
+}
+function prefixLines(prefix) {
+  const e = el.editor, t = text();
+  const a = t.lastIndexOf("\n", e.selectionStart - 1) + 1;
+  let b = t.indexOf("\n", e.selectionEnd); if (b < 0) b = t.length;
+  const lines = t.slice(a, b).split("\n");
+  const all = lines.every((l) => l.startsWith(prefix));
+  const out = lines.map((l) => all ? l.slice(prefix.length) : prefix + l).join("\n");
+  e.focus(); e.setSelectionRange(a, b); insertText(out);
+  e.setSelectionRange(a, a + out.length);
+}
+const FORMAT = {
+  h: () => {},
+  bold: () => wrapSel("**", "**", "bold"),
+  italic: () => wrapSel("*", "*", "italic"),
+  code: () => text().slice(el.editor.selectionStart, el.editor.selectionEnd).includes("\n")
+    ? wrapSel("```\n", "\n```", "code") : wrapSel("`", "`", "code"),
+  ul: () => prefixLines("- "),
+  ol: () => prefixLines("1. "),
+  task: () => prefixLines("- [ ] "),
+  quote: () => prefixLines("> "),
+  link: () => {
+    const e = el.editor, a = e.selectionStart, sel = text().slice(a, e.selectionEnd) || "text";
+    e.focus(); insertText(`[${sel}](url)`);
+    e.setSelectionRange(a + sel.length + 3, a + sel.length + 6);
+  },
+  undo: () => { el.editor.focus(); document.execCommand("undo"); },
+  redo: () => { el.editor.focus(); document.execCommand("redo"); },
+  tab: () => { el.editor.focus(); insertText("    "); },
+};
+FORMAT.h = () => {
+  const e = el.editor, t = text();
+  const a = t.lastIndexOf("\n", e.selectionStart - 1) + 1;
+  let b = t.indexOf("\n", a); if (b < 0) b = t.length;
+  const line = t.slice(a, b), m = line.match(/^(#{1,6}) /);
+  const next = !m ? "# " + line : m[1].length >= 6 ? line.slice(7) : "#" + line;
+  e.focus(); e.setSelectionRange(a, b); insertText(next);
+};
+// Enter continues lists and quotes (an empty item ends the list).
+function onEditorKey(ev) {
+  if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing) return;
+  const e = el.editor, t = text(), pos = e.selectionStart;
+  if (pos !== e.selectionEnd) return;
+  const a = t.lastIndexOf("\n", pos - 1) + 1;
+  const line = t.slice(a, pos);
+  const m = line.match(/^(\s*)([-*+] \[[ xX]\] |[-*+] |(\d+)([.)]) |> )/);
+  if (!m) return;
+  ev.preventDefault();
+  if (line.trim() === m[2].trim()) { e.setSelectionRange(a, pos); insertText(""); insertText("\n"); return; }
+  let mark = m[2];
+  if (m[3]) mark = `${+m[3] + 1}${m[4]} `;
+  else if (/\[[ xX]\]/.test(mark)) mark = mark.replace(/\[[xX]\]/, "[ ]");
+  insertText("\n" + m[1] + mark);
+}
+
+// ---------- update check ----------
+let latest = null;
+async function checkUpdates(manual) {
+  try {
+    const r = await fetch(LATEST, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
+    if (!r.ok) throw new Error("GitHub answered " + r.status);
+    const rel = parseRelease(await r.json());
+    if (rel && newer(rel.version, VERSION)) {
+      latest = rel;
+      el.update.hidden = false;
+      el.update.querySelector("span").textContent = rel.version;
+      if (manual) showUpdate();
+    } else if (manual) {
+      toast(`mdview ${VERSION} is the latest version`);
+    }
+    localStorage.setItem("mdview.lastCheck", String(Date.now()));
+  } catch (e) {
+    if (manual) toast("Could not check for updates: " + msg(e));
+  }
+}
+async function showUpdate() {
+  if (!latest) return;
+  const notes = latest.notes ? latest.notes.slice(0, 1500) : "";
+  const c = await ask(`mdview ${latest.version} is available`, `You have ${VERSION}.` + (notes ? "\n\n" + notes : ""),
+    latest.download ? ["Later", "Release page", "Download"] : ["Later", "Release page"], { pre: true });
+  if (c === 2) MdFile.openUrl({ url: latest.download });
+  else if (c === 1) MdFile.openUrl({ url: latest.page });
+}
+function maybeCheck() {
+  if (!settings.checkUpdates) return;
+  const last = +localStorage.getItem("mdview.lastCheck") || 0;
+  if (Date.now() - last > UPDATE_EVERY || latest) checkUpdates(false);
+}
+
+// ---------- drawer, dialogs, toast ----------
+function openDrawer() { renderRecent(); syncSettingsUi(); el.drawer.classList.add("open"); el.scrim.hidden = false; }
+function closeDrawer() { el.drawer.classList.remove("open"); el.scrim.hidden = true; }
+function syncSettingsUi() {
+  for (const b of document.querySelectorAll("[data-theme-set]")) b.classList.toggle("on", b.dataset.themeSet === settings.theme);
+  $("#s-size").textContent = settings.textSize + "%";
+  $("#s-esize").textContent = settings.editorSize + "px";
+  $("#s-wrap").checked = settings.wrap;
+  $("#s-openedit").checked = settings.openInEdit;
+  $("#s-updates").checked = settings.checkUpdates;
+}
+
+let dialogResolve = null;
+function ask(title, body, buttons, { pre = false } = {}) {
+  if (dialogResolve) dialogResolve(-1);
+  return new Promise((resolve) => {
+    dialogResolve = resolve;
+    const box = el.dialog.querySelector(".dbox");
+    box.querySelector("h2").textContent = title;
+    const p = box.querySelector(".dbody");
+    p.textContent = body; p.classList.toggle("pre", pre);
+    const row = box.querySelector(".dbuttons");
+    row.innerHTML = "";
+    buttons.forEach((label, i) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      if (i === buttons.length - 1) b.className = "primary";
+      b.onclick = () => finishDialog(i);
+      row.appendChild(b);
+    });
+    el.dialog.hidden = false;
+    row.lastChild.focus();
+  });
+}
+function finishDialog(i) {
+  el.dialog.hidden = true;
+  const r = dialogResolve; dialogResolve = null;
+  if (r) r(i);
+}
+let toastTimer = 0;
+function toast(s) {
+  el.toast.textContent = s;
+  el.toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.toast.classList.remove("show"), 2600);
+}
+function about() {
+  ask("mdview " + VERSION, "Markdown viewer and editor.\nAlso on Linux, Windows and macOS.\n\nMIT license. " + REPO,
+    ["Close", "Report an issue", "Website"], { pre: true }).then((c) => {
+    if (c === 2) MdFile.openUrl({ url: REPO });
+    else if (c === 1) MdFile.openUrl({ url: REPO + "/issues" });
+  });
+}
+
+// ---------- back button ----------
+async function onBack() {
+  if (!el.dialog.hidden) return finishDialog(-1);
+  if (el.drawer.classList.contains("open")) return closeDrawer();
+  if (findState.open) return closeFind();
+  if (doc.open && doc.mode === "edit" && doc.uri) return setMode("view");
+  if (doc.open) { if (await confirmLeave()) closeDoc(); return; }
+  App.minimizeApp();
+}
+
+// ---------- icons ----------
+const svg = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+const ICONS = {
+  edit: svg("M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"),
+  eye: svg("M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"),
+  file: svg("M14 3H6v18h12V7l-4-4zm0 0v4h4M9 13h6M9 17h6"),
+  close: svg("M6 6l12 12M18 6L6 18"),
+};
+
+// ---------- wiring ----------
+function wire() {
+  $("#b-menu").onclick = openDrawer;
+  el.scrim.onclick = closeDrawer;
+  el.mode.onclick = () => setMode(doc.mode === "edit" ? "view" : "edit");
+  el.save.onclick = () => save();
+  el.find.onclick = () => (findState.open ? closeFind() : openFind(false));
+  el.update.onclick = showUpdate;
+  for (const id of ["#w-open", "#d-open"]) $(id).onclick = () => { closeDrawer(); openPicker(); };
+  for (const id of ["#w-new", "#d-new"]) $(id).onclick = () => { closeDrawer(); newDoc(); };
+  $("#d-saveas").onclick = () => { closeDrawer(); if (doc.open) saveAs(); };
+  $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
+  $("#d-replace").onclick = () => { closeDrawer(); if (doc.open) { if (doc.mode !== "edit") setMode("edit"); openFind(true); } };
+  $("#d-updates").onclick = () => { closeDrawer(); checkUpdates(true); };
+  $("#d-about").onclick = () => { closeDrawer(); about(); };
+  for (const b of document.querySelectorAll("[data-theme-set]")) b.onclick = () => { setSetting("theme", b.dataset.themeSet); syncSettingsUi(); };
+  $("#s-size-dn").onclick = () => { setSetting("textSize", Math.max(60, settings.textSize - 10)); syncSettingsUi(); };
+  $("#s-size-up").onclick = () => { setSetting("textSize", Math.min(200, settings.textSize + 10)); syncSettingsUi(); };
+  $("#s-esize-dn").onclick = () => { setSetting("editorSize", Math.max(10, settings.editorSize - 1)); syncSettingsUi(); };
+  $("#s-esize-up").onclick = () => { setSetting("editorSize", Math.min(28, settings.editorSize + 1)); syncSettingsUi(); };
+  $("#s-wrap").onchange = (e) => setSetting("wrap", e.target.checked);
+  $("#s-openedit").onchange = (e) => setSetting("openInEdit", e.target.checked);
+  $("#s-updates").onchange = (e) => { setSetting("checkUpdates", e.target.checked); if (e.target.checked) checkUpdates(false); };
+
+  el.editor.addEventListener("input", () => {
+    updateTitle(); saveDraft();
+    if (document.body.dataset.mode === "split") scheduleRender();
+    if (findState.open && findState.q) { const r = findAll(text(), findState.q, findState); findState.matches = r.matches; el.fcount.textContent = r.matches.length ? `${r.matches.length} found` : "No results"; findState.cur = -1; }
+  });
+  el.editor.addEventListener("keydown", onEditorKey);
+  el.editor.addEventListener("scroll", () => {
+    if (document.body.dataset.mode !== "split") return;
+    const e = el.editor, ratio = e.scrollTop / Math.max(1, e.scrollHeight - e.clientHeight);
+    const line = Math.round(ratio * (text().split("\n").length - 1));
+    scrollPreviewToLine(line);
+  });
+  for (const b of el.fmt.querySelectorAll("[data-fmt]")) {
+    b.addEventListener("mousedown", (e) => e.preventDefault());   // keep the keyboard and selection
+    b.onclick = () => FORMAT[b.dataset.fmt]();
+  }
+
+  el.fq.addEventListener("input", () => runFind(true));
+  el.fq.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); goFind(findState.cur + (e.shiftKey ? -1 : 1)); } });
+  $("#f-next").onclick = () => goFind(findState.cur + 1);
+  $("#f-prev").onclick = () => goFind(findState.cur - 1);
+  $("#f-close").onclick = closeFind;
+  $("#f-case").onclick = (e) => { findState.caseSensitive = !findState.caseSensitive; e.currentTarget.classList.toggle("on", findState.caseSensitive); runFind(true); };
+  $("#f-regex").onclick = (e) => { findState.regex = !findState.regex; e.currentTarget.classList.toggle("on", findState.regex); runFind(true); };
+  $("#f-one").onclick = replaceOne;
+  $("#f-all").onclick = replaceAll;
+
+  // Links in the preview: #anchors scroll, web links open in the browser, others can't be followed.
+  el.article.addEventListener("click", (e) => {
+    const copy = e.target.closest(".btn-copy");
+    if (copy) {
+      const code = copy.parentNode.querySelector("pre code") || copy.parentNode.querySelector("pre");
+      navigator.clipboard.writeText(code.textContent.replace(/\n$/, "")).then(() => {
+        copy.classList.add("done"); setTimeout(() => copy.classList.remove("done"), 1500);
+      }, () => toast("Could not copy"));
+      return;
+    }
+    const a = e.target.closest("a"); if (!a) return;
+    const h = a.getAttribute("href") || "";
+    e.preventDefault();
+    if (h.startsWith("#")) {
+      const t = document.getElementById(decodeURIComponent(h.slice(1)));
+      if (t) el.preview.scrollTop = t.offsetTop - 8;
+    } else if (/^(https?|mailto|tel):/i.test(h)) {
+      MdFile.openUrl({ url: h });
+    } else if (h) {
+      toast("Links to other files can't be followed on Android yet. Open the file with ☰ → Open.");
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (doc.open) setMode(doc.mode, { keepPlace: false });
+  });
+  // Keep the editor above the on-screen keyboard (edge-to-edge apps don't resize the page by themselves).
+  if (window.visualViewport) {
+    const fit = () => document.documentElement.style.setProperty("--vvh", window.visualViewport.height + "px");
+    window.visualViewport.addEventListener("resize", fit); fit();
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) maybeCheck(); });
+  window.addEventListener("beforeunload", (e) => { if (isDirty()) { saveDraft(); e.preventDefault(); } });
+
+  if (isNative) {
+    App.addListener("backButton", onBack);
+    App.addListener("pause", () => { if (isDirty()) saveDraft(); });
+    MdFile.addListener("fileOpened", async (f) => {
+      if (f && (typeof f.text === "string" || f.error) && await confirmLeave()) openIncoming(f);
+    });
+  }
+}
+
+// A file from "Open with" / "Share" (text shared without a file opens as a new, unsaved document).
+function openIncoming(f) {
+  if (!f) return;
+  if (f.error) toast("Could not open the file: " + f.error);
+  else if (typeof f.text === "string") showDoc(f, f.uri ? {} : { mode: f.text ? "view" : "edit" });
+}
+
+async function start() {
+  el.mode.innerHTML = ICONS.edit;
+  applySettings();
+  wire();
+  renderRecent();
+  updateTitle();
+  $("#about-ver").textContent = VERSION;
+  try {
+    openIncoming(await MdFile.launchFile());
+  } catch (e) { toast("Could not open the file: " + msg(e)); }
+  setTimeout(maybeCheck, 3000);
+  setInterval(() => { if (!document.hidden) maybeCheck(); }, UPDATE_EVERY);
+}
+
+// Test hooks (used by test/ui.html in a desktop browser).
+window.mdviewTest = { showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings };
+start();
