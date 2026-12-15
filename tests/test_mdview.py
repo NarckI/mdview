@@ -702,10 +702,10 @@ class CommandLine(unittest.TestCase):
         self.assertIn("unknown option --bogus", r.stderr)
 
     def test_bad_options(self):
-        self.assertEqual(M.bad_options(["a.md", "--qt", "--smoke-test", "-psn_0_123", "-", "--nope"]), ["--nope"])
+        self.assertEqual(M.bad_options(["a.md", "--qt", "--smoke-test", "--edit", "-e", "-psn_0_123", "-", "--nope"]), ["--nope"])
 
     def test_usage_lists_every_option(self):
-        for opt in ("--version", "--qt", "--convert", "--set-repo", "--unset-repo", "--smoke-test"):
+        for opt in ("--version", "--qt", "--edit", "--convert", "--set-repo", "--unset-repo", "--smoke-test"):
             self.assertIn(opt, M.USAGE)
 
 

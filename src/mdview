@@ -458,7 +458,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.19.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.20.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -5386,6 +5386,8 @@ def run(argv):
         w.new_blank()
     if not w.docs:
         return
+    if os.environ.pop("MDVIEW_START_EDIT", "") == "1":
+        w.set_editing(True)
     try:   # after an in-app update: go back to the tab that was open
         idx = int(os.environ.pop("MDVIEW_ACTIVE", ""))
         if 0 <= idx < len(w.docs):
@@ -7710,6 +7712,8 @@ def run_qt(argv):
             w.new_blank()
     for p in getattr(app, "pending", []):
         w.open_path(p)
+    if os.environ.pop("MDVIEW_START_EDIT", "") == "1" and w.docs:
+        w.set_editing(True)
     w.refresh_palette()
     if smoke:
         smoke_test(w)
@@ -7729,6 +7733,7 @@ Options:
   -h, --help                 show this help and exit
   -V, --version              show the version and exit
   --qt                       use the Qt window instead of GTK (Linux; same as MDVIEW_UI=qt)
+  -e, --edit                 open the files with the editor shown (live preview)
   -c, --convert IN [-o OUT] [-f]
                              convert IN (.docx or .odt) to Markdown without opening a window;
                              -o FILE chooses the output (-o - prints to stdout), -f overwrites
@@ -7745,7 +7750,7 @@ Environment:
 Settings are kept in %s.
 """
 
-WINDOW_OPTIONS = ("--qt", "--smoke-test")
+WINDOW_OPTIONS = ("--qt", "--smoke-test", "--edit", "-e")
 
 
 def bad_options(args):
@@ -7778,6 +7783,9 @@ def main():
     if bad:
         sys.stderr.write(f"mdview: unknown option {bad[0]}\nTry 'mdview --help' for the list of options.\n")
         sys.exit(2)
+    if any(a in ("--edit", "-e") for a in argv[1:]):
+        argv = [argv[0]] + [a for a in argv[1:] if a not in ("--edit", "-e")]
+        os.environ["MDVIEW_START_EDIT"] = "1"   # read (and cleared) by run() / run_qt()
     ui = os.environ.get("MDVIEW_UI", "")
     if "--qt" in argv[1:]:
         argv.remove("--qt")

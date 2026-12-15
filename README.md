@@ -118,6 +118,7 @@ On Windows or macOS (or for the Qt version on Linux):
 pip install PySide6 markdown pygments
 python3 src/mdview path/to/file.md            # Windows/macOS use Qt automatically
 python3 src/mdview --qt path/to/file.md       # force the Qt version on Linux (or MDVIEW_UI=qt)
+python3 src/mdview --edit path/to/file.md     # open with the editor shown (e.g. EDITOR="mdview --edit")
 ```
 
 On macOS the Qt version uses Cmd for the shortcuts below. Ctrl+Tab stays Ctrl+Tab, Back/Forward are Cmd+[ / Cmd+],
