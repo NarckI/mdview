@@ -2,11 +2,16 @@
 (tests/gui_test.py drives the real window and needs a display; see its docstring)."""
 import importlib.machinery
 import importlib.util
+import io
 import os
 import random
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -855,7 +860,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(M.bad_options(["a.md", "--qt", "--smoke-test", "--edit", "-e", "-psn_0_123", "-", "--nope"]), ["--nope"])
 
     def test_usage_lists_every_option(self):
-        for opt in ("--version", "--qt", "--edit", "--convert", "--set-repo", "--unset-repo", "--smoke-test"):
+        for opt in ("--version", "--qt", "--edit", "--convert", "--export-docx", "--set-repo", "--unset-repo", "--smoke-test"):
             self.assertIn(opt, M.USAGE)
 
 
@@ -925,6 +930,138 @@ class SelfUpdate(unittest.TestCase):
             self.assertEqual(M.take_reopen(p), ([], 0))   # too old
         finally:
             M.time.time = real
+
+
+class ExportDocx(unittest.TestCase):
+    office = shutil.which("soffice") or shutil.which("libreoffice")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def export(self, text):
+        data = M.export_docx(text, "A & B\x07", self.folder)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.parts = {name: archive.read(name) for name in archive.namelist()}
+        for name, content in self.parts.items():
+            if name.endswith((".xml", ".rels")):
+                ET.fromstring(content)
+        self.rels = ET.fromstring(self.parts["word/_rels/document.xml.rels"])
+        return ET.fromstring(self.parts["word/document.xml"])
+
+    def test_package(self):
+        doc = self.export("# Main\n\n###### Sub\n\nA\x01B & C")
+        self.assertTrue({"[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml",
+                         "word/numbering.xml", "word/_rels/document.xml.rels", "docProps/core.xml"} <= self.parts.keys())
+        self.assertEqual("".join(ET.fromstring(self.parts["docProps/core.xml"]).itertext()), "A & B")
+        self.assertIn("AB & C", "".join(doc.itertext()))
+        self.assertEqual([p.get(M.W+"val") for p in doc.iter(M.W+"pStyle")], ["Heading1", "Heading6", "Normal"])
+        styles = ET.fromstring(self.parts["word/styles.xml"])
+        self.assertEqual([p.get(M.W+"val") for p in styles.iter(M.W+"outlineLvl")], list("012345"))
+
+    def test_lists(self):
+        doc = self.export("3. third\n    - nested\n        1. deeper\n\nBreak\n\n1. first\n\n- [x] done\n- [ ] left")
+        self.assertEqual([p.get(M.W+"val") for p in doc.iter(M.W+"ilvl")], list("012000"))
+        ids = [p.get(M.W+"val") for p in doc.iter(M.W+"numId")]
+        self.assertNotEqual(ids[0], ids[3])
+        nums = ET.fromstring(self.parts["word/numbering.xml"])
+        self.assertEqual([p.get(M.W+"val") for p in nums.iter(M.W+"startOverride")], ["3", "1", "1"])
+        self.assertIn("☑ done☐ left", "".join(doc.itertext()))
+
+    def test_table_and_code(self):
+        doc = self.export("| A | B |\n|:---|---:|\n|1|2|\n\n```\n  <code>\n```")
+        self.assertEqual(["".join(c.itertext()) for c in doc.iter(M.W+"tc")], ["A", "B", "1", "2"])
+        self.assertEqual([p.get(M.W+"val") for p in doc.iter(M.W+"jc")], ["left", "right"]*2)
+        self.assertEqual(len(list(doc.iter(M.W+"tblHeader"))), 1)
+        self.assertIn("  <code>", [t.text for t in doc.iter(M.W+"t")])
+
+    def test_links(self):
+        doc = self.export('[jump](#a-title) [site](https://example.org/?a=1&b=2) [bad](javascript:bad) '
+                          '[local](a.md)\n\n# A title\n\n<script>hidden</script>')
+        links = list(doc.iter(M.W+"hyperlink"))
+        self.assertEqual(len(links), 2)
+        self.assertEqual(links[0].get(M.W+"anchor"), next(doc.iter(M.W+"bookmarkStart")).get(M.W+"name"))
+        self.assertEqual([(r.get("Id"), r.get("Target")) for r in self.rels if r.get("TargetMode") == "External"],
+                         [(links[1].get(M.R+"id"), "https://example.org/?a=1&b=2")])
+        self.assertNotIn("hidden", "".join(doc.itertext()))
+        self.assertIn("bad local", "".join(doc.itertext()))
+
+    def test_images(self):
+        png = M.base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        (self.folder/"pic.png").write_bytes(png)
+        doc = self.export("![A & B](pic.png) ![missing](none.png)")
+        rel = next(r for r in self.rels if r.get("Type").endswith("/image"))
+        self.assertEqual(self.parts["word/" + rel.get("Target")], png)
+        self.assertEqual(next(doc.iter(M.A+"blip")).get(M.R+"embed"), rel.get("Id"))
+        self.assertEqual(next(doc.iter(M.WP+"docPr")).get("descr"), "A & B")
+        self.assertIn(b'image/png', self.parts["[Content_Types].xml"])
+        self.assertIn("[missing]", "".join(doc.itertext()))
+        with mock.patch.object(os.path, "isfile", side_effect=AssertionError):
+            for src in ("//server/pic", r"\\server\pic", "%5C%5Cserver/pic", "file:///pic", "https://example.org/pic"):
+                self.assertIsNone(M.word_image(self.folder, src))
+
+    def test_front_matter_and_raw_html(self):
+        doc = self.export("---\ntitle: Example\n---\n\n<pre>ok<script>bad</script></pre>\n\n"
+                          "<style>bad</style>\n\n<iframe>bad</iframe>\n\n<custom>visible</custom>")
+        cells = list(doc.iter(M.W+"tc"))
+        self.assertEqual(["".join(cell.itertext()) for cell in cells], ["title", "Example"])
+        self.assertIsNone(cells[1].find(".//"+M.W+"b"))
+        self.assertNotIn("bad", "".join(doc.itertext()))
+        self.assertIn("visible", "".join(doc.itertext()))
+
+    def test_paper(self):
+        for name in ("en_US", "fr_CA", "es_MX", "en_PH", "en_US.UTF-8", "English_United States",
+                     "English_Philippines", "Spanish_Mexico"):
+            self.assertTrue(M.letter_paper(name), name)
+        for name in ("en_GB", "English_United Kingdom", "de_DE", ""):
+            self.assertFalse(M.letter_paper(name), name)
+
+    def test_notes_alert_math(self):
+        doc = self.export("> [!NOTE]\n> Here\n\n$x^2$[^a]\n\n[^a]: details\n\n```mermaid\ngraph LR\n```")
+        for part in ("Note", "Here", "x^2", "Notes", "details", "Mermaid diagram", "graph LR"):
+            self.assertIn(part, "".join(doc.itertext()))
+        self.assertIn("Quote", [p.get(M.W+"val") for p in doc.iter(M.W+"pStyle")])
+
+    def test_cached_and_cli(self):
+        src = self.folder/"test.md"
+        src.write_text("original")
+        doc = mock.Mock(path=str(src), load_failed=False, ready=False, text_cache="cached")
+        doc.title.return_value = "test"
+        win = mock.Mock()
+        dest = M.docx_name(doc)
+        M.write_docx_export(win, doc, dest)
+        with zipfile.ZipFile(dest) as z:
+            self.assertIn(b"cached", z.read("word/document.xml"))
+        M.write_docx_export(win, doc, src)
+        win.message.assert_called_once()
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(M.export_docx_cli([str(src)]), 1)
+            self.assertEqual(M.export_docx_cli([str(src), "-o", str(src), "--force"]), 1)
+        self.assertEqual(src.read_text(), "original")
+        self.assertEqual(M.export_docx_cli([str(src), "--force"]), 0)
+        with zipfile.ZipFile(dest) as z:
+            self.assertIn(b"original", z.read("word/document.xml"))
+
+    def test_large(self):
+        text = ("Hello world "*40 + "\n\n") * 4400
+        start = time.monotonic()
+        data = M.export_docx(text, "Big", self.folder)
+        self.assertLess(time.monotonic() - start, 12)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(z.read("word/document.xml").count(b"Hello world"), 4400*40)
+
+    @unittest.skipUnless(office, "LibreOffice unavailable")
+    def test_libreoffice(self):
+        src = self.folder/"sample.docx"
+        src.write_bytes(M.export_docx("# First heading\n\n1. item\n\n## Second heading", "Test", self.folder))
+        profile = (self.folder/"profile").as_uri()
+        result = subprocess.run([self.office, "-env:UserInstallation=" + profile, "--headless", "--convert-to",
+                                 "txt", "--outdir", str(self.folder), str(src)], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        txt = src.with_suffix(".txt").read_bytes()
+        self.assertIn(b"First heading", txt)
+        self.assertIn(b"Second heading", txt)
 
 
 class AlertsAndExport(unittest.TestCase):

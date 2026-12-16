@@ -266,7 +266,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 12 and {"export", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+    check(len(w.menu.get_children()) == 13 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -449,6 +449,14 @@ def doc_files_test(w):
         page = f.read()
     check(dest.endswith("legacy.html") and "changed" in page and "<script" not in page and d.dirty,
           "HTML export includes unsaved edits and keeps the tab dirty")
+    from unittest.mock import patch
+    dest = M.docx_name(d)
+    with patch.object(w, "choose_export", return_value=dest):
+        w.actions["export_docx"]()
+    with M.zipfile.ZipFile(dest) as archive:
+        body = M.ET.fromstring(archive.read("word/document.xml"))
+        check(dest.endswith("legacy.docx") and "changed" in "".join(body.itertext()) and d.dirty,
+              "Word export includes unsaved edits and keeps the tab dirty")
     d.save()
     with open(p, "rb") as f:
         check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")

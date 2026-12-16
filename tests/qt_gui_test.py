@@ -284,7 +284,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 11 and {"export", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 12 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -527,6 +527,14 @@ with open(dest, encoding="utf-8") as f:
     page = f.read()
 check(dest.endswith("legacy.html") and "changed" in page and "<script" not in page and d.dirty,
       "HTML export includes unsaved edits and keeps the tab dirty")
+from unittest.mock import patch
+dest = M.docx_name(d)
+with patch.object(w, "choose_export", return_value=dest):
+    w.actions["export_docx"]()
+with M.zipfile.ZipFile(dest) as archive:
+    body = M.ET.fromstring(archive.read("word/document.xml"))
+    check(dest.endswith("legacy.docx") and "changed" in "".join(body.itertext()) and d.dirty,
+          "Word export includes unsaved edits and keeps the tab dirty")
 d.save()
 with open(p, "rb") as f:
     check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")

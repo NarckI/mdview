@@ -5,12 +5,14 @@ import bisect
 import codecs
 import hashlib
 import html as htmlmod
+import io
 import json
 import os
 import platform
 import posixpath
 import re
 import secrets
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
+from html.parser import HTMLParser
 
 import markdown
 
@@ -527,7 +530,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.26.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.27.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1193,6 +1196,400 @@ def export_html(text, title="Markdown", theme="auto", width="normal"):
     return f"{head}<body><article>{render_body(text)}</article></body></html>"
 
 
+# ---- Word export ----
+def word_escape(value):
+    return htmlmod.escape(re.sub(r"[^\t\n\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", value))
+
+
+class WordHTML(HTMLParser):
+    """Build a small tree so block boundaries, inline formatting and nested lists stay independent."""
+    void = set("area base br col embed hr img input link meta param source track wbr".split())
+
+    def __init__(self):
+        super().__init__()
+        self.root = ET.Element("article")
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = ET.Element(tag, {k: v or "" for k, v in attrs})
+        if tag not in ("script", "style", "iframe"):
+            self.stack[-1].append(node)
+        if tag not in self.void:
+            self.stack.append(node)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        # Separate text nodes also avoid repeatedly appending to large strings.
+        ET.SubElement(self.stack[-1], "#text").text = data
+
+
+WORD_MONO = '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/>'  # everywhere, or mapped to Liberation Mono
+WORD_SHADE = '<w:shd w:fill="F2F3F5"/>'
+WORD_BORDER = 'w:val="single" w:sz="6" w:color="B8C0CA"'
+
+
+def word_styles():
+    styles = []
+
+    def style(key, name, para="", run="", char=False):
+        kind = "character" if char else "paragraph"
+        base = "" if char or key == "Normal" else '<w:basedOn w:val="Normal"/>'
+        default = ' w:default="1"' if key == "Normal" else ""
+        styles.append(f'<w:style w:type="{kind}"{default} w:styleId="{key}"><w:name w:val="{name}"/>{base}'
+                      f'<w:pPr>{para}</w:pPr><w:rPr>{run}</w:rPr></w:style>')
+
+    style("Normal", "Normal", '<w:spacing w:after="120"/>')
+    for level, size in enumerate((40, 32, 28, 26, 24, 22), 1):
+        style(f"Heading{level}", f"heading {level}",
+              f'<w:keepNext/><w:spacing w:before="240"/><w:outlineLvl w:val="{level-1}"/>',
+              f'<w:b/><w:sz w:val="{size}"/>')
+    style("Quote", "Quote", f'<w:pBdr><w:left {WORD_BORDER} w:space="8"/></w:pBdr><w:ind w:left="360"/>')
+    style("Code", "Code", WORD_SHADE + '<w:spacing w:after="0"/>', WORD_MONO)
+    style("CodeChar", "Code Char", run=WORD_MONO + WORD_SHADE, char=True)
+    style("Hyperlink", "Hyperlink", run='<w:color w:val="0563C1"/><w:u w:val="single"/>', char=True)
+    return f'<w:styles xmlns:w="{W[1:-1]}">' + "".join(styles) + "</w:styles>"
+
+
+def word_numbering(lists):
+    parts = [f'<w:numbering xmlns:w="{W[1:-1]}">']
+    for num, fmt in enumerate(("bullet", "decimal")):
+        parts.append(f'<w:abstractNum w:abstractNumId="{num}"><w:multiLevelType w:val="multilevel"/>')
+        for i in range(9):
+            label = "•◦▪"[i % 3] if not num else f"%{i+1}."
+            parts.append(f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+                         f'<w:lvlText w:val="{label}"/><w:lvlJc w:val="left"/>'
+                         f'<w:pPr><w:ind w:left="{720*(i+1)}" w:hanging="360"/></w:pPr></w:lvl>')
+        parts.append("</w:abstractNum>")
+    parts.append('<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+    for num, (level, start) in enumerate(lists, 2):
+        parts.append(f'<w:num w:numId="{num}"><w:abstractNumId w:val="1"/>'
+                     f'<w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/>'
+                     '</w:lvlOverride></w:num>')
+    return "".join(parts) + "</w:numbering>"
+
+
+def word_image_size(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        return "png", *struct.unpack_from(">II", data, 16)
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif", *struct.unpack_from("<HH", data, 6)
+    if data.startswith(b"\xff\xd8"):
+        pos = 2
+        while pos < len(data) and data[pos] == 255:
+            while data[pos] == 255:
+                pos += 1
+            marker = data[pos]
+            pos += 1
+            if marker in (0xda, 0xd9):
+                break
+            length, = struct.unpack_from(">H", data, pos)
+            if length < 2 or pos + length > len(data):
+                break
+            if 0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xc8, 0xcc):
+                height, width = struct.unpack_from(">HH", data, pos + 3)
+                return "jpeg", width, height
+            pos += length
+    raise ValueError("Unsupported image")
+
+
+def word_image(base_dir, src):
+    # Check decoded paths before any filesystem access, including Windows mixed separators.
+    path = urllib.parse.unquote(src.split("#")[0].split("?")[0]).replace("\\", "/").strip()
+    if not path or path.startswith("//"):
+        return
+    if re.match(r"^[a-zA-Z][\w+.-]*:", path) and not (os.name == "nt" and re.match(r"^[A-Za-z]:/", path)):
+        return
+    path = os.path.join(base_dir, path)
+    if path.replace("\\", "/").startswith("//"):
+        return
+    try:
+        if not os.path.isfile(path):
+            return
+        with open(path, "rb") as f:
+            header = f.read(24)
+            if not header.startswith((b"\x89PNG", b"GIF8", b"\xff\xd8")):
+                return
+            data = header + f.read()
+        ext, width, height = word_image_size(data)
+        if width and height:
+            return data, ext, width, height
+    except (OSError, ValueError, IndexError, struct.error):
+        return
+
+
+def letter_paper(name=None):
+    if name is None:
+        import locale
+        name = locale.getlocale()[0] or ""
+    # POSIX/Qt give "en_PH"; Windows gives names like "English_United States" or "Spanish_Mexico".
+    region = name.split(".")[0].replace("-", "_").split("_")[-1]
+    return region in ("US", "CA", "MX", "PH") or region.lower() in (
+        "united states", "canada", "mexico", "philippines")
+
+
+class WordDocument:
+    def __init__(self, base_dir):
+        self.base_dir = base_dir
+        self.parts = {}
+        self.rels = []
+        self.lists = []
+        self.bookmarks = {}
+        self.blocks = []
+        self.runs = []
+        self.style = "Normal"
+        self.props = ""
+        self.marker = ""
+        self.quote = 0
+        self.align = ""
+        self.images = 0
+        self.letter = letter_paper()
+        self.rel("styles", "styles.xml")
+        self.rel("numbering", "numbering.xml")
+
+    def rel(self, kind, target):
+        rid = f"rId{len(self.rels)+1}"
+        mode = ' TargetMode="External"' if kind == "hyperlink" else ""
+        self.rels.append(f'<Relationship Id="{rid}" Type="{R[1:-1]}/{kind}" Target="{word_escape(target)}"{mode}/>')
+        return rid
+
+    def drawing(self, image, alt):
+        data, ext, width, height = image
+        self.images += 1
+        name = f"image{self.images}.{ext}"
+        self.parts["word/media/" + name] = data
+        rid = self.rel("image", "media/" + name)
+        scale = min(9525, (5943600 if self.letter else 5669280) / width)  # 96 dpi, fit between margins
+        size = f'cx="{max(1, int(width*scale))}" cy="{max(1, int(height*scale))}"'
+        return (f'<w:drawing><wp:inline><wp:extent {size}/>'
+                f'<wp:docPr id="{self.images}" name="{name}" descr="{word_escape(alt)}"/>'
+                '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                f'<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr>'
+                f'<pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+                f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext {size}/></a:xfrm>'
+                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+                '</a:graphicData></a:graphic></wp:inline></w:drawing>')
+
+    def flush(self, force=False):
+        if self.runs or force:
+            style = "Quote" if self.quote and self.style == "Normal" else self.style
+            indent = f'<w:ind w:left="{360*self.quote}"/>' if self.quote else ""
+            align = f'<w:jc w:val="{self.align}"/>' if self.align else ""
+            self.blocks.append(f'<w:p><w:pPr><w:pStyle w:val="{style}"/>{self.marker}{self.props}'
+                               f'{indent}{align}</w:pPr>{"".join(self.runs)}</w:p>')
+            self.marker = ""
+            self.runs.clear()
+        self.style = "Normal"
+        self.props = ""
+
+    def run(self, content, fmt, link):
+        style = "Hyperlink" if link else "CodeChar" if "code" in fmt else ""
+        props = f'<w:rStyle w:val="{style}"/>' if style else ""
+        for key in ("b", "i", "strike"):
+            if key in fmt:
+                props += f"<w:{key}/>"
+        if "sup" in fmt or "sub" in fmt:
+            vertical = "superscript" if "sup" in fmt else "subscript"
+            props += f'<w:vertAlign w:val="{vertical}"/>'
+        run = f'<w:r><w:rPr>{props}</w:rPr>{content}</w:r>'
+        self.runs.append(f"<w:hyperlink {link}>{run}</w:hyperlink>" if link else run)
+
+    def text(self, value, fmt=(), link="", pre=False):
+        if not pre:
+            value = re.sub(r"[ \t\r\n]+", " ", value)
+            if not self.runs:
+                value = value.lstrip(" ")
+        if value or pre:
+            self.run(f'<w:t xml:space="preserve">{word_escape(value)}</w:t>', fmt, link)
+
+    def listing(self, node, depth, fmt):
+        level = min(depth, 8)
+        num = 1
+        if node.tag == "ol":
+            start = node.get("start", "1")
+            self.lists.append((level, int(start) if re.fullmatch(r"-?[0-9]{1,9}", start) else 1))
+            num = len(self.lists) + 1
+        for item in node.findall("li"):
+            self.marker = f'<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr>'
+            self.walk(item, depth+1, fmt)
+            self.flush(bool(self.marker))
+
+    def table(self, node, depth, fmt):
+        rows = [row for group in node for row in
+                ([group] if group.tag == "tr" else group.findall("tr"))]
+        cols = max((len(row.findall("th") + row.findall("td")) for row in rows), default=0)
+        if not cols:
+            return
+        borders = "".join(f"<w:{side} {WORD_BORDER}/>" for side in "top left bottom right insideH insideV".split())
+        grid = '<w:gridCol w:w="%d"/>' % ((9360 if self.letter else 9026)//cols)
+        self.blocks.append(f'<w:tbl><w:tblPr><w:tblBorders>{borders}</w:tblBorders></w:tblPr>'
+                           f'<w:tblGrid>{grid*cols}</w:tblGrid>')
+        for row in rows:
+            header = row.find("th") is not None and row.find("td") is None
+            self.blocks.append("<w:tr><w:trPr><w:tblHeader/></w:trPr>" if header else "<w:tr>")
+            for cell in row:
+                if cell.tag not in ("th", "td"):
+                    continue
+                self.blocks.append("<w:tc>")
+                match = re.search(r"text-align\s*:\s*(left|center|right)", cell.get("style", "").lower())
+                align = match[1] if match else cell.get("align", "").lower()
+                old = self.align
+                self.align = align if align in ("left", "center", "right") else ""
+                self.walk(cell, depth, fmt + ("b",) if cell.tag == "th" else fmt)
+                self.flush(self.blocks[-1] in ("<w:tc>", "</w:tbl>"))
+                self.align = old
+                self.blocks.append("</w:tc>")
+            self.blocks.append("</w:tr>")
+        self.blocks.append("</w:tbl>")
+
+    def walk(self, node, depth=0, fmt=(), link=""):
+        for el in node:
+            tag = el.tag
+            if tag == "#text":
+                self.text(el.text, fmt, link)
+                continue
+            cls = el.get("class", "").split()
+            if "footnote-backref" in cls:
+                continue
+            if tag == "br":
+                self.run("<w:br/>", fmt, link)
+            elif tag == "img":
+                alt = el.get("alt", "")
+                image = word_image(self.base_dir, el.get("src", ""))
+                if image:
+                    self.run(self.drawing(image, alt), fmt, link)
+                else:
+                    self.text(f"[{alt}]", fmt + ("i",), link)
+            elif tag == "input" and el.get("type") == "checkbox":
+                self.text("☑" if "checked" in el.attrib else "☐", fmt, link)
+            elif tag == "a":
+                href = el.get("href", "")
+                target = ""
+                if href.startswith("#") and "footnote-ref" not in cls:
+                    key = urllib.parse.unquote(href[1:])
+                    if key in self.bookmarks:
+                        target = f'w:anchor="{self.bookmarks[key][1]}"'
+                elif href.partition(":")[0].lower() in WEB_SCHEMES and ":" in href:
+                    target = f'r:id="{self.rel("hyperlink", href)}"'
+                self.walk(el, depth, fmt, target)
+            elif tag in ("ul", "ol", "table"):
+                self.flush(bool(self.marker))
+                if tag == "table":
+                    self.table(el, depth, fmt)
+                else:
+                    self.listing(el, depth, fmt)
+            elif tag == "pre" or "mermaid-block" in cls or "math-block" in cls or "math-display" in cls:
+                self.flush()
+                if "mermaid-block" in cls:
+                    self.text("Mermaid diagram", ("b",))
+                    self.flush()
+                value = "".join(el.itertext())
+                if tag == "pre":
+                    value = value.removesuffix("\n")
+                for line in value.split("\n"):
+                    self.style = "Code"
+                    self.text(line, pre=True)
+                    self.flush()
+            elif tag == "hr":
+                self.flush()
+                self.props = f'<w:pBdr><w:bottom {WORD_BORDER}/></w:pBdr>'
+                self.flush(True)
+            elif "footnote" in cls and tag == "div":
+                self.flush()
+                self.style = "Heading2"
+                self.text("Notes")
+                self.flush()
+                for ol in el.findall("ol"):
+                    self.listing(ol, depth, fmt)
+            elif tag == "blockquote":
+                self.flush()
+                self.quote += 1
+                self.walk(el, depth, fmt)
+                self.flush()
+                self.quote -= 1
+            elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                self.flush()
+                self.style = "Heading" + tag[1]
+                bookmark = self.bookmarks.get(el.get("id"))
+                if bookmark:
+                    number, name = bookmark
+                    self.runs.append(f'<w:bookmarkStart w:id="{number}" w:name="{name}"/>')
+                self.walk(el, depth, fmt)
+                if bookmark:
+                    self.runs.append(f'<w:bookmarkEnd w:id="{number}"/>')
+                self.flush(True)
+            elif tag in ("p", "div", "section", "article"):
+                self.flush()
+                if "markdown-alert-title" in cls:
+                    self.text("".join(el.itertext()).strip().rsplit(" ", 1)[-1], ("b",))
+                else:
+                    self.walk(el, depth, fmt)
+                self.flush()
+            else:
+                key = {"strong": "b", "em": "i", "del": "strike", "s": "strike"}.get(tag, tag)
+                if "math-inline" in cls:
+                    key = "code"
+                self.walk(el, depth, fmt + (key,), link)
+
+    def package(self, root, title):
+        # Word bookmark names have stricter syntax than HTML ids. Resolve forward links too.
+        for el in root.iter():
+            key = el.get("id")
+            if key and re.fullmatch("h[1-6]", el.tag):
+                if key in self.bookmarks:
+                    del el.attrib["id"]
+                    continue
+                number = len(self.bookmarks) + 1
+                slug = re.sub("[^A-Za-z0-9_]", "_", key)
+                self.bookmarks[key] = number, f"H{number}_{slug}"[:40]
+        self.walk(root)
+        self.flush()
+        width, height = (12240, 15840) if self.letter else (11906, 16838)
+        self.parts["word/document.xml"] = (
+            f'<w:document xmlns:w="{W[1:-1]}" xmlns:r="{R[1:-1]}" xmlns:wp="{WP[1:-1]}" xmlns:a="{A[1:-1]}" '
+            'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<w:body>{"".join(self.blocks)}<w:sectPr><w:pgSz w:w="{width}" w:h="{height}"/>'
+            '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" '
+            'w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>')
+        self.parts["word/styles.xml"] = word_styles()
+        self.parts["word/numbering.xml"] = word_numbering(self.lists)
+        package = "http://schemas.openxmlformats.org/package/2006"
+        rels = f'<Relationships xmlns="{package}/relationships">'
+        self.parts["word/_rels/document.xml.rels"] = rels + "".join(self.rels) + "</Relationships>"
+        self.parts["_rels/.rels"] = (
+            rels + f'<Relationship Id="rId1" Type="{R[1:-1]}/officeDocument" Target="word/document.xml"/>'
+            f'<Relationship Id="rId2" Type="{package}/relationships/metadata/core-properties" '
+            'Target="docProps/core.xml"/></Relationships>')
+        self.parts["docProps/core.xml"] = (
+            f'<cp:coreProperties xmlns:cp="{package}/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f'<dc:title>{word_escape(title)}</dc:title></cp:coreProperties>')
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+        overrides = "".join(f'<Override PartName="/word/{key}.xml" ContentType="{mime}.{kind}+xml"/>'
+                            for key, kind in (("document", "document.main"), ("styles", "styles"), ("numbering", "numbering")))
+        images = "".join(f'<Default Extension="{ext}" ContentType="image/{ext}"/>' for ext in ("png", "jpeg", "gif"))
+        self.parts["[Content_Types].xml"] = (
+            f'<Types xmlns="{package}/content-types"><Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            f'{images}{overrides}<Override PartName="/docProps/core.xml" '
+            'ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, data in self.parts.items():
+                archive.writestr(name, data)
+        return buf.getvalue()
+
+
+def export_docx(text, title, base_dir):
+    parser = WordHTML()
+    parser.feed(render_body(text))
+    parser.close()
+    return WordDocument(base_dir).package(parser.root, title)
+
+
 def document_head(title, attr, csp):
     return (f"<!doctype html><html{attr}><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
@@ -1605,6 +2002,10 @@ def write_doc(path, text, fmt):
     if fmt["bom"]:
         data = DOC_BOMS[encoding] + data
 
+    write_atomic(path, data)
+
+
+def write_atomic(path, data):
     path = os.path.realpath(path)   # replace the target, preserving the link
     try:
         mode = os.stat(path).st_mode
@@ -1674,6 +2075,7 @@ SHORTCUTS = [
         ("new", ["Ctrl+N"], None, "New blank file in a new tab"),
         ("outline", ["Ctrl+Shift+O"], None, "Toggle outline"),
         ("export", ["Ctrl+Shift+E"], None, "Export HTML…"),
+        ("export_docx", ["Ctrl+Shift+W"], None, "Export Word (.docx)…"),
         ("print", ["Ctrl+P"], None, "Print…"),
         ("export_pdf", ["Ctrl+Shift+P"], None, "Export PDF…"),
         ("open", ["Ctrl+O"], None, "Open a file in a new tab"),
@@ -2648,6 +3050,32 @@ def dropped_paths(uris):
 
 def export_name(doc):
     return os.path.splitext(doc.path)[0] + ".html" if doc.path else os.path.join(start_dir(), doc.untitled + ".html")
+
+
+def docx_name(doc):
+    return os.path.splitext(export_name(doc))[0] + ".docx"
+
+
+def same_source(src, dest):
+    if not src:
+        return False
+    try:
+        return os.path.samefile(src, dest)
+    except FileNotFoundError:
+        return os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(dest))
+
+
+def write_docx_export(win, doc, dest):
+    if not dest or doc.load_failed:
+        return
+    try:
+        if same_source(doc.path, dest):
+            return win.message("Choose a different name to avoid overwriting the source file.")
+        text = doc.text() if doc.ready else doc.text_cache
+        base = os.path.dirname(doc.path) if doc.path else start_dir()
+        write_atomic(dest, export_docx(text, doc.title(), base))
+    except Exception as exc:
+        win.message(f"Could not export Word document: {exc}")
 
 
 def pdf_name(doc):
@@ -3865,6 +4293,11 @@ class ReadingWindow:
         if d and not d.load_failed:
             write_export(self, d, self.choose_export("Export HTML", export_name(d), "HTML (*.html)"))
 
+    def docx_dialog(self):
+        d = self.doc
+        if d and not d.load_failed:
+            write_docx_export(self, d, self.choose_export("Export Word", docx_name(d), "Word (*.docx)"))
+
     def pdf_dialog(self):
         d = self.doc
         if self.printable(d):
@@ -4728,6 +5161,7 @@ def run(argv):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
             self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
@@ -4771,6 +5205,7 @@ def run(argv):
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
             for label, aid, fn in (("Outline", "outline", self.toggle_outline),
                                    ("Export HTML…", "export", self.export_dialog),
+                                   ("Export Word (.docx)…", "export_docx", self.docx_dialog),
                                    ("Print…", "print", self.print_dialog),
                                    ("Export PDF…", "export_pdf", self.pdf_dialog),
                                    ("Preferences", "preferences", self.show_preferences),
@@ -7173,6 +7608,7 @@ def run_qt(argv):
                     sc.activated.connect(fn)
 
             self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
@@ -7544,6 +7980,7 @@ def run_qt(argv):
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
             items = (("Outline", "outline", self.toggle_outline, None),
                      ("Export HTML…", "export", self.export_dialog, None),
+                     ("Export Word (.docx)…", "export_docx", self.docx_dialog, None),
                      ("Print…", "print", self.print_dialog, None),
                      ("Export PDF…", "export_pdf", self.pdf_dialog, None),
                      ("Preferences...", "preferences", self.show_preferences, "PreferencesRole"),
@@ -8499,9 +8936,7 @@ def run_qt(argv):
         def start_print(self, job):
             from PySide6.QtCore import QLocale, QMarginsF
             from PySide6.QtGui import QPageLayout, QPageSize
-            country = QLocale.Country
-            letter = QLocale.system().territory() in (country.UnitedStates, country.Canada,
-                                                       country.Mexico, country.Philippines)
+            letter = letter_paper(QLocale.system().name())
             size = QPageSize.PageSizeId
             layout = QPageLayout(QPageSize(size.Letter if letter else size.A4),
                                  QPageLayout.Orientation.Portrait, QMarginsF(15, 15, 15, 15),
@@ -8674,6 +9109,8 @@ Options:
   -V, --version              show the version and exit
   --qt                       use the Qt window instead of GTK (Linux; same as MDVIEW_UI=qt)
   -e, --edit                 open the files with the editor shown (live preview)
+  --export-docx IN.md [-o OUT.docx] [--force]
+                             export Markdown to Word without opening a window
   -c, --convert IN [-o OUT] [-f]
                              convert IN (.docx or .odt) to Markdown without opening a window;
                              -o FILE chooses the output (-o - prints to stdout), -f overwrites
@@ -8699,6 +9136,27 @@ def bad_options(args):
             and not a.startswith("-psn_") and not os.path.exists(a)]
 
 
+def export_docx_cli(args):
+    import argparse
+    parser = argparse.ArgumentParser(prog="mdview --export-docx")
+    parser.add_argument("source")
+    parser.add_argument("-o", dest="output")
+    parser.add_argument("--force", action="store_true")
+    opts = parser.parse_args(args)
+    dest = opts.output or os.path.splitext(opts.source)[0] + ".docx"
+    try:
+        if same_source(opts.source, dest):
+            raise ValueError("Choose a different name to avoid overwriting the source file.")
+        if not opts.force and os.path.lexists(dest):
+            raise FileExistsError(f"{dest} exists (use --force to overwrite)")
+        text, _ = read_doc(opts.source)
+        write_atomic(dest, export_docx(text, os.path.basename(opts.source), os.path.dirname(opts.source)))
+        return 0
+    except Exception as exc:
+        print(f"Could not export Word document: {exc}", file=sys.stderr)
+        return 1
+
+
 def main():
     sys.excepthook = exception_hook
     for name in ("stdout", "stderr"):   # a windowed (no console) Windows build has neither
@@ -8712,6 +9170,8 @@ def main():
         sys.exit(0)
     if sys.argv[1:2] in (["--convert"], ["-c"]):   # no window needed
         sys.exit(convert_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["--export-docx"]:
+        sys.exit(export_docx_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--set-repo"]:
         sys.exit(set_repo_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--unset-repo"]:

@@ -15,6 +15,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Drop Markdown files onto the desktop window to open new tabs or switch to existing ones.
 - **Print…** and **Export PDF…** use the live desktop preview, including rendered math and Mermaid diagrams.
   Both use light colours on paper, even in dark mode.
+- Choose **Export Word (.docx)…** from the desktop ☰ menu to save an editable Word copy, including
+  unsaved changes. Local PNG, JPEG and GIF images are embedded. Remote images use their alt text.
+  Footnotes appear under **Notes**, and math and Mermaid diagrams are shown as source code.
 - Choose **Export HTML…** from the desktop ☰ menu to save the current document with its theme and no app JavaScript.
   Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
@@ -235,6 +238,7 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+N` | New blank file (in a new tab) |
 | `Ctrl+O` | Open a file (in a new tab) |
 | `Ctrl+Shift+E` | Export HTML… |
+| `Ctrl+Shift+W` | Export Word (.docx)… |
 | `Ctrl+P` | Print… |
 | `Ctrl+Shift+P` | Export PDF… |
 | `Ctrl+W` | Close the current tab |
@@ -298,6 +302,8 @@ converts it, and opens the result in a new tab. Images are saved in a `<name>_me
 From a terminal, without opening a window:
 
 ```
+mdview --export-docx notes.md               # writes notes.docx next to notes.md
+mdview --export-docx notes.md -o draft.docx --force  # replace an existing output
 mdview --convert report.docx                # writes report.md (and report_media/) next to it
 mdview --convert report.odt -o notes.md     # choose the output file
 mdview --convert report.docx -o -           # print Markdown to stdout (images are not extracted)
