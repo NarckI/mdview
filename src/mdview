@@ -2,6 +2,7 @@
 """mdview - a small Markdown-only viewer with GitHub-style rendering and anchors."""
 import base64
 import bisect
+import codecs
 import hashlib
 import html as htmlmod
 import json
@@ -11,6 +12,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -458,7 +460,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.20.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.20.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1423,6 +1425,104 @@ def save_settings(s, path=None):
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+# ---------- document files ----------
+DEFAULT_FMT = {"encoding": "utf-8", "newline": "\n", "bom": False}
+DOC_BOMS = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE, "utf-16-be": codecs.BOM_UTF16_BE}
+
+
+def read_doc(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    for encoding, marker in DOC_BOMS.items():
+        if data.startswith(marker):
+            text = data[len(marker):].decode(encoding)
+            bom = True
+            break
+    else:
+        bom = False
+        try:
+            encoding = "utf-8"
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            encoding = "cp1252"
+            try:
+                text = data.decode(encoding)
+            except UnicodeDecodeError:
+                encoding = "latin-1"   # includes the bytes undefined in Windows-1252
+                text = data.decode(encoding)
+
+    pairs = text.count("\r\n")
+    counts = {"\n": text.count("\n") - pairs, "\r\n": pairs, "\r": text.count("\r") - pairs}
+    newline = max(counts, key=counts.get)   # LF wins ties, including no line endings
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, {"encoding": encoding, "newline": newline, "bom": bom}
+
+
+def write_doc(path, text, fmt):
+    encoding = fmt["encoding"]
+    data = text.replace("\n", fmt["newline"]).encode(encoding)
+    if fmt["bom"]:
+        data = DOC_BOMS[encoding] + data
+
+    path = os.path.realpath(path)   # replace the target, preserving the link
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    folder, name = os.path.split(path)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.chmod(tmp, mode)
+            os.fsync(f.fileno())
+        retries = 5 if sys.platform == "win32" else 0
+        while True:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if not retries:
+                    raise
+                retries -= 1
+                time.sleep(0.05)   # Windows indexers can briefly hold the destination open
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def save_doc(doc, text):
+    try:
+        write_doc(doc.path, text, doc.fmt)
+    except UnicodeEncodeError as e:
+        encoding = doc.fmt["encoding"]
+        if encoding.startswith("utf"):   # only lone surrogates fail here; asking about UTF-8 wouldn't help
+            raise OSError(f"the text can't be encoded ({e.reason})") from e
+        if not doc.win.ask("Save as UTF-8?",
+                           f"{os.path.basename(doc.path)} is saved as {encoding}, which can't hold some characters you typed. "
+                           f"Saving as UTF-8 keeps them; programs that expect {encoding} may show them wrongly.",
+                           "Save as UTF-8", "Cancel"):
+            return False
+        fmt = dict(doc.fmt, encoding="utf-8", bom=False)
+        write_doc(doc.path, text, fmt)
+        doc.fmt = fmt
+    return True
+
+
+def format_suffix(fmt):
+    if fmt["encoding"] == "utf-8" and not fmt["bom"]:
+        return ""
+    encoding = "Windows-1252" if fmt["encoding"] == "cp1252" else fmt["encoding"].upper()
+    newline = {"\n": "LF", "\r\n": "CRLF", "\r": "CR"}[fmt["newline"]]
+    return f" ({encoding}{' BOM' if fmt['bom'] else ''}, {newline})"
 
 
 # ---------- keyboard shortcuts (one table: key bindings, the Keyboard Shortcuts window, the README test) ----------
@@ -3394,6 +3494,7 @@ def run(argv):
         def __init__(self, win):
             self.win = win
             self.path, self.mtime = None, 0
+            self.fmt, self.load_failed = DEFAULT_FMT.copy(), False
             self.dirty = self.loading = self.undoing = False
             self.preview_id = self.hl_id = 0
             self.lock, self.lock_until = None, 0.0
@@ -3488,6 +3589,7 @@ def run(argv):
             is created on the first save."""
             self.path = os.path.abspath(path) if path else None
             self.mtime = 0
+            self.fmt, self.load_failed = DEFAULT_FMT.copy(), False
             self.large, self.ready, self.text_cache = False, True, ""
             self.loading = True
             self.buffer.set_text("")
@@ -3627,6 +3729,9 @@ def run(argv):
             self.win.refresh_tab(self)
 
         def save(self):
+            if self.load_failed:
+                self.win.message("This file could not be opened, so mdview won't save over it.")
+                return
             if not self.ready:
                 return
             first = not self.path   # untitled: ask for a name
@@ -3638,8 +3743,8 @@ def run(argv):
             start, end = self.buffer.get_bounds()
             text = self.buffer.get_text(start, end, True)
             try:
-                with open(self.path, "w", encoding="utf-8") as f:
-                    f.write(text)
+                if not save_doc(self, text):
+                    return
                 self.mtime = os.path.getmtime(self.path)
             except OSError as e:
                 if first:
@@ -3660,10 +3765,11 @@ def run(argv):
         def load(self, path):
             path = os.path.abspath(path)
             try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
+                text, self.fmt = read_doc(path)
                 mtime = os.path.getmtime(path)
-            except OSError as e:
+                self.load_failed = False
+            except (OSError, UnicodeDecodeError) as e:
+                self.fmt, self.load_failed = DEFAULT_FMT.copy(), True
                 text, mtime = f"# Cannot open file\n\n{e}", 0
             for sid in (self.preview_id, self.hl_id):
                 if sid:
@@ -4517,7 +4623,7 @@ def run(argv):
             mark = "● " if d.dirty else ""
             if d.tab_label is not None:
                 d.tab_label.set_text(mark + name)
-                d.tab_box.set_tooltip_text(d.path or name)
+                d.tab_box.set_tooltip_text((d.path or name) + format_suffix(d.fmt))
             if d is self.doc:
                 self.set_title(f"{mark}{name} - mdview")
 
@@ -5668,6 +5774,7 @@ def run_qt(argv):
         def __init__(self, win):
             self.win = win
             self.path, self.mtime = None, 0
+            self.fmt, self.load_failed = DEFAULT_FMT.copy(), False
             self.loading = self.closed = False
             self.lock, self.lock_until = None, 0.0
             self.large, self.ready, self.text_cache = False, True, ""   # large-file mode: buffer loads on demand
@@ -5806,6 +5913,7 @@ def run_qt(argv):
         def new_blank(self, path=None):
             self.path = os.path.abspath(path) if path else None
             self.mtime = 0
+            self.fmt, self.load_failed = DEFAULT_FMT.copy(), False
             self.large, self.ready, self.text_cache = False, True, ""
             self.set_text("")
             self.update_label()
@@ -5936,6 +6044,9 @@ def run_qt(argv):
             self.win.refresh_tab(self)
 
         def save(self):
+            if self.load_failed:
+                self.win.message("This file could not be opened, so mdview won't save over it.")
+                return
             if not self.ready:
                 return
             first = not self.path   # untitled: ask for a name
@@ -5946,8 +6057,8 @@ def run_qt(argv):
                 self.path = dest
             text = self.text()
             try:
-                with open(self.path, "w", encoding="utf-8", newline="") as f:
-                    f.write(text)
+                if not save_doc(self, text):
+                    return
                 self.mtime = os.path.getmtime(self.path)
             except OSError as e:
                 if first:
@@ -5967,10 +6078,11 @@ def run_qt(argv):
         def load(self, path):
             path = os.path.abspath(path)
             try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
+                text, self.fmt = read_doc(path)
                 mtime = os.path.getmtime(path)
-            except OSError as e:
+                self.load_failed = False
+            except (OSError, UnicodeDecodeError) as e:
+                self.fmt, self.load_failed = DEFAULT_FMT.copy(), True
                 text, mtime = f"# Cannot open file\n\n{e}", 0
             self.preview_timer.stop()
             self.hl_timer.stop()
@@ -6501,7 +6613,7 @@ def run_qt(argv):
             i = self.tabs.indexOf(d.splitter)
             if i >= 0:
                 self.tabs.setTabText(i, (mark + name).replace("&", "&&"))
-                self.tabs.setTabToolTip(i, d.path or name)
+                self.tabs.setTabToolTip(i, (d.path or name) + format_suffix(d.fmt))
             if d is self.doc:
                 self.setWindowTitle(f"{mark}{name} - mdview")
 

@@ -23,6 +23,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
 - Find and replace (`Ctrl+F`, `Ctrl+H`, `F3` / `Shift+F3`)
+- Safe saves: the file is replaced in one step (a crash mid-save can't leave it half written), and its
+  encoding (UTF-8, UTF-16, Windows-1252), byte-order mark and line endings (LF/CRLF) are kept as they were
 - Reloads automatically when the file changes on disk (never over unsaved edits), in place and as one undo step:
   `Ctrl+Z` brings back the text from before the reload
 - Relative links to other `.md` files open in the same tab, with back / forward (mouse buttons, `Alt+Left` / `Alt+Right`,

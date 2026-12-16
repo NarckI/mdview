@@ -419,6 +419,39 @@ x = 1
 ```
 """
 
+def doc_files_test(w):
+    p = os.path.join(D, "legacy.md")
+    with open(p, "wb") as f:
+        f.write(b"caf\xe9\r\nline2\r\n")
+    w.open_path(p)
+    d = w.doc
+    buf = d.buffer
+    buf.delete(buf.get_iter_at_line(1), buf.get_iter_at_line(2))
+    buf.insert(buf.get_end_iter(), "changed\n")
+    d.save()
+    with open(p, "rb") as f:
+        check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")
+
+    # The path becomes writable again before the next poll. Never save the error page.
+    bad = os.path.join(D, "unreadable.md")
+    os.mkdir(bad)
+    d.load(bad)
+    os.rmdir(bad)
+    with open(bad, "wb") as f:
+        f.write(b"original")
+    messages, old_message = [], w.message
+    w.message = messages.append
+    try:
+        d.save()
+    finally:
+        w.message = old_message
+    with open(bad, "rb") as f:
+        check(messages and "won't save over it" in messages[0] and f.read() == b"original",
+              "save refuses after a failed load")
+    d.load(bad)
+    check(not d.load_failed and d.mtime, "successful reload enables saving again")
+
+
 def safety_test(w):
     """A document's own scripts don't run; links only open other apps when clicked, and non-web ones ask first."""
     p = os.path.join(D, "hostile.md"); open(p, "w").write(HOSTILE)
@@ -562,6 +595,7 @@ def fake_main():
         safety_test(w)
         math_test(w)
         mermaid_test(w)
+        doc_files_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

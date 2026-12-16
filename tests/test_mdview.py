@@ -7,6 +7,8 @@ import random
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
 _loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
@@ -24,6 +26,112 @@ def flat(tree):
 
 def kinds(tree):
     return [(n[0], n[1]) for n in tree]
+
+
+class DocFiles(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "note.md"
+
+    def test_edit_cp1252(self):
+        lines = [b"caf\xe9\r\n", b"line2\r\n", b"\x80\r\n"]
+        self.path.write_bytes(b"".join(lines))
+        text, fmt = M.read_doc(self.path)
+        self.assertEqual(text, "café\nline2\n€\n")
+        self.assertEqual(fmt, dict(encoding="cp1252", newline="\r\n", bom=False))
+        M.write_doc(self.path, text.replace("line2", "new"), fmt)
+        lines[1] = b"new\r\n"
+        self.assertEqual(self.path.read_bytes().splitlines(True), lines)
+
+    def test_round_trip(self):
+        for encoding, bom, text in [
+                ("latin-1", False, "\x81\x8d\x8f\x90\x9d"),
+                ("utf-8", True, "café\n"),
+                ("utf-16-le", True, "café\r\n"),
+                ("utf-16-be", True, "café\r\n"),
+                ("utf-8", False, "a\rb\r"),
+                ("utf-8", False, "café\n"),
+                ("utf-8", False, "")]:
+            with self.subTest(encoding=encoding, text=text):
+                raw = (("\ufeff" if bom else "") + text).encode(encoding)
+                self.path.write_bytes(raw)
+                normalized, fmt = M.read_doc(self.path)
+                self.assertEqual(normalized, text.replace("\r\n", "\n").replace("\r", "\n"))
+                self.assertEqual((fmt["encoding"], fmt["bom"]), (encoding, bom))
+                M.write_doc(self.path, normalized, fmt)
+                self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_mixed(self):
+        # Mixed endings are normalized to the most frequent style on save.
+        self.path.write_bytes(b"a\r\nb\nc\rd\r\n")
+        M.write_doc(self.path, *M.read_doc(self.path))
+        self.assertEqual(self.path.read_bytes(), b"a\r\nb\r\nc\r\nd\r\n")
+
+    def test_replace_failure(self):
+        self.path.write_bytes(b"original")
+        with mock.patch.object(os, "replace", side_effect=OSError("failed")):
+            with self.assertRaises(OSError):
+                M.write_doc(self.path, "new", M.DEFAULT_FMT)
+        self.assertEqual(self.path.read_bytes(), b"original")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_windows_replace_retry(self):
+        replace = os.replace
+        attempts = [PermissionError(), PermissionError()]
+
+        def busy(src, dest):
+            if attempts:
+                raise attempts.pop()
+            replace(src, dest)
+
+        with mock.patch.object(M.sys, "platform", "win32"), mock.patch.object(os, "replace", busy), \
+                mock.patch.object(M.time, "sleep") as sleep:
+            M.write_doc(self.path, "new", M.DEFAULT_FMT)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.path.read_bytes(), b"new")
+
+    def test_encode_failure(self):
+        self.path.write_bytes(b"caf\xe9")
+        text, fmt = M.read_doc(self.path)
+        with mock.patch.object(tempfile, "mkstemp") as create:
+            with self.assertRaises(UnicodeEncodeError):
+                M.write_doc(self.path, text + "😀", fmt)
+            create.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), b"caf\xe9")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_encoding_prompt(self):
+        self.path.write_bytes(b"caf\xe9\r\n")
+        text, fmt = M.read_doc(self.path)
+        doc = mock.Mock(path=self.path, fmt=fmt)
+        doc.win.ask.side_effect = [False, True]
+        self.assertFalse(M.save_doc(doc, text + "😀"))
+        self.assertEqual(self.path.read_bytes(), b"caf\xe9\r\n")
+        self.assertEqual(doc.fmt["encoding"], "cp1252")
+        self.assertTrue(M.save_doc(doc, text + "😀"))
+        self.assertEqual(self.path.read_bytes(), "café\r\n😀".encode())
+        self.assertEqual(doc.fmt, dict(M.DEFAULT_FMT, newline="\r\n"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_modes(self):
+        old = os.umask(0o027)
+        try:
+            M.write_doc(self.path, "new", M.DEFAULT_FMT)
+        finally:
+            os.umask(old)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
+        self.path.chmod(0o604)
+        M.write_doc(self.path, "changed", M.DEFAULT_FMT)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o604)
+
+    def test_link(self):
+        self.path.write_bytes(b"old")
+        link = self.path.with_name("link.md")
+        link.symlink_to(self.path.name)
+        M.write_doc(link, "new", M.DEFAULT_FMT)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.path.read_bytes(), b"new")
 
 
 class ScanTree(unittest.TestCase):

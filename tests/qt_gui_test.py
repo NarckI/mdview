@@ -17,6 +17,7 @@ import time
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
 TMP = tempfile.mkdtemp(prefix="mdview-qt-test-")
 os.environ.update(XDG_CONFIG_HOME=os.path.join(TMP, "cfg"), APPDATA=os.path.join(TMP, "cfg"),
+                  XDG_CACHE_HOME=os.path.join(TMP, "cache"),   # keep fake installers out of the real cache
                   MDVIEW_NO_UPDATE_CHECK="1", MDVIEW_QT_NO_EXEC="1")
 loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
 spec = importlib.util.spec_from_loader("mdview_app", loader)
@@ -491,6 +492,40 @@ w.restart_into = lambda src: restarts.append(src)
 w.install_release(dict(rel, name="mdview_99.0.0_all.deb"))
 check(until(lambda: asks, 15) and restarts == [M.DEB_PATH], ".deb under Qt: installed, restart offered")
 M.update_kind, M.install_command = real_kind, real_cmd
+
+# ---- document saves ----
+p = os.path.join(D, "legacy.md")
+with open(p, "wb") as f:
+    f.write(b"caf\xe9\r\nline2\r\n")
+w.open_path(p)
+d = w.doc
+c = d.editor.textCursor()
+c.movePosition(QTextCursor.MoveOperation.Start)
+c.movePosition(QTextCursor.MoveOperation.NextBlock)
+c.select(QTextCursor.SelectionType.LineUnderCursor)
+c.insertText("changed")
+d.save()
+with open(p, "rb") as f:
+    check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")
+
+# The path becomes writable again before the next poll. Never save the error page.
+bad = os.path.join(D, "unreadable.md")
+os.mkdir(bad)
+d.load(bad)
+os.rmdir(bad)
+with open(bad, "wb") as f:
+    f.write(b"original")
+messages, old_message = [], w.message
+w.message = messages.append
+try:
+    d.save()
+finally:
+    w.message = old_message
+with open(bad, "rb") as f:
+    check(messages and "won't save over it" in messages[0] and f.read() == b"original",
+          "save refuses after a failed load")
+d.load(bad)
+check(not d.load_failed and d.mtime, "successful reload enables saving again")
 
 print("\n%d failure(s)" % len(fails))
 for d in w.docs:
