@@ -38,16 +38,13 @@ jobs:
           else
             echo "new=true" >> "$GITHUB_OUTPUT"; echo "v$ver is new: building"
           fi
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Unit tests
-        run: |
-          pip install markdown pygments
-          python -m unittest discover tests
+
+  # Unit tests + GTK and Qt window tests (incl. preview safety) on every push to main. No build without them.
+  tests:
+    uses: ./.github/workflows/tests.yml
 
   windows:
-    needs: check
+    needs: [check, tests]
     if: needs.check.outputs.new == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
@@ -88,7 +85,7 @@ jobs:
           path: dist-installer/*.exe
 
   macos:
-    needs: check
+    needs: [check, tests]
     if: needs.check.outputs.new == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
@@ -124,7 +121,7 @@ jobs:
           path: "*.dmg"
 
   linux:
-    needs: check
+    needs: [check, tests]
     if: needs.check.outputs.new == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -136,7 +133,7 @@ jobs:
           path: dist/*.deb
 
   android:
-    needs: check
+    needs: [check, tests]
     if: needs.check.outputs.new == 'true'
     uses: ./.github/workflows/android.yml
     with:
@@ -144,7 +141,7 @@ jobs:
     secrets: inherit
 
   release:
-    needs: [check, windows, macos, linux, android]
+    needs: [check, tests, windows, macos, linux, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -1,0 +1,79 @@
+# Unit tests plus the real-window tests: tests/gui_test.py (GTK + WebKitGTK under Xvfb) and
+# tests/qt_gui_test.py (PySide6 + QtWebEngine, offscreen). Both include the preview-safety checks
+# (CSP nonce, link rules, share guard), so a change that lets a document run scripts again fails here.
+# Runs on pushes to other branches and on pull requests; release.yml calls it on every push to main
+# and builds nothing unless it passes.
+name: Tests
+
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install markdown pygments
+      - run: python -m unittest discover tests
+
+  gtk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # System Python, because gi (PyGObject) comes from apt. Same packages the .deb depends on.
+      - name: Install GTK, WebKitGTK and Xvfb
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends xvfb xauth dbus-x11 \
+            python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 python3-markdown python3-pygments \
+            fonts-dejavu-core
+      - name: Fake xdg-open and gio (nothing may really launch)
+        run: tests/ci/fake-launchers.sh
+      - name: GTK window tests
+        env:
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"   # bubblewrap can't run on the runner; CSP is checked either way
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- /usr/bin/python3 tests/gui_test.py
+      - name: Check that no app was launched
+        if: always()
+        run: tests/ci/fake-launchers.sh --check
+
+  qt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install QtWebEngine's system libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgl1 libxkbcommon0 libnss3 \
+            libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 libasound2t64 libgbm1 \
+            libfontconfig1 libdbus-1-3 fonts-dejavu-core
+      # Same spec as the Windows/macOS release builds, so the tests see what ships.
+      - run: pip install "pyside6>=6.8" markdown pygments
+      - name: Fake xdg-open and gio (nothing may really launch)
+        run: tests/ci/fake-launchers.sh
+      - name: Qt window tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_CHROMIUM_FLAGS: --disable-gpu
+          QTWEBENGINE_DISABLE_SANDBOX: "1"   # the runner blocks Chromium's user-namespace sandbox
+        run: python tests/qt_gui_test.py
+      - name: Check that no app was launched
+        if: always()
+        run: tests/ci/fake-launchers.sh --check
