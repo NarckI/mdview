@@ -946,6 +946,21 @@ class AlertsAndExport(unittest.TestCase):
         self.assertEqual(M.render_body(text).count("<blockquote"), 4)
         self.assertEqual([b[0] for b in M.scan_tree(text)[0]], [0, 2, 5, 8])
 
+    def test_pdf_name(self):
+        from types import SimpleNamespace
+        self.assertEqual(M.pdf_name(SimpleNamespace(path="dir/a.b.md")), "dir/a.b.pdf")
+        self.assertEqual(os.path.basename(M.pdf_name(SimpleNamespace(path=None, untitled="New"))), "New.pdf")
+
+    def test_print_keys(self):
+        self.assertEqual(M.default_keys("print"), ["Ctrl+P"])
+        self.assertEqual(M.default_keys("export_pdf"), ["Ctrl+Shift+P"])
+
+    def test_print_styles(self):
+        css = M.render("# Paper", theme="dark", width="wide").split("@media print {")[1].split("</style>")[0]
+        for rule in ('[data-theme="dark"]', '--bg:#ffffff', 'mark.mdfind.cur', 'break-inside: avoid',
+                     'break-after: avoid', '.mermaid-block', 'max-width:none', '.btn-copy'):
+            self.assertIn(rule, css)
+
     def test_standalone(self):
         text = "# Title\n\n![pic](img/p.png) $x^2$\n\n```mermaid\ngraph TD\nA-->B\n```"
         page = M.export_html(text, "<a&b>", "dark", "wide")

@@ -266,7 +266,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 10 and "export" in w.menu_keys, "menu has its items")
+    check(len(w.menu.get_children()) == 12 and {"export", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -675,6 +675,11 @@ def fake_main():
         math_test(w)
         mermaid_test(w)
         doc_files_test(w)
+        from print_checks import print_checks
+        from unittest.mock import patch
+        from gi.repository import WebKit2
+        cancel = patch.object(WebKit2.PrintOperation, "run_dialog", return_value=WebKit2.PrintOperationResponse.CANCEL)
+        print_checks(w, D, check, until, js, cancel)
         reading_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")

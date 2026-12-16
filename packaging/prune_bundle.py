@@ -6,6 +6,8 @@ import re
 import shutil
 import sys
 
+# QtPdf is the viewer. WebEngine writes PDFs itself. Keep QtPrintSupport and
+# the printsupport plugins for native printing. The frozen smoke test checks both APIs.
 UNUSED = re.compile(r"^(lib)?(Py)?Qt6?(3D|Charts|DataVisualization|Graphs|Location|Multimedia|Quick3D|Pdf|Sensors|"
                     r"SerialPort|SerialBus|Bluetooth|Nfc|RemoteObjects|Scxml|StateMachine|TextToSpeech|"
                     r"VirtualKeyboard|Lottie|SpatialAudio|HttpServer|Designer|UiTools|ShaderTools|Labs|WebView)",

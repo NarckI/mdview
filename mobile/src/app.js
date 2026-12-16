@@ -171,13 +171,22 @@ function renderMermaid(root, redo) {
       if (!m.isConnected) continue;
       m.classList.add("mermaid-done");
       const key = theme + "\n" + m.mdSrc;
-      if (mermaidSvg.has(key)) { m.innerHTML = mermaidSvg.get(key); m.classList.remove("mermaid-error"); continue; }
+      if (mermaidSvg.has(key)) {
+        m.mdTheme = theme;
+        m.innerHTML = mermaidSvg.get(key);
+        m.classList.remove("mermaid-error");
+        continue;
+      }
       mermaid.render("mdmm" + (++mermaidN), m.mdSrc).then(({ svg }) => {
         mermaidSvg.set(key, svg);
         if (mermaidSvg.size > 60) mermaidSvg.delete(mermaidSvg.keys().next().value);
-        if (m.isConnected && mermaidTheme + "\n" + m.mdSrc === key) { m.innerHTML = svg; m.classList.remove("mermaid-error"); }
+        if (m.isConnected && mermaidTheme + "\n" + m.mdSrc === key) {
+          m.mdTheme = theme;
+          m.innerHTML = svg;
+          m.classList.remove("mermaid-error");
+        }
       }, (err) => {
-        m.textContent = m.mdSrc; m.classList.add("mermaid-error");
+        m.mdTheme = theme; m.textContent = m.mdSrc; m.classList.add("mermaid-error");
         const msg = document.createElement("div"); msg.className = "mermaid-msg";
         msg.textContent = String((err && err.message) || err).split("\n").slice(0, 4).join("\n");
         m.appendChild(msg);
@@ -234,24 +243,54 @@ function rememberPlace() {
   try { localStorage.setItem("mdview.positions", JSON.stringify(list)); } catch {}
 }
 
-function restorePlace() {
+async function waitForLayout(cancelled, redraw = false) {
+  const start = Date.now();
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  while (!cancelled() && Date.now() - start < 4000) {
+    const pending = document.fonts.status === "loading" ||
+      [...el.article.querySelectorAll("img")].some(i => !i.complete) ||
+      [...el.article.querySelectorAll(".mermaid-block")].some(m =>
+        !m.querySelector("svg,.mermaid-msg") || (redraw && m.mdTheme !== "default" && Date.now() - start < 2000));
+    if (!pending) break;
+    await new Promise(resolve => setTimeout(resolve, 80));
+  }
+}
+
+async function restorePlace() {
   const place = doc.uri && positions().find(p => p.uri === doc.uri);
   if (!place) return;
   restoring = place;
-  const deadline = Date.now() + 4000;
-  function check() {
-    if (restoring !== place) return;
-    if (document.body.dataset.mode !== "edit" && Date.now() < deadline &&
-        (document.fonts.status === "loading" || [...el.article.querySelectorAll("img")].some(i => !i.complete) ||
-         [...el.article.querySelectorAll(".mermaid-block")].some(m => !m.querySelector("svg,.mermaid-msg")))) {
-      setTimeout(check, 80);
-      return;
+  await waitForLayout(() => restoring !== place || document.body.dataset.mode === "edit");
+  if (restoring !== place) return;
+  restoring = null;
+  if (doc.mode === "edit") scrollEditorToLine(place.line, true);
+  if (document.body.dataset.mode !== "edit") scrollPreviewToLine(place.line, place.offset);
+}
+
+async function printDoc() {
+  closeDrawer();
+  const root = document.documentElement;
+  if (!doc.open || root.classList.contains("printing")) return;
+  const theme = root.getAttribute("data-theme");
+  root.classList.add("printing");
+  try {
+    if (isDark()) {
+      root.dataset.theme = "light";
+      await Promise.resolve(); // Let the theme observer start redraws before rendering new blocks.
     }
-    restoring = null;
-    if (doc.mode === "edit") scrollEditorToLine(place.line, true);
-    if (document.body.dataset.mode !== "edit") scrollPreviewToLine(place.line, place.offset);
+    if (doc.mode === "edit") render();
+    const article = el.article.firstChild;
+    const cancelled = () => !doc.open || el.article.firstChild !== article;
+    await waitForLayout(cancelled, true);
+    if (cancelled()) return toast("Document changed. Try printing again.");
+    await MdFile.print({ name: doc.name });
+  } catch (e) {
+    toast(msg(e));
+  } finally {
+    root.classList.remove("printing");
+    if (theme === null) root.removeAttribute("data-theme");
+    else if (root.dataset.theme !== theme) root.dataset.theme = theme;
   }
-  requestAnimationFrame(check);
 }
 
 for (const pane of [el.preview, el.editor]) {
@@ -807,6 +846,7 @@ function wire() {
   el.update.onclick = showUpdate;
   for (const id of ["#w-open", "#d-open"]) $(id).onclick = () => { closeDrawer(); openPicker(); };
   for (const id of ["#w-new", "#d-new"]) $(id).onclick = () => { closeDrawer(); newDoc(); };
+  $("#d-print").onclick = printDoc;
   $("#d-saveas").onclick = () => { closeDrawer(); if (doc.open) saveAs(); };
   $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
   $("#d-replace").onclick = () => { closeDrawer(); if (doc.open) { if (doc.mode !== "edit") setMode("edit"); openFind(true); } };

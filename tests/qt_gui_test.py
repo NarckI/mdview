@@ -284,7 +284,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 9 and "export" in w.menu_keys, "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 11 and {"export", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -595,6 +595,11 @@ def reading_test(w):
     w.close_doc(next(tab for tab in w.docs if tab.path == second))
     w.set_setting("restore_tabs", False)
 
+from print_checks import print_checks
+from unittest.mock import patch
+from PySide6.QtPrintSupport import QPrintDialog
+cancel = patch.object(QPrintDialog, "exec", return_value=0)
+print_checks(w, D, check, until, js, cancel)
 reading_test(w)
 
 print("\n%d failure(s)" % len(fails))

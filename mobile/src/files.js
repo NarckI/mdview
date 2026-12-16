@@ -36,6 +36,7 @@ const web = {
     web._mem[uri] = text;
     return { uri, name: a.download, writable: false };
   },
+  async print() { return window.print(); },
   async launchFile() { return {}; },
   async openUrl({ url }) { window.open(url, "_blank", "noopener"); },
   async addListener() { return { remove() {} }; },

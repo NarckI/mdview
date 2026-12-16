@@ -7,6 +7,13 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.ParcelFileDescriptor;
+import android.print.PageRange;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintManager;
 import android.provider.OpenableColumns;
 
 import androidx.activity.result.ActivityResult;
@@ -26,6 +33,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Files for the web UI (src/files.js), through the Storage Access Framework:
@@ -216,6 +224,59 @@ public class MdFilePlugin extends Plugin {
             } catch (Exception ignored) { }
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void print(PluginCall call) {
+        Activity activity = getActivity();
+        activity.runOnUiThread(() -> {
+            PrintManager manager = (PrintManager) activity.getSystemService(Context.PRINT_SERVICE);
+            if (manager == null) {
+                call.reject("Printing is unavailable on this device");
+                return;
+            }
+            String name = call.getString("name", "").trim();
+            int dot = name.lastIndexOf('.');
+            String jobName = dot > 0 ? name.substring(0, dot).trim() : name;
+            if (jobName.isEmpty()) jobName = "mdview";
+            PrintDocumentAdapter adapter = bridge.getWebView().createPrintDocumentAdapter(jobName);
+            // Android lays out the WebView after print() returns. Keep Mermaid in the light
+            // theme until the print UI finishes, including when the user cancels.
+            AtomicBoolean settled = new AtomicBoolean();
+            PrintDocumentAdapter wrapper = new PrintDocumentAdapter() {
+                @Override
+                public void onStart() {
+                    adapter.onStart();
+                }
+
+                @Override
+                public void onLayout(PrintAttributes oldAttributes, PrintAttributes newAttributes,
+                        CancellationSignal cancellationSignal, LayoutResultCallback callback, Bundle extras) {
+                    adapter.onLayout(oldAttributes, newAttributes, cancellationSignal, callback, extras);
+                }
+
+                @Override
+                public void onWrite(PageRange[] pages, ParcelFileDescriptor destination,
+                        CancellationSignal cancellationSignal, WriteResultCallback callback) {
+                    adapter.onWrite(pages, destination, cancellationSignal, callback);
+                }
+
+                @Override
+                public void onFinish() {
+                    if (!settled.compareAndSet(false, true)) return;
+                    try {
+                        adapter.onFinish();
+                    } finally {
+                        call.resolve();
+                    }
+                }
+            };
+            try {
+                manager.print(jobName, wrapper, new PrintAttributes.Builder().build());
+            } catch (Exception e) {
+                if (settled.compareAndSet(false, true)) call.reject(message(e));
+            }
+        });
     }
 
     @PluginMethod

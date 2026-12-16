@@ -6,14 +6,16 @@
   --t-comment:#59636e; --t-keyword:#cf222e; --t-string:#0a3069; --t-const:#0550ae;
   --t-entity:#8250df; --t-var:#953800; --t-tag:#116329;
   --bar:#f6f8fa; --accent:#1f883d; --accent-fg:#fff; --scrim:rgba(0,0,0,.35); }
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
-  --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
-  --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
-  --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787;
-  --bar:#151b23; --accent:#238636; --accent-fg:#fff; --scrim:rgba(0,0,0,.55); }
-@media (prefers-color-scheme: dark) {
+@media screen {
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
+    --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
+    --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
+    --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787;
+    --bar:#151b23; --accent:#238636; --accent-fg:#fff; --scrim:rgba(0,0,0,.55); }
+}
+@media screen and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
@@ -203,3 +205,23 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
 #outline { max-height: 36vh; overflow-y: auto; }
 #outline button { overflow-wrap: anywhere; }
 #outline [aria-current] { background: var(--code); font-weight: 600; }
+
+/* Lay out fonts and diagrams even when the phone editor hides the preview. */
+@media screen {
+  .printing body[data-mode="edit"] #preview {
+    display: block; position: absolute; inset: 0; visibility: hidden;
+  }
+}
+
+@page { margin: 15mm; }
+@media print {
+  body > :not(#main), #main > :not(#preview), .btn-copy { display: none !important; }
+  html, body, #main, #preview { display: block; height: auto; overflow: visible; padding: 0; }
+  .markdown { max-width: none; }
+  .markdown mark.mdfind { background: transparent !important; color: inherit !important; box-shadow: none; }
+  .markdown pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
+  .markdown table { display: table; overflow: visible; overflow-wrap: anywhere; }
+  .markdown .math-display, .markdown .math-block, .markdown .mermaid-block { overflow: visible; }
+  pre, tr, img, .katex-display, .math-block, .mermaid-block { break-inside: avoid; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+}

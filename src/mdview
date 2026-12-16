@@ -23,13 +23,15 @@ import zipfile
 
 import markdown
 
-CSS = """
-:root, :root[data-theme="light"] {
+LIGHT_COLORS = """
   color-scheme: light;
   --bg:#ffffff; --fg:#1f2328; --muted:#59636e; --border:#d1d9e0; --code:#f6f8fa; --link:#0969da;
   --alert-tip:#1a7f37; --alert-important:#8250df; --alert-warning:#9a6700; --alert-caution:#cf222e;
   --t-comment:#59636e; --t-keyword:#cf222e; --t-string:#0a3069; --t-const:#0550ae;
-  --t-entity:#8250df; --t-var:#953800; --t-tag:#116329; }
+  --t-entity:#8250df; --t-var:#953800; --t-tag:#116329;"""
+
+CSS = """
+:root, :root[data-theme="light"] {""" + LIGHT_COLORS + """ }
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
@@ -77,7 +79,6 @@ pre code { background:none; padding:0; font-size:85%; }
 .codehilite:hover .btn-copy, .wrap-code:hover .btn-copy, .btn-copy:focus, .btn-copy.done { opacity:1; }
 .btn-copy:hover { color:var(--fg); }
 .btn-copy.done { color:var(--t-tag); } .btn-copy.done::after { content:"Copied \\2713"; }
-@media print { .btn-copy { display:none; } }
 section.mdchunk { display:contents; }   /* large files: render pieces, invisible to the layout */
 /* find matches; !important beats the code-token colours ([class^="m"] also matches "mdfind") */
 mark.mdfind { background:#ffe14d !important; color:#000 !important; border-radius:2px;
@@ -112,6 +113,17 @@ img { max-width:100%; } hr { border:0; border-top:1px solid var(--border); margi
 .codehilite .nt { color:var(--t-tag); }
 .codehilite .gd { color:#cf222e; } .codehilite .gi { color:#1a7f37; }
 .codehilite .err { color:inherit; background:none; }
+@media print {
+  :root, :root[data-theme="dark"], :root:not([data-theme="light"]) {""" + LIGHT_COLORS + """ }
+  body { padding:0; }
+  article { max-width:none !important; }
+  .btn-copy { display:none; }
+  mark.mdfind, mark.mdfind.cur { background:transparent !important; color:inherit !important; box-shadow:none; }
+  pre, code, .codehilite, tr, img, .math-block, .math-display, .mermaid-block { break-inside: avoid; }
+  h1,h2,h3,h4,h5,h6 { break-after: avoid; }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+  table { display:table; overflow:visible; }
+}
 """
 
 JS = """
@@ -191,14 +203,16 @@ function mdMermaid(redo) {
     if (el.mdSrc == null) el.mdSrc = el.textContent;
     el.classList.add('mermaid-done');
     var key = theme + '\\n' + el.mdSrc;
-    if (MDMM.svg[key]) { el.innerHTML = MDMM.svg[key]; el.classList.remove('mermaid-error'); continue; }
+    if (MDMM.svg[key]) { el.mdTheme = theme; el.innerHTML = MDMM.svg[key]; el.classList.remove('mermaid-error'); continue; }
     (function (el, key) {
       mermaid.render('mdmm' + (++MDMM.n), el.mdSrc).then(function (r) {
         if (MDMM.keys.push(key) > 60) delete MDMM.svg[MDMM.keys.shift()];
         MDMM.svg[key] = r.svg;
         if (MDMM.theme + '\\n' + el.mdSrc !== key) return;   /* the theme changed meanwhile */
-        el.innerHTML = r.svg; el.classList.remove('mermaid-error'); MD.pts = null;
+        el.mdTheme = theme; el.innerHTML = r.svg; el.classList.remove('mermaid-error'); MD.pts = null;
       }, function (err) {
+        if (MDMM.theme !== theme) return;
+        el.mdTheme = theme;
         el.textContent = el.mdSrc; el.classList.add('mermaid-error');
         var m = document.createElement('div'); m.className = 'mermaid-msg';
         m.textContent = String((err && err.message) || err).split('\\n').slice(0, 4).join('\\n');
@@ -462,16 +476,28 @@ function mdJump(index) {
   var h = document.querySelector('article').querySelectorAll('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')[index];
   if (h) h.scrollIntoView();
 }
+function mdLayoutPending() {
+  return document.querySelector('.math-inline:not(.math-done),.math-display:not(.math-done),.math-block:not(.math-done)') ||
+      Array.from(document.querySelectorAll('.mermaid-block')).some(function(m) {
+        return m.mdTheme !== (mdDark() ? 'dark' : 'default');
+      }) || Array.from(document.images).some(function(i) { return !i.complete; }) ||
+      (document.fonts && document.fonts.status === 'loading');
+}
+// The old SVG can remain visible until the light version replaces it.
+function mdPreparePrint(token) {
+  document.documentElement.setAttribute('data-theme', 'light');
+  var deadline = Date.now() + 2000;
+  function check() {
+    if (mdLayoutPending() && Date.now() < deadline) { setTimeout(check, 40); return; }
+    window.webkit.messageHandlers.printReady.postMessage(token);
+  }
+  setTimeout(check, 0);
+}
 function mdRestore(place) {
   var deadline = Date.now() + 4000;
   function check() {
     if (MD.restore !== check || (location.hash && typeof place !== 'string')) return;
-    var pending = document.querySelector('.math-inline:not(.math-done),.math-display:not(.math-done),.math-block:not(.math-done)') ||
-      Array.from(document.querySelectorAll('.mermaid-block')).some(function(m) {
-        return !m.querySelector('svg') && !mdHas(m, 'mermaid-error');
-      }) || Array.from(document.images).some(function(i) { return !i.complete; }) ||
-      (document.fonts && document.fonts.status === 'loading');
-    if (pending && Date.now() < deadline) { setTimeout(check, 80); return; }
+    if (mdLayoutPending() && Date.now() < deadline) { setTimeout(check, 80); return; }
     MD.restore = null;
     MD.pts = null;
     if (typeof place === 'string') {
@@ -501,7 +527,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.23.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.24.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1648,6 +1674,8 @@ SHORTCUTS = [
         ("new", ["Ctrl+N"], None, "New blank file in a new tab"),
         ("outline", ["Ctrl+Shift+O"], None, "Toggle outline"),
         ("export", ["Ctrl+Shift+E"], None, "Export HTML…"),
+        ("print", ["Ctrl+P"], None, "Print…"),
+        ("export_pdf", ["Ctrl+Shift+P"], None, "Export PDF…"),
         ("open", ["Ctrl+O"], None, "Open a file in a new tab"),
         ("save", ["Ctrl+S"], None, "Save"),
         ("reload", ["Ctrl+R"], None, "Reload from disk"),
@@ -2620,6 +2648,10 @@ def dropped_paths(uris):
 
 def export_name(doc):
     return os.path.splitext(doc.path)[0] + ".html" if doc.path else os.path.join(start_dir(), doc.untitled + ".html")
+
+
+def pdf_name(doc):
+    return os.path.splitext(export_name(doc))[0] + ".pdf"
 
 
 def write_export(win, doc, dest):
@@ -3670,7 +3702,7 @@ class ReadingDoc:
     heading_lines = ()
     reading_line = 0
     pending_place = None
-    reading_ready = False
+    reading_ready = updating_preview = False
 
     def navigate(self, path, anchor=""):
         """Follow a link inside this tab, remembering where we came from."""
@@ -3751,6 +3783,7 @@ class ReadingDoc:
 
     def apply_large(self, gen, ops, starts, total, final, refs):
         if gen == self.render_gen:
+            self.updating_preview = False
             self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
             self.chunks, self.refs = final, refs
             for at, count, items in ops:
@@ -3770,7 +3803,106 @@ class ReadingDoc:
                 % (json.dumps(body), tag))
 
 
+class PrintJob:
+    """Keep native objects alive through completion. Publish only a complete PDF."""
+    def __init__(self, win, doc, dest):
+        self.win, self.doc, self.dest = win, doc, dest
+        self.token = secrets.token_hex(12)
+        self.output = None
+        self.signal = self.callback = self.restore = None
+
+    def listen(self, signal, callback):
+        self.signal, self.callback = signal, callback
+        signal.connect(callback)
+
+    def finish(self, error=None):
+        if self.win.print_job is not self:
+            return
+        self.win.print_job = None
+        self.operation = None   # release WebKit operation and its signal callbacks
+        if self.restore is not None:   # Qt: the page background colour (it fills the PDF margins)
+            self.restore()
+            self.restore = None
+        if self.signal is not None:
+            self.signal.disconnect(self.callback)
+            self.signal = self.callback = None
+        if self.doc in self.win.docs:
+            theme = self.win.page_theme()
+            self.doc.js("document.documentElement.removeAttribute('data-theme')" if theme == "auto" else
+                        "document.documentElement.setAttribute('data-theme', '%s')" % theme)
+        if self.output:
+            try:
+                if not error:
+                    with open(self.output, "rb") as f:
+                        if f.read(4) != b"%PDF":
+                            raise OSError("No PDF was written.")
+                    os.replace(self.output, self.dest)
+            except OSError as exc:
+                error = str(exc)
+            finally:
+                try:
+                    os.unlink(self.output)
+                except OSError:
+                    pass
+        if error:
+            action = "export PDF" if self.dest else "print"
+            self.win.message(f"Could not {action}: {error}")
+
+
 class ReadingWindow:
+    print_job = None
+
+    def printable(self, d):
+        if not d or d.load_failed or d not in self.docs:
+            return False
+        if not d.reading_ready or (d.large and d.streaming) or d.updating_preview or d.preview_busy():
+            self.message("The preview is still loading. Please try again shortly.")
+            return False
+        return True
+
+    def export_dialog(self):
+        d = self.doc
+        if d and not d.load_failed:
+            write_export(self, d, self.choose_export("Export HTML", export_name(d), "HTML (*.html)"))
+
+    def pdf_dialog(self):
+        d = self.doc
+        if self.printable(d):
+            self.write_pdf(d, self.choose_export("Export PDF", pdf_name(d), "PDF (*.pdf)"))
+
+    def print_dialog(self):
+        self.prepare_print(self.doc, None)
+
+    def write_pdf(self, d, dest):
+        if dest:
+            self.prepare_print(d, os.path.abspath(dest))
+
+    def prepare_print(self, d, dest):
+        if not self.printable(d):
+            return
+        if self.print_job:
+            return self.message("A print job is already in progress.")
+        if dest and d.path and os.path.normcase(os.path.realpath(dest)) == os.path.normcase(os.path.realpath(d.path)):
+            return self.message("Choose a different name to avoid overwriting the source file.")
+        job = self.print_job = PrintJob(self, d, dest)
+        d.js("mdPreparePrint('%s')" % job.token)
+        self.print_timeout(lambda: job.finish("Preview unavailable. Please try again.") if job.token else None)
+
+    def print_ready(self, d, token):
+        job = self.print_job
+        if not job or job.doc is not d or not job.token or token != job.token:
+            return
+        job.token = None
+        if not self.printable(d):
+            return job.finish()
+        try:
+            if job.dest:
+                fd, job.output = tempfile.mkstemp(dir=os.path.dirname(job.dest), suffix=".pdf")
+                os.close(fd)
+            self.start_print(job)
+        except Exception as exc:
+            job.finish(str(exc))
+
     history_pending = False
 
     def schedule_history(self):
@@ -3980,6 +4112,8 @@ def run(argv):
             ucm.connect("script-message-received::copy", self.on_copy)
             ucm.register_script_message_handler("find")
             ucm.connect("script-message-received::find", self.on_find_msg)
+            ucm.register_script_message_handler("printReady")
+            ucm.connect("script-message-received::printReady", self.on_print_ready)
             ucm.register_script_message_handler("lib")
             ucm.connect("script-message-received::lib", self.on_lib)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
@@ -4039,6 +4173,7 @@ def run(argv):
             self.dirty = False
             self.update_label()
             self.shown = self.path
+            self.reading_ready = self.updating_preview = False
             self.view.load_html(render("", self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
 
         def js(self, code):
@@ -4198,6 +4333,7 @@ def run(argv):
             self.update_label()
             if first:   # it has a folder now, so relative links and images must resolve against it
                 self.shown = self.path
+                self.reading_ready = self.updating_preview = False
                 self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self), self.base_uri())
             if self.large and self.preview_id:   # bring the preview up to date now
                 GLib.source_remove(self.preview_id)
@@ -4254,6 +4390,7 @@ def run(argv):
                 self.loading = False
             self.dirty = False
             self.update_label()
+            self.reading_ready = self.updating_preview = False
             self.view.load_html(render(text, os.path.basename(path), self.win.theme, self.win.settings["preview_width"], self),
                                 Gio.File.new_for_path(path).get_uri())
             self.run_highlight()
@@ -4277,6 +4414,7 @@ def run(argv):
                 else:
                     if not self.ready:
                         self.ensure_buffer()
+                    self.reading_ready = self.updating_preview = False
                     self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self), self.base_uri())
             elif large:
                 self.update_large()
@@ -4318,6 +4456,7 @@ def run(argv):
             self.chunks, self.refs = [], doc_refs(text)
             self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
+            self.reading_ready = self.updating_preview = False
             self.view.load_html(render_shell(os.path.basename(self.path), self.win.theme, self.win.settings["preview_width"]),
                                 Gio.File.new_for_path(self.path).get_uri())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
@@ -4349,6 +4488,7 @@ def run(argv):
             plan = large_update_plan(self.chunks, self.refs, text)
             if plan is None:
                 return False
+            self.updating_preview = True
             ops, final, starts, total, refs = plan
             self.render_gen += 1
             gen = self.render_gen
@@ -4439,6 +4579,13 @@ def run(argv):
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(val.to_string(), -1)
             except (AttributeError, TypeError):
                 pass
+
+        def on_print_ready(self, ucm, result):
+            token = result.get_js_value().to_string()
+            GLib.idle_add(self.win.print_ready, self, token)
+
+        def preview_busy(self):
+            return self.preview_id or self.view.is_loading()
 
         def on_lib(self, ucm, result):   # the page has math and asks for KaTeX (see mdNeed)
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
@@ -4581,6 +4728,7 @@ def run(argv):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
             self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
@@ -4623,6 +4771,8 @@ def run(argv):
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
             for label, aid, fn in (("Outline", "outline", self.toggle_outline),
                                    ("Export HTML…", "export", self.export_dialog),
+                                   ("Print…", "print", self.print_dialog),
+                                   ("Export PDF…", "export_pdf", self.pdf_dialog),
                                    ("Preferences", "preferences", self.show_preferences),
                                    ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts),
                                    (None, None, None),
@@ -5307,6 +5457,9 @@ def run(argv):
 
         def confirm_discard(self, d):
             """True if it is OK to close this document."""
+            if self.print_job and self.print_job.doc is d:
+                self.message("Please wait for printing to finish before leaving this document.")
+                return False
             if not d.dirty:
                 return True
             self.select(d)
@@ -5978,19 +6131,42 @@ def run(argv):
             for path in dropped_paths(data.get_uris() or []):
                 self.open_path(path)
 
-        def export_dialog(self):
-            d = self.doc
-            if not d or d.load_failed:
-                return
-            dlg = Gtk.FileChooserDialog(title="Export HTML", parent=self, action=Gtk.FileChooserAction.SAVE)
+        def page_theme(self):
+            return self.theme
+
+        def print_timeout(self, fn):
+            GLib.timeout_add(5000, fn)
+
+        def start_print(self, job):
+            op = job.operation = WebKit2.PrintOperation.new(job.doc.view)
+            op.connect("failed", lambda op, err: job.finish(err.message))
+            op.connect("finished", lambda op: job.finish())
+            setup = Gtk.PageSetup()
+            setup.set_paper_size(Gtk.PaperSize.new(Gtk.PaperSize.get_default()))
+            for margin in (setup.set_top_margin, setup.set_bottom_margin,
+                           setup.set_left_margin, setup.set_right_margin):
+                margin(15, Gtk.Unit.MM)
+            op.set_page_setup(setup)
+            if job.output:
+                settings = Gtk.PrintSettings()
+                settings.set_printer("Print to File")
+                settings.set(Gtk.PRINT_SETTINGS_OUTPUT_FILE_FORMAT, "pdf")
+                settings.set(Gtk.PRINT_SETTINGS_OUTPUT_URI, Gio.File.new_for_path(job.output).get_uri())
+                op.set_print_settings(settings)
+                op.print_()
+            elif op.run_dialog(self) == WebKit2.PrintOperationResponse.CANCEL:
+                job.finish()
+
+        def choose_export(self, title, path, pattern):
+            dlg = Gtk.FileChooserDialog(title=title, parent=self, action=Gtk.FileChooserAction.SAVE)
             dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Export", Gtk.ResponseType.OK)
             dlg.set_do_overwrite_confirmation(True)
-            folder, name = os.path.split(export_name(d))
+            folder, name = os.path.split(path)
             dlg.set_current_folder(folder)
             dlg.set_current_name(name)
             dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
             dlg.destroy()
-            write_export(self, d, dest)
+            return dest
 
         def open_dialog(self):
             dlg = Gtk.FileChooserDialog(title="Open Markdown", parent=self, action=Gtk.FileChooserAction.OPEN)
@@ -6062,7 +6238,7 @@ def run_qt(argv):
     # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib')}};"
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady')}};"
               " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
               " document.addEventListener('click', function(e){"
               "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
@@ -6445,6 +6621,7 @@ def run_qt(argv):
                 self.pending_text = text
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
+            self.reading_ready = self.updating_preview = False
             self.view.setHtml(html, self.base_url())
 
         def new_blank(self, path=None):
@@ -6717,6 +6894,7 @@ def run_qt(argv):
             self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
             self.pending_text = None
+            self.reading_ready = self.updating_preview = False
             self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
@@ -6745,6 +6923,7 @@ def run_qt(argv):
             plan = large_update_plan(self.chunks, self.refs, text)
             if plan is None:
                 return
+            self.updating_preview = True
             ops, final, starts, total, refs = plan
             self.render_gen += 1
             gen = self.render_gen
@@ -6819,6 +6998,9 @@ def run_qt(argv):
             ratio = min(1.0, max(0.0, sb.value() / sb.maximum())) if sb.maximum() > 0 else 0.0
             self.js("mdScroll(%f,%f)" % (self.top_line(), ratio))
 
+        def preview_busy(self):
+            return self.preview_timer.isActive() or self.page.isLoading()
+
         def on_message(self, name, data):
             if name == "copy":   # copy button on a code block
                 QGuiApplication.clipboard().setText(data)
@@ -6829,6 +7011,8 @@ def run_qt(argv):
                     pass
             elif name == "scroll":
                 self.on_preview_scroll(data)
+            elif name == "printReady":
+                QTimer.singleShot(0, lambda: self.win.print_ready(self, data))
             elif name == "lib":   # the page has math and asks for KaTeX (see mdNeed)
                 code = lib_js(data)
                 if code:
@@ -6989,6 +7173,7 @@ def run_qt(argv):
                     sc.activated.connect(fn)
 
             self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
@@ -7312,6 +7497,9 @@ def run_qt(argv):
                 self.tabs.setCurrentIndex((self.tabs.currentIndex() + delta) % n)
 
         def confirm_discard(self, d):
+            if self.print_job and self.print_job.doc is d:
+                self.message("Please wait for printing to finish before leaving this document.")
+                return False
             if not d.dirty:
                 return True
             self.select(d)
@@ -7356,6 +7544,8 @@ def run_qt(argv):
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
             items = (("Outline", "outline", self.toggle_outline, None),
                      ("Export HTML…", "export", self.export_dialog, None),
+                     ("Print…", "print", self.print_dialog, None),
+                     ("Export PDF…", "export_pdf", self.pdf_dialog, None),
                      ("Preferences...", "preferences", self.show_preferences, "PreferencesRole"),
                      ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts, None),
                      (None, None, None, None),
@@ -8303,12 +8493,42 @@ def run_qt(argv):
                 for path in paths:
                     self.open_path(path)
 
-        def export_dialog(self):
-            d = self.doc
-            if not d or d.load_failed:
+        def print_timeout(self, fn):
+            QTimer.singleShot(5000, fn)
+
+        def start_print(self, job):
+            from PySide6.QtCore import QLocale, QMarginsF
+            from PySide6.QtGui import QPageLayout, QPageSize
+            country = QLocale.Country
+            letter = QLocale.system().territory() in (country.UnitedStates, country.Canada,
+                                                       country.Mexico, country.Philippines)
+            size = QPageSize.PageSizeId
+            layout = QPageLayout(QPageSize(size.Letter if letter else size.A4),
+                                 QPageLayout.Orientation.Portrait, QMarginsF(15, 15, 15, 15),
+                                 QPageLayout.Unit.Millimeter)
+            d = job.doc
+            old_bg = d.page.backgroundColor()   # a dark page background would fill the paper margins
+            d.page.setBackgroundColor(QColor("#ffffff"))
+            job.restore = lambda: d.page.setBackgroundColor(old_bg)
+            if job.output:
+                def written(path, ok):
+                    if os.path.normpath(path) == job.output:
+                        job.finish(None if ok else "The PDF writer failed.")
+                job.listen(d.page.pdfPrintingFinished, written)
+                d.page.printToPdf(job.output, layout)
                 return
-            dest, _ = QFileDialog.getSaveFileName(self, "Export HTML", export_name(d), "HTML (*.html)")
-            write_export(self, d, dest)
+
+            from PySide6.QtPrintSupport import QPrinter, QPrintDialog
+            job.printer = QPrinter()
+            job.printer.setPageLayout(layout)
+            if QPrintDialog(job.printer, self).exec() != QDialog.DialogCode.Accepted:
+                return job.finish()
+            job.listen(d.view.printFinished, lambda ok: job.finish(None if ok else "Printing failed."))
+            d.view.print(job.printer)
+
+        def choose_export(self, title, path, pattern):
+            dest, _ = QFileDialog.getSaveFileName(self, title, path, pattern)
+            return dest
 
         def open_dialog(self):
             paths, _ = QFileDialog.getOpenFileNames(
@@ -8369,7 +8589,26 @@ def run_qt(argv):
             except ValueError:
                 r = {}
             if r.get("h") == "Smoke test" and r.get("code") and r.get("table") and r.get("bridge") and r.get("math") and r.get("mermaid") and d.hl_lines:
-                finish(True, v)
+                # Check the optional native dialog module in frozen builds without opening it.
+                try:
+                    from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+                except ImportError as exc:
+                    return finish(False, str(exc))
+                # Exercise the same asynchronous PDF path after bundle pruning.
+                dest = os.path.join(tmp, "smoke.pdf")
+                w.message = lambda msg: finish(False, msg)
+
+                def check_pdf():
+                    if w.print_job and time.monotonic() - start < 90:
+                        QTimer.singleShot(100, check_pdf)
+                        return
+                    try:
+                        with open(dest, "rb") as f:
+                            finish(f.read(4) == b"%PDF", v)
+                    except OSError as exc:
+                        finish(False, str(exc))
+                w.write_pdf(d, dest)
+                QTimer.singleShot(100, check_pdf)
             elif time.monotonic() - start > 90:
                 finish(False, v)
             else:

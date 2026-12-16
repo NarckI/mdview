@@ -13,6 +13,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - GitHub-style rendering and heading anchors, so `[link](#some-heading)` jumps work
 - GitHub alerts on desktop and Android. Start a quote with `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` or `> [!CAUTION]` on its own line.
 - Drop Markdown files onto the desktop window to open new tabs or switch to existing ones.
+- **Print…** and **Export PDF…** use the live desktop preview, including rendered math and Mermaid diagrams.
+  Both use light colours on paper, even in dark mode.
 - Choose **Export HTML…** from the desktop ☰ menu to save the current document with its theme and no app JavaScript.
   Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
@@ -171,6 +173,7 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
+- Choose **☰ → Print or save as PDF…** to print the rendered document or select **Save as PDF** in Android’s print dialog.
 - Shows **⬆ x.y.z** when a newer release is out; **Download** fetches the APK in the browser.
 - Not yet: following links to other local files and showing images with relative paths (Android only gives the app
   the one file, not its folder), large-file mode, editor colouring.
@@ -227,6 +230,8 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+N` | New blank file (in a new tab) |
 | `Ctrl+O` | Open a file (in a new tab) |
 | `Ctrl+Shift+E` | Export HTML… |
+| `Ctrl+P` | Print… |
+| `Ctrl+Shift+P` | Export PDF… |
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+Shift+T` | Reopen the last closed tab (with its undo history) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to the previous / next tab in most-recently-used order (hold `Ctrl`, tap `Tab` to go further back, release to switch, `Esc` to cancel) |
