@@ -113,3 +113,16 @@ test("mermaid: ```mermaid becomes a .mermaid-block with the escaped source and i
   assert.match(html, /<div class="mermaid-block" data-line="2">graph TD\n  A--&gt;B &amp; C&lt;D<\/div>/);
   assert.doesNotMatch(renderBody("```text\nmermaid\n```\n"), /mermaid-block/);
 });
+
+test("GitHub alerts require a standalone marker on the first quote line", () => {
+  for (const name of ["Note", "Tip", "Important", "Warning", "Caution"]) {
+    const html = renderBody(`> [!${name}]  \n> **body**\n>\n> more`);
+    assert.ok(html.includes(`class="markdown-alert markdown-alert-${name.toLowerCase()}"`));
+    assert.match(html, new RegExp(`<p class="markdown-alert-title">.+ ${name}</p>`));
+    assert.match(html, /<p><strong>body<\/strong><\/p>\s*<p>more<\/p>/);
+    assert.match(html, /data-line="0"/);
+  }
+  assert.match(renderBody("> [!TIP]\n>\n> - item"), /Tip<\/p>\s*<ul>/);
+  for (const text of ["> [!NOTE] same line", "> before\n> [!NOTE]", ">\n> [!NOTE]", "> [!other]", "```\n> [!TIP]\n```"])
+    assert.doesNotMatch(renderBody(text), /markdown-alert/);
+});

@@ -142,6 +142,27 @@ md.inline.ruler.before("escape", "math", (state, silent) => {
 });
 md.renderer.rules.math_inline = (toks, i) => `<span class="math-inline">${escapeHtml(toks[i].content)}</span>`;
 md.renderer.rules.math_display = (toks, i) => `<span class="math-display">${escapeHtml(toks[i].content)}</span>`;
+const alertIcons = { note: "ⓘ", tip: "💡", important: "❕", warning: "⚠", caution: "⛔" };
+
+// Split the first paragraph before inline parsing so the marker can't become a reference link.
+md.core.ruler.before("inline", "alerts", (state) => {
+  const tokens = state.tokens;
+  for (let i = 0; i < tokens.length; i++) {
+    const quote = tokens[i], para = tokens[i + 1], body = tokens[i + 2];
+    if (quote.type !== "blockquote_open" || para?.type !== "paragraph_open" || para.map[0] !== quote.map[0]) continue;
+    const match = /^\[!(note|tip|important|warning|caution)\][ \t]*(?:\n|$)/i.exec(body.content);
+    if (!match) continue;
+    const kind = match[1].toLowerCase();
+    quote.attrSet("class", "markdown-alert markdown-alert-" + kind);
+    const title = new state.Token("alert_title", "p", 0);
+    title.content = alertIcons[kind] + " " + kind[0].toUpperCase() + kind.slice(1);
+    title.level = para.level;
+    body.content = body.content.slice(match[0].length);
+    tokens.splice(i + 1, body.content ? 0 : 3, title);
+  }
+});
+md.renderer.rules.alert_title = (tokens, i) => `<p class="markdown-alert-title">${tokens[i].content}</p>\n`;
+
 
 // data-line on every block (source line, 0-based) so edit <-> preview can keep the same place.
 md.core.ruler.push("data_line", (state) => {

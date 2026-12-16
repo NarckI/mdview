@@ -925,3 +925,42 @@ class SelfUpdate(unittest.TestCase):
             self.assertEqual(M.take_reopen(p), ([], 0))   # too old
         finally:
             M.time.time = real
+
+
+class AlertsAndExport(unittest.TestCase):
+    def test_alerts(self):
+        for name in ("Note", "Tip", "Important", "Warning", "Caution"):
+            text = f"> [!{name}]  \n> **body**\n>\n> more"
+            body = M.render_body(text)
+            self.assertIn(f'<blockquote class="markdown-alert markdown-alert-{name.lower()}">', body)
+            self.assertRegex(body, f'<p class="markdown-alert-title">.+ {name}</p>')
+            self.assertIn("<p><strong>body</strong></p>\n<p>more</p>", body)
+            self.assertEqual(M.scan_tree(text)[0][0][2], [[0, "p", 0, name.lower()],
+                                                        [1, "p", 0, "body"], [3, "p", 0, "more"]])
+        self.assertIn("Tip</p>\n<ul>", M.render_body("> [!TIP]\n> - item"))
+        for text in ("> [!NOTE] same line", "> before\n> [!NOTE]", ">\n> [!NOTE]", "> [!other]", "```\n> [!TIP]\n```"):
+            self.assertNotIn("markdown-alert", M.render_body(text))
+
+    def test_separate_quotes(self):
+        text = "> plain\n\n> [!TIP]\n> one\n\n> [!NOTE]\n> two\n\n> plain"
+        self.assertEqual(M.render_body(text).count("<blockquote"), 4)
+        self.assertEqual([b[0] for b in M.scan_tree(text)[0]], [0, 2, 5, 8])
+
+    def test_standalone(self):
+        text = "# Title\n\n![pic](img/p.png) $x^2$\n\n```mermaid\ngraph TD\nA-->B\n```"
+        page = M.export_html(text, "<a&b>", "dark", "wide")
+        for part in ('data-theme="dark"', 'data-width="wide"', "<title>&lt;a&amp;b&gt;</title>",
+                     f"<style>{M.CSS}</style>", 'src="img/p.png"', 'x^2', 'graph TD', "script-src 'none'",
+                     f"<article>{M.render_body(text)}</article>"):
+            self.assertIn(part, page)
+        for part in ("<script", "nonce-", "data-line="):
+            self.assertNotIn(part, page)
+
+    def test_dropped_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "file #1.MD"
+            p.touch()
+            other = p.with_suffix(".txt")
+            other.touch()
+            self.assertEqual(list(M.dropped_paths([p.as_uri(), other.as_uri(), "file://host/share/a.md",
+                                                   "https://example.org/a.md", "file:///missing.md"])), [str(p)])

@@ -166,7 +166,17 @@ def main_test(w):
     check("typed before leaving" in text_of(d) and not d.dirty, "redo, clean again")
 
     # ---------- 4b. undo history survives closing the tab (Ctrl+Shift+T reopens it)
-    other = w.open_path(p2); pump(0.4)
+    from unittest.mock import Mock
+    data = Mock()
+    data.get_uris.return_value = [GLib.filename_to_uri(p2, None)]
+    count = len(w.docs)
+    check(not d.view.drag_dest_get_target_list(), "WebKit leaves file drops to the window")
+    w.on_drop(w, None, 0, 0, data, 0, 0); pump(0.4)
+    other = w.doc
+    check(len(w.docs) == count + 1 and other.path == p2 and d.path == p1, "drop opens another tab")
+    w.select(d)
+    w.on_drop(w, None, 0, 0, data, 0, 0)
+    check(w.doc is other and len(w.docs) == count + 1, "drop selects an existing tab")
     w.close_doc(d); pump(0.3)
     check(d not in w.docs and w.closed_paths[-1] == p1, "closed nested.md")
     d = w.reopen_closed(); pump(0.8)
@@ -256,7 +266,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 7, "menu has its items")
+    check(len(w.menu.get_children()) == 8 and "export" in w.menu_keys, "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -433,6 +443,12 @@ def doc_files_test(w):
     buf = d.buffer
     buf.delete(buf.get_iter_at_line(1), buf.get_iter_at_line(2))
     buf.insert(buf.get_end_iter(), "changed\n")
+    dest = M.export_name(d)
+    M.write_export(w, d, dest)
+    with open(dest, encoding="utf-8") as f:
+        page = f.read()
+    check(dest.endswith("legacy.html") and "changed" in page and "<script" not in page and d.dirty,
+          "HTML export includes unsaved edits and keeps the tab dirty")
     d.save()
     with open(p, "rb") as f:
         check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")

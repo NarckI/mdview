@@ -164,8 +164,19 @@ check(len(w.docs) == 1 and w.doc is d, "closing a tab goes back to the previous 
 # ---- Ctrl+Tab (most recently used order), Ctrl+scroll, mouse back button ----
 from PySide6.QtCore import QPoint, QPointF, Qt   # noqa: E402
 from PySide6.QtGui import QMouseEvent, QWheelEvent  # noqa: E402
-w.open_path(B)
-check(w.doc.path == B, "second tab open")
+from PySide6.QtCore import QMimeData
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+mime = QMimeData()
+mime.setUrls([QUrl.fromLocalFile(B)])
+args = (Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+for target in (d.view, d.editor.viewport()):
+    w.select(d)
+    enter = QDragEnterEvent(QPoint(5, 5), *args)
+    QApplication.sendEvent(target, enter)
+    drop = QDropEvent(QPointF(5, 5), *args)
+    QApplication.sendEvent(target, drop)
+    check(enter.isAccepted() and drop.isAccepted() and len(w.docs) == 2 and w.doc.path == B and d.path == A,
+          "drop opens or selects a tab without navigating")
 w.mru_step(1)
 check(w.switching and w.switcher.isVisible(), "Ctrl+Tab shows the switcher")
 w.mru_commit()
@@ -273,7 +284,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 6, "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 7 and "export" in w.menu_keys, "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -510,6 +521,12 @@ c.movePosition(QTextCursor.MoveOperation.Start)
 c.movePosition(QTextCursor.MoveOperation.NextBlock)
 c.select(QTextCursor.SelectionType.LineUnderCursor)
 c.insertText("changed")
+dest = M.export_name(d)
+M.write_export(w, d, dest)
+with open(dest, encoding="utf-8") as f:
+    page = f.read()
+check(dest.endswith("legacy.html") and "changed" in page and "<script" not in page and d.dirty,
+      "HTML export includes unsaved edits and keeps the tab dirty")
 d.save()
 with open(p, "rb") as f:
     check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")

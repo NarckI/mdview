@@ -27,17 +27,20 @@ CSS = """
 :root, :root[data-theme="light"] {
   color-scheme: light;
   --bg:#ffffff; --fg:#1f2328; --muted:#59636e; --border:#d1d9e0; --code:#f6f8fa; --link:#0969da;
+  --alert-tip:#1a7f37; --alert-important:#8250df; --alert-warning:#9a6700; --alert-caution:#cf222e;
   --t-comment:#59636e; --t-keyword:#cf222e; --t-string:#0a3069; --t-const:#0550ae;
   --t-entity:#8250df; --t-var:#953800; --t-tag:#116329; }
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
+  --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
   --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
   --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
+  --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
     --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
     --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787; } }
 body { background:var(--bg); color:var(--fg); margin:0; padding:32px 16px;
@@ -81,6 +84,14 @@ mark.mdfind { background:#ffe14d !important; color:#000 !important; border-radiu
               box-shadow:0 0 0 1px #c9a400; }
 mark.mdfind.cur { background:#ff7a00 !important; color:#fff !important; box-shadow:0 0 0 2px #c24e00; }
 blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25em solid var(--border); }
+article blockquote.markdown-alert { color:var(--fg); border-left-color:var(--alert-color); padding:.5em 1em; }
+.markdown-alert-note { --alert-color:var(--link); }
+.markdown-alert-tip { --alert-color:var(--alert-tip); }
+.markdown-alert-important { --alert-color:var(--alert-important); }
+.markdown-alert-warning { --alert-color:var(--alert-warning); }
+.markdown-alert-caution { --alert-color:var(--alert-caution); }
+.markdown-alert > .markdown-alert-title { color:var(--alert-color); font-weight:600; margin-top:0; }
+.markdown-alert > :last-child { margin-bottom:0; }
 table { border-collapse:collapse; display:block; overflow:auto; }
 th,td { border:1px solid var(--border); padding:6px 13px; }
 tr:nth-child(2n) { background:var(--code); }
@@ -461,7 +472,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.21.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.22.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -790,6 +801,10 @@ def front_table(rows):
 _gfm_ext = None
 
 
+ALERT_RE = re.compile(r"\[!(note|tip|important|warning|caution)\][ \t]*", re.I | re.ASCII)
+ALERT_ICONS = {"note": "ⓘ", "tip": "💡", "important": "❕", "warning": "⚠", "caution": "⛔"}
+
+
 def gfm_extension():
     """GitHub extras Python-Markdown lacks: ~~strikethrough~~ and bare http(s):// links."""
     global _gfm_ext
@@ -811,8 +826,34 @@ def gfm_extension():
             a.text = AtomicString(url)
             return a, m.start(1), m.start(1) + len(url)
 
+    from markdown.blockprocessors import BlockQuoteProcessor
+
+    class AlertQuote(BlockQuoteProcessor):
+        def run(self, parent, blocks):
+            # Remove the marker before parsing so a following list or heading starts a fresh block.
+            m = self.RE.search(blocks[0])
+            alert = ALERT_RE.fullmatch(m.group(2)) if m else None
+            prev = self.lastChild(parent)
+            # Python-Markdown merges consecutive quote blocks. Keep alerts separate on both sides.
+            separate = prev is not None and prev.tag == "blockquote" and (alert or prev.get("class"))
+            target = ET_.Element("div") if separate else parent
+            if alert:
+                blocks[0] = blocks[0][:m.start(2)] + blocks[0][m.end(2):]
+            super().run(target, blocks)
+            if separate:
+                parent.extend(target)
+            if not alert:
+                return
+            quote = self.lastChild(parent)
+            kind = alert.group(1).lower()
+            quote.set("class", "markdown-alert markdown-alert-" + kind)
+            title = ET_.Element("p", {"class": "markdown-alert-title"})
+            title.text = ALERT_ICONS[kind] + " " + kind.title()
+            quote.insert(0, title)
+
     class GFM(Extension):
         def extendMarkdown(self, md):
+            md.parser.blockprocessors.register(AlertQuote(md.parser), "quote", 20)
             md.inlinePatterns.register(SimpleTagInlineProcessor(r"(?<!~)(~~)(?!~)(.+?)(?<!~)~~(?!~)", "del"), "gfm_del", 65)
             # after raw HTML (90), so URLs in tags are already stashed; before emphasis (60), so _ stays
             md.inlinePatterns.register(BareLink(r"(?<![\w/@=<>])(https?://[^\s<>\"\x00-\x1f]+)"), "gfm_url", 85)
@@ -1087,9 +1128,20 @@ def page_head(title, attr):
     nonce = secrets.token_urlsafe(18)
     csp = (f"script-src 'nonce-{nonce}'; object-src 'none'; base-uri 'none'; form-action 'none'; "
            "connect-src 'none'; frame-src http: https:")
-    return nonce, (f"<!doctype html><html{attr}><head><meta charset='utf-8'>"
-                   f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
-                   f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
+    return nonce, document_head(title, attr, csp)
+
+
+def export_html(text, title="Markdown", theme="auto", width="normal"):
+    """Standalone, script-free page. Keep raw document HTML subject to a restrictive CSP."""
+    csp = "script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-src 'none'"
+    head = document_head(title, page_attrs(theme, width), csp)
+    return f"{head}<body><article>{render_body(text)}</article></body></html>"
+
+
+def document_head(title, attr, csp):
+    return (f"<!doctype html><html{attr}><head><meta charset='utf-8'>"
+            f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
+            f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
 
 
 def render(text, title="Markdown", theme="auto", width="normal"):
@@ -1563,6 +1615,7 @@ def format_suffix(fmt):
 SHORTCUTS = [
     ("Files and tabs", [
         ("new", ["Ctrl+N"], None, "New blank file in a new tab"),
+        ("export", ["Ctrl+Shift+E"], None, "Export HTML…"),
         ("open", ["Ctrl+O"], None, "Open a file in a new tab"),
         ("save", ["Ctrl+S"], None, "Save"),
         ("reload", ["Ctrl+R"], None, "Reload from disk"),
@@ -1996,9 +2049,12 @@ def _scan(lines, base, top, item=False):
             j = i
             while j < n and lines[j].strip() and not (j > i and (ATX_RE.match(lines[j]) or HR_RE.match(lines[j]))):
                 j += 1
+            cont = None
             if last is not None and last[1] == "quote":
                 cont = next(c for nd, c in reversed(conts) if nd is last)
-            else:
+                if ALERT_RE.fullmatch(cont[1][0]) or ALERT_RE.fullmatch(QUOTE_PREFIX_RE.sub("", ln, count=1)):
+                    cont = None
+            if cont is None:
                 last = add(i, "quote")
                 cont = [i, []]
                 conts.append((last, cont))
@@ -2037,7 +2093,13 @@ def _scan(lines, base, top, item=False):
         del node
     for node, cont in conts:
         if node[1] == "quote":
-            node[2] = _scan(cont[1], base + cont[0], False) or 0
+            quoted = cont[1]
+            alert = ALERT_RE.fullmatch(quoted[0])
+            start = base + cont[0]
+            if alert:
+                node[2] = [[start, "p", 0, alert.group(1).lower()]] + _scan(quoted[1:], start + 1, False)
+            else:
+                node[2] = _scan(quoted, start, False) or 0
         else:
             node[2] = [[base + s, "li", _scan([TASK_PREFIX_RE.sub("", c[0])] + c[1:], base + s, False, True) or 0, ""]
                        for s, c in cont]   # a task item's "[ ]" becomes a checkbox, not words
@@ -2503,6 +2565,38 @@ def window_spans(wtext, ws, fences, fence_ends):
 # ---------- Word (.docx) / OpenDocument (.odt) -> Markdown ----------
 CONVERT_EXTS = (".docx", ".odt")
 MD_EXTS = (".md", ".markdown", ".mdown")
+
+
+def dropped_paths(uris):
+    """Only accept local Markdown file URLs. Never send a drop to an external launcher."""
+    from urllib.request import url2pathname
+    for uri in uris:
+        try:
+            url = urllib.parse.urlsplit(uri)
+            if url.scheme != "file" or network_share(url.scheme, url.netloc):
+                continue
+            path = url2pathname(url.path)
+            if (os.path.isabs(path) and not path.replace("\\", "/").startswith("//")
+                    and path.lower().endswith(MD_EXTS) and os.path.isfile(path)):
+                yield path
+        except (ValueError, OSError):
+            continue
+
+
+def export_name(doc):
+    return os.path.splitext(doc.path)[0] + ".html" if doc.path else os.path.join(start_dir(), doc.untitled + ".html")
+
+
+def write_export(win, doc, dest):
+    if not dest or doc.load_failed:
+        return
+    try:
+        if doc.path and os.path.realpath(dest) == os.path.realpath(doc.path):
+            return win.message("Choose a different name to avoid overwriting the source file.")
+        text = doc.text() if doc.ready else doc.text_cache
+        write_doc(dest, export_html(text, doc.title(), win.theme, win.settings["preview_width"]), DEFAULT_FMT)
+    except Exception as exc:
+        win.message(f"Could not export HTML: {exc}")
 
 
 def start_dir():
@@ -3597,6 +3691,9 @@ def run(argv):
             ucm.register_script_message_handler("lib")
             ucm.connect("script-message-received::lib", self.on_lib)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
+            self.view.drag_dest_unset()  # let the window own file drops
+            for signal in ("drag-motion", "drag-drop"):
+                self.editor.connect(signal, self.defer_files, signal)
             self.view.connect("decide-policy", self.on_policy)
             self.view.connect("load-changed", self.on_load_changed)
             self.view.connect("button-press-event", win.on_mouse)   # mouse back/forward buttons
@@ -3621,6 +3718,15 @@ def run(argv):
 
         def title(self):
             return os.path.basename(self.path) if self.path else self.untitled
+
+        def text(self):
+            return self.buffer.get_text(*self.buffer.get_bounds(), True)
+
+        def defer_files(self, editor, context, x, y, time, signal):
+            # Bypass GtkTextView's default text insertion for URI lists only.
+            if Gtk.targets_include_uri(context.list_targets()):
+                editor.stop_emission_by_name(signal)
+            return False
 
         def base_uri(self):
             if self.path:
@@ -4114,6 +4220,8 @@ def run(argv):
         def __init__(self):
             super().__init__(title="mdview")
             self.set_default_size(1100, 800)
+            self.drag_dest_set(Gtk.DestDefaults.ALL, [Gtk.TargetEntry.new("text/uri-list", 0, 0)], Gdk.DragAction.COPY)
+            self.connect("drag-data-received", self.on_drop)
             self.theme = load_theme()
             self.settings = load_settings()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
@@ -4184,7 +4292,8 @@ def run(argv):
             for accel, redo in (("<Control>z", False), ("<Control>y", True), ("<Control><Shift>z", True)):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
-            self.actions = {"new": self.new_blank, "open": self.open_dialog, "save": self.save, "reload": self.reload,
+            self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
                             "quit": self.close, "back": lambda: self.nav(True),
@@ -4218,7 +4327,8 @@ def run(argv):
             btn.get_accessible().set_name("Menu")
             menu = Gtk.Menu()
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
-            for label, aid, fn in (("Preferences", "preferences", self.show_preferences),
+            for label, aid, fn in (("Export HTML…", "export", self.export_dialog),
+                                   ("Preferences", "preferences", self.show_preferences),
                                    ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts),
                                    (None, None, None),
                                    ("Check for Updates", None, self.check_updates_now),
@@ -5525,6 +5635,24 @@ def run(argv):
                     pass
             return True
 
+        def on_drop(self, widget, context, x, y, data, info, time):
+            for path in dropped_paths(data.get_uris() or []):
+                self.open_path(path)
+
+        def export_dialog(self):
+            d = self.doc
+            if not d or d.load_failed:
+                return
+            dlg = Gtk.FileChooserDialog(title="Export HTML", parent=self, action=Gtk.FileChooserAction.SAVE)
+            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Export", Gtk.ResponseType.OK)
+            dlg.set_do_overwrite_confirmation(True)
+            folder, name = os.path.split(export_name(d))
+            dlg.set_current_folder(folder)
+            dlg.set_current_name(name)
+            dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            write_export(self, d, dest)
+
         def open_dialog(self):
             dlg = Gtk.FileChooserDialog(title="Open Markdown", parent=self, action=Gtk.FileChooserAction.OPEN)
             dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
@@ -5696,6 +5824,12 @@ def run_qt(argv):
             self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
             self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
             self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+
+        def dragEnterEvent(self, ev):
+            if ev.mimeData().hasUrls():
+                ev.ignore()  # bubble file drops to the window, keep ordinary text editing
+            else:
+                super().dragEnterEvent(ev)
 
         def wheelEvent(self, ev):   # Ctrl+scroll zooms
             if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -5878,6 +6012,7 @@ def run_qt(argv):
             script.setRunsOnSubFrames(False)
             self.page.scripts().insert(script)
             self.view.setPage(self.page)
+            self.view.setAcceptDrops(False)
             self.page.loadFinished.connect(self.on_load_finished)
             self.page.setBackgroundColor(QColor("#0d1117" if win.is_dark() else "#ffffff"))
 
@@ -6442,6 +6577,7 @@ def run_qt(argv):
         def __init__(self):
             super().__init__()
             self.setWindowTitle("mdview")
+            self.setAcceptDrops(True)
             self.resize(1100, 800)
             self.theme = load_theme()
             self.settings = load_settings()
@@ -6531,7 +6667,8 @@ def run_qt(argv):
                     sc.setContext(Qt.ShortcutContext.WindowShortcut)
                     sc.activated.connect(fn)
 
-            self.actions = {"new": self.new_blank, "open": self.open_dialog, "save": self.save, "reload": self.reload,
+            self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
                             "quit": self.close, "back": lambda: self.nav(True), "forward": lambda: self.nav(False),
@@ -6871,7 +7008,8 @@ def run_qt(argv):
         def build_menu(self):
             self.menu = QMenu(self)
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
-            items = (("Preferences...", "preferences", self.show_preferences, "PreferencesRole"),
+            items = (("Export HTML…", "export", self.export_dialog, None),
+                     ("Preferences...", "preferences", self.show_preferences, "PreferencesRole"),
                      ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts, None),
                      (None, None, None, None),
                      ("Check for Updates", None, lambda: self.check_release(True), "ApplicationSpecificRole"),
@@ -7800,6 +7938,26 @@ def run_qt(argv):
                         d.load(d.path)
                 except OSError:
                     pass
+
+        def dragEnterEvent(self, event):
+            if event.mimeData().hasUrls() and event.possibleActions() & Qt.DropAction.CopyAction:
+                event.setDropAction(Qt.DropAction.CopyAction)
+                event.accept()
+
+        def dropEvent(self, event):
+            paths = list(dropped_paths(url.toString(QUrl.ComponentFormattingOption.FullyEncoded) for url in event.mimeData().urls()))
+            if paths:
+                event.setDropAction(Qt.DropAction.CopyAction)
+                event.accept()
+                for path in paths:
+                    self.open_path(path)
+
+        def export_dialog(self):
+            d = self.doc
+            if not d or d.load_failed:
+                return
+            dest, _ = QFileDialog.getSaveFileName(self, "Export HTML", export_name(d), "HTML (*.html)")
+            write_export(self, d, dest)
 
         def open_dialog(self):
             paths, _ = QFileDialog.getOpenFileNames(

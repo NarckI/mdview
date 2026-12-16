@@ -11,6 +11,10 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 ## Features
 
 - GitHub-style rendering and heading anchors, so `[link](#some-heading)` jumps work
+- GitHub alerts on desktop and Android. Start a quote with `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` or `> [!CAUTION]` on its own line.
+- Drop Markdown files onto the desktop window to open new tabs or switch to existing ones.
+- Choose **Export HTML…** from the desktop ☰ menu to save the current document with its theme and no app JavaScript.
+  Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
 - GitHub extras: task lists, `~~strikethrough~~`, bare `https://` links, footnotes (`[^1]`), and YAML front
   matter shown as a small table
@@ -218,6 +222,7 @@ it is an F key, so it can't get in the way of typing.
 | --- | --- |
 | `Ctrl+N` | New blank file (in a new tab) |
 | `Ctrl+O` | Open a file (in a new tab) |
+| `Ctrl+Shift+E` | Export HTML… |
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+Shift+T` | Reopen the last closed tab (with its undo history) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to the previous / next tab in most-recently-used order (hold `Ctrl`, tap `Tab` to go further back, release to switch, `Esc` to cancel) |
