@@ -122,6 +122,7 @@ document.addEventListener('click', function (e) {
     e.preventDefault();
     var id = decodeURIComponent(h.slice(1));
     var el = document.getElementById(id) || document.getElementById(id.toLowerCase());
+    MD.restore = null;
     if (el) el.scrollIntoView();
   }
 });
@@ -456,6 +457,34 @@ function mdFindGo(i, scroll) {
 }
 function mdFindStep(d) { mdFindGo(MDF.cur < 0 ? 0 : MDF.cur + d); }
 function mdFindRefresh() { if (MDF.q) mdFind(MDF.q[0], MDF.q[1], MDF.q[2], true); }
+function mdJump(index) {
+  MD.restore = null;
+  var h = document.querySelector('article').querySelectorAll('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')[index];
+  if (h) h.scrollIntoView();
+}
+function mdRestore(place) {
+  var deadline = Date.now() + 4000;
+  function check() {
+    if (MD.restore !== check || (location.hash && typeof place !== 'string')) return;
+    var pending = document.querySelector('.math-inline:not(.math-done),.math-display:not(.math-done),.math-block:not(.math-done)') ||
+      Array.from(document.querySelectorAll('.mermaid-block')).some(function(m) {
+        return !m.querySelector('svg') && !mdHas(m, 'mermaid-error');
+      }) || Array.from(document.images).some(function(i) { return !i.complete; }) ||
+      (document.fonts && document.fonts.status === 'loading');
+    if (pending && Date.now() < deadline) { setTimeout(check, 80); return; }
+    MD.restore = null;
+    MD.pts = null;
+    if (typeof place === 'string') {
+      var h = document.getElementById(place);
+      if (h) h.scrollIntoView();
+    } else mdScroll(place[0], mdSynced() ? 0 : place[1]);
+  }
+  MD.restore = check;
+  requestAnimationFrame(check);
+}
+['wheel','touchstart','keydown','pointerdown'].forEach(function(name) {
+  window.addEventListener(name, function() { MD.restore = null; }, true);
+});
 var ticking = false;
 window.addEventListener('scroll', function () {
   if (ticking) return; ticking = true;
@@ -472,7 +501,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.22.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.23.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1144,11 +1173,11 @@ def document_head(title, attr, csp):
             f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
 
 
-def render(text, title="Markdown", theme="auto", width="normal"):
+def render(text, title="Markdown", theme="auto", width="normal", doc=None):
     body = render_body(text)
     nonce, head = page_head(title, page_attrs(theme, width))
     return (f"{head}<body><article>{body}</article>"
-            f"<script nonce='{nonce}'>{JS}{tag_call(text)}</script></body></html>")
+            f"<script nonce='{nonce}'>{JS}{tag_call(text, body, doc)}</script></body></html>")
 
 
 WEB_SCHEMES = ("http", "https", "mailto")
@@ -1459,6 +1488,8 @@ DEFAULT_SETTINGS = {
     "editor_size": 0,         # point size at 100% zoom; 0 = the system size
     "wrap": True,             # wrap long lines in the editor
     "open_in_edit": False,    # open files with the editor shown
+    "restore_tabs": False,
+    "outline": False,
     "scroll_sync": True,      # keep editor and preview scrolled to the same place
     "check_updates": True,    # look for new GitHub releases
     "preview_width": "normal",
@@ -1615,6 +1646,7 @@ def format_suffix(fmt):
 SHORTCUTS = [
     ("Files and tabs", [
         ("new", ["Ctrl+N"], None, "New blank file in a new tab"),
+        ("outline", ["Ctrl+Shift+O"], None, "Toggle outline"),
         ("export", ["Ctrl+Shift+E"], None, "Export HTML…"),
         ("open", ["Ctrl+O"], None, "Open a file in a new tab"),
         ("save", ["Ctrl+S"], None, "Save"),
@@ -1797,7 +1829,8 @@ def zoom_tip(settings, mac=False):
 
 
 # toolbar buttons whose tooltip names a shortcut: (window attribute, text, action id, other way to do it)
-KEY_TIPS = [("new_btn", "New blank Markdown file in a new tab", "new", ""),
+KEY_TIPS = [("outline_btn", "Toggle outline", "outline", ""),
+            ("new_btn", "New blank Markdown file in a new tab", "new", ""),
             ("open_btn", "Open a file in a new tab", "open", ""),
             ("back_btn", "Back", "back", "mouse back button"),
             ("fwd_btn", "Forward", "forward", "mouse forward button"),
@@ -2119,8 +2152,10 @@ def scan_tree(text, front=True):
     return _scan(lines, 0, True), len(lines)
 
 
-def tag_call(text):
+def tag_call(text, body=None, doc=None):
     tree, total = scan_tree(text)
+    if doc is not None:
+        doc.set_headings(heading_rows(body, tree))
     return "mdTag(%s,%d);" % (json.dumps(tree, separators=(",", ":")), total)
 
 
@@ -3559,6 +3594,263 @@ def convert_cli(args):
     return 0
 
 
+def heading_rows(body, tree):
+    """Use actual rendered IDs and labels, paired with the scanner's zero-based source lines."""
+    def lines(nodes):
+        for line, kind, kids, _ in nodes:
+            if kind == "h":
+                yield line
+            if kids:
+                yield from lines(kids)
+
+    source = lines(tree)
+    rows = []
+    for level, slug, inner in re.findall(r'<h([1-6]) id="([^"]*)">(.*?)</h\1>', body, re.S):
+        label = htmlmod.unescape(re.sub(r"<[^>]*>", "", inner))
+        rows.append((int(level), " ".join(label.split()) or slug or "§", slug, next(source, 0)))
+    return rows
+
+
+def document_headings(text):
+    return heading_rows(render_body(text), scan_tree(text)[0])
+
+
+class ReadingHistory:
+    """Small path-only history and fractional source lines. Never store buffer contents."""
+    def __init__(self, path=None):
+        self.path = path or os.path.join(os.path.dirname(SETTINGS_FILE), "reading.json")
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        self.recent = self.existing(data.get("recent"))[:10]
+        self.tabs = self.existing(data.get("tabs"))
+        self.active = data.get("active") if data.get("active") in self.tabs else None
+        self.positions = {}
+        positions = data.get("positions")
+        if isinstance(positions, dict):
+            for p, pos in list(positions.items())[-200:]:
+                if (os.path.isabs(p) and os.path.isfile(p) and isinstance(pos, list) and len(pos) == 2 and
+                        all(isinstance(n, (float, int)) and 0 <= n < 1e12 for n in pos)):
+                    self.positions[p] = pos
+
+    @staticmethod
+    def existing(paths):
+        if not isinstance(paths, list):
+            return []
+        return [p for p in paths if isinstance(p, str) and os.path.isabs(p) and os.path.isfile(p)]
+
+    def opened(self, path):
+        self.recent = [path] + [p for p in self.recent if p != path][:9]
+        pos = self.positions.pop(path, None)
+        if pos:
+            self.positions[path] = pos
+        return pos
+
+    def remember(self, path, line, ratio):
+        self.positions.pop(path, None)
+        self.positions[path] = [line, ratio]
+        if len(self.positions) > 200:
+            del self.positions[next(iter(self.positions))]
+
+    def save(self):
+        data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active)
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            write_doc(self.path, json.dumps(data), DEFAULT_FMT)
+        except OSError:
+            pass
+
+
+class ReadingDoc:
+    headings = ()
+    heading_lines = ()
+    reading_line = 0
+    pending_place = None
+    reading_ready = False
+
+    def navigate(self, path, anchor=""):
+        """Follow a link inside this tab, remembering where we came from."""
+        if not self.win.confirm_discard(self):
+            return
+        if self.path:
+            self.back.append(self.path)
+        self.fwd = []
+        self.stash()
+        self.load(path, anchor)
+        self.win.update_nav()
+
+    def go(self, back):
+        """Back / forward through the files visited in this tab."""
+        stack, other = (self.back, self.fwd) if back else (self.fwd, self.back)
+        if not stack or not self.win.confirm_discard(self):
+            return
+        other.append(self.path)
+        self.stash()
+        self.load(stack.pop())
+        self.win.update_nav()
+
+    def begin_reading(self, path, anchor):
+        self.reading_ready = False
+        self.reading_line = 0
+        self.set_headings([])
+        self.pending_place = None
+        if not self.load_failed:
+            pos = self.win.history_store.opened(path)
+            self.pending_place = anchor or pos
+            self.win.schedule_history()
+
+    def page_ready(self):
+        self.reading_ready = True
+        if self.pending_place:
+            self.go_to_place(self.pending_place)
+
+    def go_to_place(self, place):
+        if self.reading_ready:
+            self.pending_place = None
+            self.js("mdRestore(%s)" % json.dumps(place))
+        else:
+            self.pending_place = place
+
+    def record_scroll(self, line, ratio):
+        if not self.reading_ready or self not in self.win.docs:
+            return
+        self.reading_line = line
+        if self is self.win.doc:
+            self.win.highlight_section()
+        if self.path and not self.load_failed:
+            self.win.history_store.remember(self.path, line, ratio)
+            self.win.schedule_history()
+
+    def set_headings(self, rows):
+        self.heading_lines = [row[3] for row in rows]
+        self.headings = rows
+        if self is self.win.doc:
+            self.win.refresh_outline()
+
+    def flush_chunks(self):
+        if not self.shell_ready:
+            return
+        for chunk, item, i, n, total in self.queue:
+            msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
+            self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(msg)))
+            self.chunks.append(chunk)
+            self.heading_parts.append(heading_rows(*item[:2]))
+            self.heading_starts.append(item[2])
+            if i == n:
+                self.chunk_headings(self.heading_starts)
+                self.page_ready()
+                self.streaming = False
+                if self.stale:   # edited while the first render was still running
+                    self.stale = False
+                    self.update_large()
+        self.queue = []
+
+    def apply_large(self, gen, ops, starts, total, final, refs):
+        if gen == self.render_gen:
+            self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
+            self.chunks, self.refs = final, refs
+            for at, count, items in ops:
+                self.heading_parts[at:at + count] = [heading_rows(*item[:2]) for item in items]
+            self.chunk_headings(starts)
+        return False
+
+    def chunk_headings(self, starts):
+        self.set_headings([(level, title, slug, start + line)
+                           for start, rows in zip(starts, self.heading_parts)
+                           for level, title, slug, line in rows])
+
+    def live_html(self, text):
+        body = render_body(text)
+        tag = tag_call(text, body, self)
+        self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
+                % (json.dumps(body), tag))
+
+
+class ReadingWindow:
+    history_pending = False
+
+    def schedule_history(self):
+        if not self.history_pending:
+            self.history_pending = True
+            self.defer_history()
+
+    def flush_history(self):
+        self.history_pending = False
+        self.history_store.save()
+
+    def clear_recent(self):
+        self.history_store.recent = []
+        self.flush_history()
+
+    def open_path(self, path, anchor=""):
+        if path.lower().endswith(CONVERT_EXTS):   # Word / OpenDocument: convert, then open the result
+            return self.convert_and_open(path)
+        path = os.path.realpath(path)
+        for d in self.docs:
+            if d.path and os.path.realpath(d.path) == path:
+                self.select(d)
+                if not d.load_failed and d.mtime:
+                    self.history_store.opened(path)
+                    self.schedule_history()
+                if anchor:
+                    d.go_to_place(anchor)
+                return d
+        d = self.add_doc()
+        d.load(path, anchor)
+        if self.settings["open_in_edit"] and d is self.doc:
+            self.set_editing(True)
+        return d
+
+    def save_session(self):
+        h = self.history_store
+        h.tabs = []
+        if self.settings["restore_tabs"]:
+            h.tabs = [d.path for d in self.ordered_docs() if d in self.docs and d.path and not d.load_failed
+                      and os.path.isfile(d.path)]
+        h.active = self.doc.path if self.doc and self.doc.path in h.tabs else None
+        self.flush_history()
+
+    def restore_session(self):
+        h = self.history_store
+        if not self.settings["restore_tabs"] or not h.tabs:
+            return False
+        active = h.active
+        recent = h.recent
+        for path in h.existing(h.tabs):
+            self.open_path(path)
+        h.recent = recent
+        for d in self.docs:
+            if d.path == active:
+                self.select(d)
+                break
+        return bool(self.docs)
+
+    def refresh_outline(self):
+        self.section = -1
+        self.fill_outline(self.doc.headings if self.doc and self.settings["outline"] else [])
+        self.highlight_section()
+
+    def highlight_section(self):
+        if self.doc and self.settings["outline"]:
+            index = bisect.bisect_right(self.doc.heading_lines, self.doc.reading_line + 0.03) - 1
+            if index != self.section:
+                self.section = index
+                self.mark_section(index)
+
+    def jump_heading(self, index):
+        d = self.doc
+        if not d or not 0 <= index < len(d.headings):
+            return
+        line = d.headings[index][3]
+        d.lock, d.lock_until = "jump", time.monotonic() + 0.4
+        self.jump_editor(d, line)
+        d.js("mdJump(%d)" % index)
+
+
 def run(argv):
     import gi
     gi.require_version("Gtk", "3.0")
@@ -3625,7 +3917,7 @@ def run(argv):
         r = buf.get_iter_at_line(n)
         return r[1] if isinstance(r, tuple) else r
 
-    class Doc:
+    class Doc(ReadingDoc):
         """One open file: its editor, live preview, undo history and scroll-sync state."""
 
         def __init__(self, win):
@@ -3852,8 +4144,7 @@ def run(argv):
         def live_preview(self):  # swap the rendered body in place so scroll position is kept
             self.preview_id = 0
             text = self.buffer.get_text(*self.buffer.get_bounds(), True)
-            self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
-                    % (json.dumps(render_body(text)), tag_call(text)))
+            self.live_html(text)
             return False
 
         def replace_text(self, text):
@@ -3895,6 +4186,8 @@ def run(argv):
                 if not save_doc(self, text):
                     return
                 self.mtime = os.path.getmtime(self.path)
+                self.win.history_store.opened(self.path)
+                self.win.schedule_history()
             except OSError as e:
                 if first:
                     self.path = None
@@ -3905,13 +4198,13 @@ def run(argv):
             self.update_label()
             if first:   # it has a folder now, so relative links and images must resolve against it
                 self.shown = self.path
-                self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
+                self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self), self.base_uri())
             if self.large and self.preview_id:   # bring the preview up to date now
                 GLib.source_remove(self.preview_id)
                 self.update_large()
 
         # ---------- loading ----------
-        def load(self, path):
+        def load(self, path, anchor=""):
             path = os.path.abspath(path)
             try:
                 text, self.fmt = read_doc(path)
@@ -3926,7 +4219,11 @@ def run(argv):
             self.preview_id = self.hl_id = 0
             self.mtime = mtime
             if path == self.path and self.shown == path:
+                if anchor:
+                    self.go_to_place(anchor)
+                    return
                 return self.reload(text)
+            self.begin_reading(path, anchor)
             self.path = path
             self.shown = path
             self.large = len(text) > LARGE_CHARS
@@ -3957,7 +4254,7 @@ def run(argv):
                 self.loading = False
             self.dirty = False
             self.update_label()
-            self.view.load_html(render(text, os.path.basename(path), self.win.theme, self.win.settings["preview_width"]),
+            self.view.load_html(render(text, os.path.basename(path), self.win.theme, self.win.settings["preview_width"], self),
                                 Gio.File.new_for_path(path).get_uri())
             self.run_highlight()
 
@@ -3980,7 +4277,7 @@ def run(argv):
                 else:
                     if not self.ready:
                         self.ensure_buffer()
-                    self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
+                    self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self), self.base_uri())
             elif large:
                 self.update_large()
             else:
@@ -4019,6 +4316,7 @@ def run(argv):
             gen = self.render_gen
             self.shell_ready, self.queue = False, []
             self.chunks, self.refs = [], doc_refs(text)
+            self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
             self.view.load_html(render_shell(os.path.basename(self.path), self.win.theme, self.win.settings["preview_width"]),
                                 Gio.File.new_for_path(self.path).get_uri())
@@ -4039,20 +4337,6 @@ def run(argv):
                 self.queue.append((chunk, item, i, n, total))
                 self.flush_chunks()
             return False
-
-        def flush_chunks(self):
-            if not self.shell_ready:
-                return
-            for chunk, item, i, n, total in self.queue:
-                msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
-                self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(msg)))
-                self.chunks.append(chunk)
-                if i == n:
-                    self.streaming = False
-                    if self.stale:   # edited while the first render was still running
-                        self.stale = False
-                        self.update_large()
-            self.queue = []
 
         def update_large(self):
             """Live preview for large files: render again only the chunks the edits touched (in a
@@ -4084,42 +4368,17 @@ def run(argv):
             threading.Thread(target=work, daemon=True).start()
             return False
 
-        def apply_large(self, gen, ops, starts, total, final, refs):
-            if gen == self.render_gen:
-                self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
-                self.chunks, self.refs = final, refs
-            return False
-
         def on_load_changed(self, view, event):
+            if not self.large and event == WebKit2.LoadEvent.FINISHED:
+                self.page_ready()
             if self.large and event == WebKit2.LoadEvent.FINISHED and not self.shell_ready:
                 self.shell_ready = True
                 self.flush_chunks()
 
-        def navigate(self, path):
-            """Follow a link inside this tab, remembering where we came from."""
-            if not self.win.confirm_discard(self):
-                return
-            if self.path:
-                self.back.append(self.path)
-            self.fwd = []
-            self.stash()
-            self.load(path)
-            self.win.update_nav()
-
-        def go(self, back):
-            """Back / forward through the files visited in this tab."""
-            stack, other = (self.back, self.fwd) if back else (self.fwd, self.back)
-            if not stack or not self.win.confirm_discard(self):
-                return
-            other.append(self.path)
-            self.stash()
-            self.load(stack.pop())
-            self.win.update_nav()
-
         def on_policy(self, view, decision, dtype):
             """Links: Markdown files open in mdview; web and e-mail links in the default app; anything
             else only after asking (see link_action). Navigations that weren't a click (a page redirect,
-            or a dropped file) may only open a Markdown file."""
+            a frame, a replaced load) are ignored."""
             if dtype != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
                 return False
             act = decision.get_navigation_action()
@@ -4136,19 +4395,25 @@ def run(argv):
                 except GLib.Error:
                     return True
             what = link_action(scheme, path, host or "")
+            if act.get_navigation_type() != WebKit2.NavigationType.LINK_CLICKED:
+                # Only clicks switch files (like Qt). A page replaced while still loading makes WebKit send an
+                # "other" navigation back to the old file; following it looped between the two files forever.
+                # Dropped files are handled by the window (on_drop), not by WebKit navigation.
+                return True
             if what == "md":
                 newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
+                anchor = urllib.parse.unquote(uri.partition("#")[2])
                 if newtab:   # middle-click or Ctrl+click
-                    self.win.open_path(path)
+                    self.win.open_path(path, anchor)
                 else:
-                    self.navigate(path)
-            elif act.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED and what != "block":
+                    self.navigate(path, anchor)
+            elif what != "block":
                 GLib.idle_add(lambda: self.win.follow_link(uri, what) and False)
             return True
 
         # ---------- synchronized scrolling (line based, see mdTag/mdScroll in JS) ----------
         def locked(self, who):  # ignore the echo of a scroll we just caused ourselves
-            return self.lock == who and time.monotonic() < self.lock_until
+            return self.lock in (who, "jump") and time.monotonic() < self.lock_until
 
         def top_line(self):
             """Fractional 0-based source line at the top of the editor viewport."""
@@ -4192,14 +4457,15 @@ def run(argv):
                 pass
 
         def on_preview_scroll(self, ucm, result):
-            if not self.editor_sw.get_visible() or self.locked("editor") or not self.win.settings["scroll_sync"]:
-                return
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
             try:
                 data = json.loads(val.to_string())
                 ratio = min(1.0, max(0.0, float(data.get("ratio", 0))))
                 line = max(0.0, float(data.get("line", 0)))
             except (ValueError, TypeError, AttributeError):
+                return
+            self.record_scroll(line, ratio)
+            if not self.editor_sw.get_visible() or self.locked("editor") or not self.win.settings["scroll_sync"]:
                 return
             adj = self.editor_sw.get_vadjustment()
             rng = adj.get_upper() - adj.get_page_size()
@@ -4216,7 +4482,7 @@ def run(argv):
             self.lock, self.lock_until = "preview", time.monotonic() + 0.25
             adj.set_value(max(0.0, min(rng, y)))
 
-    class Viewer(Gtk.Window):
+    class Viewer(ReadingWindow, Gtk.Window):
         def __init__(self):
             super().__init__(title="mdview")
             self.set_default_size(1100, 800)
@@ -4224,6 +4490,7 @@ def run(argv):
             self.connect("drag-data-received", self.on_drop)
             self.theme = load_theme()
             self.settings = load_settings()
+            self.history_store = ReadingHistory()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None   # open tabs, most-recently-used order, current
             self.saved = {}            # path -> (undo history, text) of files left by a link or closed
@@ -4248,6 +4515,11 @@ def run(argv):
             self.fwd_btn.connect("clicked", lambda *a: self.nav(False))
             hb.pack_start(self.back_btn)
             hb.pack_start(self.fwd_btn)
+            self.outline_btn = Gtk.ToggleButton(label="Outline")
+            self.outline_btn.get_accessible().set_name("Toggle outline")
+            self.outline_btn.set_active(self.settings["outline"])
+            self.outline_btn.connect("toggled", lambda b: self.set_setting("outline", b.get_active()))
+            hb.pack_start(self.outline_btn)
             self.edit_btn = Gtk.ToggleButton(label="✎ Edit")
             self.edit_hid = self.edit_btn.connect("toggled", self.on_edit_toggled)
             hb.pack_start(self.edit_btn)
@@ -4279,7 +4551,23 @@ def run(argv):
             self.notebook.set_show_tabs(False)
             self.notebook.connect("switch-page", self.on_switch_page)
             overlay = Gtk.Overlay()
-            overlay.add(self.notebook)
+            row = Gtk.Box()
+            self.outline = Gtk.TreeView(model=Gtk.ListStore(str))
+            self.outline.get_accessible().set_name("Outline")
+            self.outline.set_headers_visible(False)
+            self.outline.set_activate_on_single_click(True)
+            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END, ypad=6)
+            self.outline.append_column(Gtk.TreeViewColumn("Heading", cell, text=0))
+            self.outline.connect("row-activated", lambda v, path, col: self.jump_heading(path.get_indices()[0]))
+            self.outline_panel = Gtk.ScrolledWindow()
+            self.outline_panel.set_size_request(210, -1)
+            self.outline_panel.add(self.outline)
+            self.outline_panel.show_all()
+            self.outline_panel.set_no_show_all(True)
+            self.show_outline(self.settings["outline"])
+            row.pack_start(self.outline_panel, False, False, 0)
+            row.pack_start(self.notebook, True, True, 0)
+            overlay.add(row)
             overlay.add_overlay(self.build_switcher())
             overlay.set_overlay_pass_through(self.switcher, True)
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -4293,6 +4581,7 @@ def run(argv):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
             self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
@@ -4316,7 +4605,7 @@ def run(argv):
             self.connect("button-press-event", self.on_mouse)
             self.connect("focus-out-event", lambda *a: self.mru_commit() or False)
             self.connect("style-updated", lambda *a: self.refresh_palette())
-            self.connect("delete-event", lambda *a: not self.confirm_all())
+            self.connect("delete-event", self.on_window_close)
             self.connect("destroy", Gtk.main_quit)
 
         # ---------- menu: preferences, shortcuts, about ----------
@@ -4326,8 +4615,14 @@ def run(argv):
             btn.set_tooltip_text("Menu")
             btn.get_accessible().set_name("Menu")
             menu = Gtk.Menu()
+            recent = Gtk.MenuItem(label="Recent")
+            self.recent_menu = Gtk.Menu()
+            recent.set_submenu(self.recent_menu)
+            menu.append(recent)
+            menu.connect("show", lambda *_: self.fill_recent())
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
-            for label, aid, fn in (("Export HTML…", "export", self.export_dialog),
+            for label, aid, fn in (("Outline", "outline", self.toggle_outline),
+                                   ("Export HTML…", "export", self.export_dialog),
                                    ("Preferences", "preferences", self.show_preferences),
                                    ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts),
                                    (None, None, None),
@@ -4377,7 +4672,10 @@ def run(argv):
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
             save_settings(self.settings)
-            if key == "preview_width":
+            if key == "outline":
+                self.show_outline(value)
+                self.refresh_outline()
+            elif key == "preview_width":
                 for d in self.docs:
                     d.view.run_javascript(width_js(value), None, None, None)
             elif key == "check_updates" and value and update_check_enabled():
@@ -4473,6 +4771,7 @@ def run(argv):
             line(None, check("Open files in edit mode", "open_in_edit",
                              "Show the editor next to the preview whenever a file is opened"))
             line(None, check("Sync scrolling between editor and preview", "scroll_sync"))
+            line(None, check("Restore tabs on startup without files", "restore_tabs"))
 
             section("Updates")
             upd = check("Check GitHub for new versions", "check_updates",
@@ -4822,6 +5121,58 @@ def run(argv):
                 self.mru.remove(d)
             self.mru.insert(0, d)
 
+        def defer_history(self):
+            GLib.timeout_add(500, self.flush_history)
+
+        def ordered_docs(self):
+            return [self.doc_for(page) for page in self.notebook.get_children()]
+
+        def on_window_close(self, *args):
+            if not self.confirm_all():
+                return True
+            self.save_session()
+            return False
+
+        def fill_recent(self):
+            menu = self.recent_menu
+            for item in menu.get_children():
+                menu.remove(item)
+            for path in self.history_store.existing(self.history_store.recent):
+                item = Gtk.MenuItem(label=path)
+                item.connect("activate", lambda _, p=path: self.open_path(p))
+                menu.append(item)
+            clear = Gtk.MenuItem(label="Clear Recent")
+            clear.connect("activate", lambda *_: self.clear_recent())
+            menu.append(clear)
+            menu.show_all()
+
+        def toggle_outline(self):
+            self.outline_btn.set_active(not self.outline_btn.get_active())
+
+        def show_outline(self, value):
+            self.outline_btn.set_active(value)
+            self.outline_panel.set_visible(value)
+
+        def fill_outline(self, rows):
+            model = self.outline.get_model()
+            model.clear()
+            for level, title, _, _ in rows:
+                model.append(["   " * (level - 1) + title])
+
+        def mark_section(self, index):
+            selection = self.outline.get_selection()
+            if index < 0:
+                selection.unselect_all()
+            else:
+                selection.select_path(index)
+                self.outline.scroll_to_cell(Gtk.TreePath.new_from_indices([index]))
+
+        def jump_editor(self, d, line):
+            if d.editor_sw.get_visible():
+                it = iter_at_line(d.buffer, min(line, d.buffer.get_line_count() - 1))
+                d.buffer.place_cursor(it)
+                d.editor.scroll_to_iter(it, 0, True, 0, 0)
+
         def on_switch_page(self, nb, page, num):
             d = self.doc_for(page)
             if d is None or d is self.doc:
@@ -4829,6 +5180,7 @@ def run(argv):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            self.refresh_outline()
             self.touch(d)
             self.sync_chrome()
 
@@ -4857,20 +5209,6 @@ def run(argv):
                 self.doc.go(ev.button == 8)
                 return True
             return False
-
-        def open_path(self, path):
-            if path.lower().endswith(CONVERT_EXTS):   # Word / OpenDocument: convert, then open the result
-                return self.convert_and_open(path)
-            path = os.path.realpath(path)
-            for d in self.docs:
-                if d.path and os.path.realpath(d.path) == path:
-                    self.select(d)
-                    return d
-            d = self.add_doc()
-            d.load(path)
-            if self.settings["open_in_edit"] and d is self.doc:
-                self.set_editing(True)
-            return d
 
         def convert_and_open(self, src):
             """Convert a .docx/.odt to Markdown (asking where to save it) and open the result in a tab."""
@@ -4934,6 +5272,7 @@ def run(argv):
             if not self.confirm_discard(d):
                 return
             if len(self.docs) == 1:
+                self.save_session()
                 self.destroy()
                 return
             d.stash()   # its undo history comes back if the file is opened again
@@ -5679,7 +6018,7 @@ def run(argv):
                 w.new_blank(ap)   # `mdview notes.md` starts notes.md; it is created on the first save
             else:
                 w.open_path(p)
-    else:
+    elif not w.restore_session():
         w.new_blank()
     if not w.docs:
         return
@@ -5707,7 +6046,7 @@ def run_qt(argv):
                                          QWebEngineUrlRequestInterceptor)
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                    QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
                                    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
                                    QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
@@ -5965,7 +6304,7 @@ def run_qt(argv):
             self.deleteLater()
             return False
 
-    class Doc:
+    class Doc(ReadingDoc):
         """One open file: its editor, live preview, undo history and scroll-sync state."""
 
         def __init__(self, win):
@@ -6100,7 +6439,7 @@ def run_qt(argv):
 
         def load_html(self, text, title):
             """Show `text` rendered as a whole page."""
-            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"])
+            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self)
             self.pending_text = None
             if len(html) > HTML_LIMIT:
                 self.pending_text = text
@@ -6216,8 +6555,7 @@ def run_qt(argv):
         def live_preview(self, text=None):  # swap the rendered body in place so scroll position is kept
             self.preview_timer.stop()
             text = self.text() if text is None else text
-            self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
-                    % (json.dumps(render_body(text)), tag_call(text)))
+            self.live_html(text)
 
         def replace_text(self, text):
             """Change the editor's text to `text` as one undoable step (a reload from disk), touching
@@ -6258,6 +6596,8 @@ def run_qt(argv):
                 if not save_doc(self, text):
                     return
                 self.mtime = os.path.getmtime(self.path)
+                self.win.history_store.opened(self.path)
+                self.win.schedule_history()
             except OSError as e:
                 if first:
                     self.path = None
@@ -6273,7 +6613,7 @@ def run_qt(argv):
                 self.update_large()
 
         # ---------- loading ----------
-        def load(self, path):
+        def load(self, path, anchor=""):
             path = os.path.abspath(path)
             try:
                 text, self.fmt = read_doc(path)
@@ -6286,7 +6626,11 @@ def run_qt(argv):
             self.hl_timer.stop()
             self.mtime = mtime
             if path == self.path and self.shown == path:
+                if anchor:
+                    self.go_to_place(anchor)
+                    return
                 return self.reload(text)
+            self.begin_reading(path, anchor)
             self.path = path
             self.shown = path
             self.large = len(text) > LARGE_CHARS
@@ -6370,6 +6714,7 @@ def run_qt(argv):
             gen = self.render_gen
             self.shell_ready, self.queue = False, []
             self.chunks, self.refs = [], doc_refs(text)
+            self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
             self.pending_text = None
             self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
@@ -6389,20 +6734,6 @@ def run_qt(argv):
             if gen == self.render_gen:
                 self.queue.append((chunk, item, i, n, total))
                 self.flush_chunks()
-
-        def flush_chunks(self):
-            if not self.shell_ready:
-                return
-            for chunk, item, i, n, total in self.queue:
-                msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
-                self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(msg)))
-                self.chunks.append(chunk)
-                if i == n:
-                    self.streaming = False
-                    if self.stale:   # edited while the first render was still running
-                        self.stale = False
-                        self.update_large()
-            self.queue = []
 
         def update_large(self):
             """Live preview for large files: render again only the chunks the edits touched."""
@@ -6432,11 +6763,6 @@ def run_qt(argv):
                 RELAY.call.emit(lambda: self.apply_large(gen, done, starts, total, final, refs))
             threading.Thread(target=work, daemon=True).start()
 
-        def apply_large(self, gen, ops, starts, total, final, refs):
-            if gen == self.render_gen:
-                self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
-                self.chunks, self.refs = final, refs
-
         def watch_input(self):
             fp = self.view.focusProxy()
             if fp is not None and fp is not self.proxy:
@@ -6450,30 +6776,11 @@ def run_qt(argv):
             if self.pending_text is not None:
                 text, self.pending_text = self.pending_text, None
                 self.live_preview(text)
+            if not self.large:
+                self.page_ready()
             if self.large and not self.shell_ready:
                 self.shell_ready = True
                 self.flush_chunks()
-
-        def navigate(self, path):
-            """Follow a link inside this tab, remembering where we came from."""
-            if not self.win.confirm_discard(self):
-                return
-            if self.path:
-                self.back.append(self.path)
-            self.fwd = []
-            self.stash()
-            self.load(path)
-            self.win.update_nav()
-
-        def go(self, back):
-            """Back / forward through the files visited in this tab."""
-            stack, other = (self.back, self.fwd) if back else (self.fwd, self.back)
-            if not stack or not self.win.confirm_discard(self):
-                return
-            other.append(self.path)
-            self.stash()
-            self.load(stack.pop())
-            self.win.update_nav()
 
         def on_navigate(self, url, clicked, newtab):
             """Links: Markdown files open in mdview; web and e-mail links in the default app; anything
@@ -6484,16 +6791,16 @@ def run_qt(argv):
             what = link_action(url.scheme(), path, url.host())
             if what == "md":
                 if newtab or not self.path:
-                    QTimer.singleShot(0, lambda: self.win.open_path(path))
+                    QTimer.singleShot(0, lambda: self.win.open_path(path, url.fragment()))
                 else:
-                    QTimer.singleShot(0, lambda: self.navigate(path))
+                    QTimer.singleShot(0, lambda: self.navigate(path, url.fragment()))
             elif what != "block":
                 QTimer.singleShot(0, lambda: self.win.follow_link(url, what))
             return False
 
         # ---------- synchronized scrolling (line based, see mdTag/mdScroll in JS) ----------
         def locked(self, who):  # ignore the echo of a scroll we just caused ourselves
-            return self.lock == who and time.monotonic() < self.lock_until
+            return self.lock in (who, "jump") and time.monotonic() < self.lock_until
 
         def top_line(self):
             ed = self.editor
@@ -6533,13 +6840,14 @@ def run_qt(argv):
                     QTimer.singleShot(0, lambda: self.win.follow_link(url, what))
 
         def on_preview_scroll(self, data):
-            if not self.editing() or self.locked("editor") or not self.win.settings["scroll_sync"]:
-                return
             try:
                 data = json.loads(data)
                 ratio = min(1.0, max(0.0, float(data.get("ratio", 0))))
                 line = max(0.0, float(data.get("line", 0)))
             except (ValueError, TypeError, AttributeError):
+                return
+            self.record_scroll(line, ratio)
+            if not self.editing() or self.locked("editor") or not self.win.settings["scroll_sync"]:
                 return
             sb = self.editor.verticalScrollBar()
             rng = sb.maximum()
@@ -6573,7 +6881,7 @@ def run_qt(argv):
                 sels.append(sel)
             self.editor.setExtraSelections(sels)
 
-    class Viewer(QMainWindow):
+    class Viewer(ReadingWindow, QMainWindow):
         def __init__(self):
             super().__init__()
             self.setWindowTitle("mdview")
@@ -6581,6 +6889,7 @@ def run_qt(argv):
             self.resize(1100, 800)
             self.theme = load_theme()
             self.settings = load_settings()
+            self.history_store = ReadingHistory()
             self.zoom, self.zoom_acc = load_zoom(), 0.0
             self.docs, self.mru, self.doc = [], [], None
             self.saved = {}            # path -> (QTextDocument with its undo history, text) of files left or closed
@@ -6615,6 +6924,9 @@ def run_qt(argv):
             self.fwd_btn.setAccessibleName("Forward")
             tb.addWidget(self.back_btn)
             tb.addWidget(self.fwd_btn)
+            self.outline_btn = button("Outline", "", self.toggle_outline, True)
+            self.outline_btn.setAccessibleName("Toggle outline")
+            tb.addWidget(self.outline_btn)
             self.edit_btn = button("✎ Edit", "", self.on_edit_toggled, True)
             tb.addWidget(self.edit_btn)
             self.save_btn = button("💾 Save", "", lambda: self.save())
@@ -6652,7 +6964,16 @@ def run_qt(argv):
             box = QVBoxLayout(central)
             box.setContentsMargins(0, 0, 0, 0)
             box.setSpacing(0)
-            box.addWidget(self.tabs, 1)
+            row = QHBoxLayout()
+            self.outline = QListWidget()
+            self.outline.setAccessibleName("Outline")
+            self.outline.setFixedWidth(210)
+            self.outline.itemClicked.connect(lambda item: self.jump_heading(self.outline.row(item)))
+            self.outline.itemActivated.connect(lambda item: self.jump_heading(self.outline.row(item)))
+            self.show_outline(self.settings["outline"])
+            row.addWidget(self.outline)
+            row.addWidget(self.tabs, 1)
+            box.addLayout(row, 1)
             box.addWidget(self.build_findbar())
             self.setCentralWidget(central)
             self.switcher = QLabel(central)
@@ -6668,6 +6989,7 @@ def run_qt(argv):
                     sc.activated.connect(fn)
 
             self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+                            "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
@@ -6844,6 +7166,40 @@ def run_qt(argv):
                 self.mru.remove(d)
             self.mru.insert(0, d)
 
+        def defer_history(self):
+            QTimer.singleShot(500, self.flush_history)
+
+        def ordered_docs(self):
+            return [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
+
+        def fill_recent(self):
+            menu = self.recent_menu
+            menu.clear()
+            for path in self.history_store.existing(self.history_store.recent):
+                menu.addAction(path.replace("&", "&&")).triggered.connect(lambda checked=False, p=path: self.open_path(p))
+            menu.addAction("Clear Recent").triggered.connect(self.clear_recent)
+
+        def toggle_outline(self):
+            self.set_setting("outline", not self.settings["outline"])
+
+        def show_outline(self, value):
+            self.outline_btn.blockSignals(True)
+            self.outline_btn.setChecked(value)
+            self.outline_btn.blockSignals(False)
+            self.outline.setVisible(value)
+
+        def fill_outline(self, rows):
+            self.outline.clear()
+            self.outline.addItems(["   " * (level - 1) + title for level, title, _, _ in rows])
+
+        def mark_section(self, index):
+            self.outline.setCurrentRow(index)
+
+        def jump_editor(self, d, line):
+            if d.editing():
+                d.editor.setTextCursor(QTextCursor(d.editor.document().findBlockByNumber(line)))
+                d.editor.centerCursor()
+
         def on_switch_page(self, index):
             d = self.doc_for(self.tabs.widget(index))
             if d is None or d is self.doc:
@@ -6851,6 +7207,7 @@ def run_qt(argv):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            self.refresh_outline()
             self.touch(d)
             self.sync_chrome()
 
@@ -6872,20 +7229,6 @@ def run_qt(argv):
         def nav(self, back):
             if self.doc is not None:
                 self.doc.go(back)
-
-        def open_path(self, path):
-            if path.lower().endswith(CONVERT_EXTS):   # Word / OpenDocument: convert, then open the result
-                return self.convert_and_open(path)
-            path = os.path.realpath(path)
-            for d in self.docs:
-                if d.path and os.path.realpath(d.path) == path:
-                    self.select(d)
-                    return d
-            d = self.add_doc()
-            d.load(path)
-            if self.settings["open_in_edit"] and d is self.doc:
-                self.set_editing(True)
-            return d
 
         def convert_and_open(self, src):
             start = os.path.join(os.path.dirname(os.path.abspath(src)), os.path.splitext(os.path.basename(src))[0] + ".md")
@@ -6992,6 +7335,7 @@ def run_qt(argv):
             if not getattr(self, "updating", False) and not self.confirm_all():
                 ev.ignore()
                 return
+            self.save_session()
             for d in self.docs:
                 d.dispose()
             ev.accept()
@@ -7007,8 +7351,11 @@ def run_qt(argv):
         # ---------- menu: preferences, shortcuts, about ----------
         def build_menu(self):
             self.menu = QMenu(self)
+            self.recent_menu = self.menu.addMenu("Recent")
+            self.menu.aboutToShow.connect(self.fill_recent)
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
-            items = (("Export HTML…", "export", self.export_dialog, None),
+            items = (("Outline", "outline", self.toggle_outline, None),
+                     ("Export HTML…", "export", self.export_dialog, None),
                      ("Preferences...", "preferences", self.show_preferences, "PreferencesRole"),
                      ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts, None),
                      (None, None, None, None),
@@ -7051,7 +7398,10 @@ def run_qt(argv):
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
             save_settings(self.settings)
-            if key == "preview_width":
+            if key == "outline":
+                self.show_outline(value)
+                self.refresh_outline()
+            elif key == "preview_width":
                 for d in self.docs:
                     d.js(width_js(value))
             elif key == "check_updates" and value and update_check_enabled():
@@ -7144,6 +7494,7 @@ def run_qt(argv):
             form.addRow(check("Open files in edit mode", "open_in_edit",
                               "Show the editor next to the preview whenever a file is opened"))
             form.addRow(check("Sync scrolling between editor and preview", "scroll_sync"))
+            form.addRow(check("Restore tabs on startup without files", "restore_tabs"))
 
             form = section("Updates")
             upd = check("Check GitHub for new versions", "check_updates",
@@ -8058,7 +8409,7 @@ def run_qt(argv):
             w.open_path(p)
         if again:
             w.tabs.setCurrentIndex(min(active, w.tabs.count() - 1))
-        else:
+        elif not w.restore_session():
             w.new_blank()
     for p in getattr(app, "pending", []):
         w.open_path(p)

@@ -964,3 +964,40 @@ class AlertsAndExport(unittest.TestCase):
             other.touch()
             self.assertEqual(list(M.dropped_paths([p.as_uri(), other.as_uri(), "file://host/share/a.md",
                                                    "https://example.org/a.md", "file:///missing.md"])), [str(p)])
+
+
+class ReadingNavigation(unittest.TestCase):
+    def test_outline_matches_rendered_headings(self):
+        text = ("---\ntitle: Test\n# Hidden\n---\n\n# **Hello** & World\n\n"
+                "```md\n# Hidden\n```\n\nHello & World\n---\n\n> ### Nested\n")
+        rows = M.document_headings(text)
+        self.assertEqual(rows, [(1, "Hello & World", "hello--world", 5),
+                                (2, "Hello & World", "hello--world-1", 11),
+                                (3, "Nested", "nested", 14)])
+        for _, _, slug, _ in rows:
+            self.assertIn(f'id="{slug}"', M.render_body(text))
+
+    def test_recent_positions_and_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "history.json")
+            h = M.ReadingHistory(path)
+            files = [os.path.join(folder, f"{i}.md") for i in range(201)]
+            for i, name in enumerate(files):
+                Path(name).touch()
+                h.opened(name)
+                h.remember(name, i + 0.5, 0.2)
+            self.assertEqual(h.recent, files[:-11:-1])
+            self.assertEqual(len(h.positions), 200)
+            self.assertNotIn(files[0], h.positions)
+            h.opened(files[-2])
+            self.assertEqual(h.recent[:2], [files[-2], files[-1]])
+            h.tabs, h.active = files[-3:], files[-1]
+            os.unlink(files[-1])
+            h.save()
+            restored = M.ReadingHistory(path)
+            self.assertNotIn(files[-1], restored.recent)
+            self.assertNotIn(files[-1], restored.positions)
+            self.assertEqual(restored.tabs, files[-3:-1])
+            self.assertIsNone(restored.active)
+            self.assertEqual(restored.opened(files[1]), [1.5, 0.2])
+            self.assertIsNone(restored.opened(files[0]))

@@ -199,3 +199,7 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
 .markdown .mermaid-block svg { width: 100%; max-width: 100%; height: auto; fill: initial; stroke: initial;
   stroke-width: initial; stroke-linecap: initial; stroke-linejoin: initial; }
 .markdown .mermaid-msg { color: #cf222e; margin-top: 8px; white-space: pre-wrap; }
+
+#outline { max-height: 36vh; overflow-y: auto; }
+#outline button { overflow-wrap: anywhere; }
+#outline [aria-current] { background: var(--code); font-weight: 600; }

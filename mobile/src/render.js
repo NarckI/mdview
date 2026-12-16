@@ -303,3 +303,7 @@ export function findAll(text, query, { regex = false, caseSensitive = false, lim
   }
   return { matches, re };
 }
+
+export function recentPositions(records, place) {
+  return [place, ...records.filter(p => p.uri !== place.uri)].slice(0, 200);
+}

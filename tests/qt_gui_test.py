@@ -284,7 +284,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 7 and "export" in w.menu_keys, "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 9 and "export" in w.menu_keys, "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -549,6 +549,53 @@ with open(bad, "rb") as f:
           "save refuses after a failed load")
 d.load(bad)
 check(not d.load_failed and d.mtime, "successful reload enables saving again")
+
+def reading_test(w):
+    path = os.path.join(D, "reading.md")
+    with open(path, "w") as f:
+        f.write("# Start\n\n" + "before\n\n" * 80 + "## Middle\n\n" + "after\n\n" * 80)
+    w.toggle_outline()
+    d = w.open_path(path)
+    w.set_editing(True)
+    check(until(lambda: d.reading_ready and js(d, "return !!document.getElementById('middle')")), "outline page loaded")
+    check(w.outline.count() == 2, "outline lists headings")
+    w.outline.itemClicked.emit(w.outline.item(1))
+    check(until(lambda: (js(d, "return scrollY") or 0) > 500 and w.section == 1), "outline click jumps and selects section")
+    check(d.editor.textCursor().blockNumber() == 162, "outline moves editor caret")
+    w.fill_recent()
+    check(w.recent_menu.actions()[0].text() == path, "recent menu newest first")
+    w.recent_menu.actions()[-1].trigger()
+    check(not w.history_store.recent, "clear recent")
+    w.close_doc(d)
+    d = w.open_path(path)
+    check(until(lambda: d.reading_ready and (js(d, "return scrollY") or 0) > 500), "reading position restored")
+    w.close_doc(d)
+    d = w.open_path(path, "start")
+    check(until(lambda: d.reading_ready and js(d, "return scrollY < 100 && !MD.restore") is True),
+          "explicit anchor overrides saved position")
+    w.set_editing(True)
+    d.editor.appendPlainText("\n### Live")
+    check(until(lambda: len(d.headings) == 3 and d.headings[-1][1] == "Live"), "outline updates after editing")
+    d.save()
+    second = os.path.join(D, "reading-second.md")
+    with open(second, "w") as f:
+        f.write("# Other")
+    other = w.open_path(second)
+    check(w.doc is other and w.doc.headings[0][1] == "Other", "outline follows tabs")
+    w.select(d)
+    w.set_setting("restore_tabs", True)
+    w.save_session()
+    w.close_doc(other)
+    w.close_doc(d)
+    w.history_store = M.ReadingHistory()
+    check(w.history_store.tabs[-2:] == [path, second] and w.history_store.active == path, "session order and active file")
+    check(w.restore_session() and w.doc.path == path, "session reopens active file")
+    w.toggle_outline()
+    w.close_doc(w.doc)
+    w.close_doc(next(tab for tab in w.docs if tab.path == second))
+    w.set_setting("restore_tabs", False)
+
+reading_test(w)
 
 print("\n%d failure(s)" % len(fails))
 for d in w.docs:

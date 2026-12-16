@@ -25,6 +25,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   message. The library loads only for documents that have a diagram
 - Light, dark and auto themes (`Ctrl+D`), with GitHub-like syntax colours in code blocks
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
+- Toggle the heading outline with `Ctrl+Shift+O`. Click a heading to jump in the preview and editor. The panel remembers its visibility.
+- Reopen files from ☰ → Recent (up to 10 paths, with Clear Recent). Desktop and Android remember your reading position for up to 200 files.
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
 - Find and replace (`Ctrl+F`, `Ctrl+H`, `F3` / `Shift+F3`)
 - Safe saves: the file is replaced in one step (a crash mid-save can't leave it half written), and its
@@ -165,6 +167,7 @@ plus a small native plugin for files. It is one document at a time rather than t
   footnotes, front matter as a table, math, Mermaid diagrams, copy buttons on code blocks).
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
+- Tap a heading in **☰ → Outline** to jump there. The app remembers your place when you reopen the same file URI.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
@@ -202,6 +205,7 @@ Open them from the ☰ menu or with `Ctrl+,` (`Cmd+,` on macOS). Changes apply a
 - **Editor font**: the system monospace font, or any monospaced font and size (zoom still scales it)
 - **Wrap long lines** in the editor (on by default)
 - **Open files in edit mode**: show the editor next to the preview whenever a file is opened
+- **Restore tabs on startup without files** (off by default) reopens saved files and selects the last active tab. Unsaved changes and untitled buffers are excluded.
 - **Sync scrolling** between the editor and the preview (on by default)
 - **Check GitHub for new versions** (on by default; **Check for Updates** in the menu always works)
 - Keyboard shortcuts are changed in their own window: see [Shortcuts](#shortcuts)
@@ -230,6 +234,7 @@ it is an F key, so it can't get in the way of typing.
 | `Alt+1` ... `Alt+9` | Jump to that tab |
 | `Alt+Left` / `Alt+Right`, mouse back / forward | Back / forward through followed links in this tab |
 | `Ctrl+E` | Toggle edit mode |
+| `Ctrl+Shift+O` | Toggle outline |
 | `Ctrl+S` | Save |
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo / redo (while the editor has focus) |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |

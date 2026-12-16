@@ -266,7 +266,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 8 and "export" in w.menu_keys, "menu has its items")
+    check(len(w.menu.get_children()) == 10 and "export" in w.menu_keys, "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -472,6 +472,19 @@ def doc_files_test(w):
     d.load(bad)
     check(not d.load_failed and d.mtime, "successful reload enables saving again")
 
+    # Replacing a page that is still loading: WebKit sends a non-click navigation back to the first file,
+    # which used to bounce between the two files forever.
+    first, second = os.path.join(D, "race-a.md"), os.path.join(D, "race-b.md")
+    open(first, "w").write("# A\n"); open(second, "w").write("# B\n")
+    r = w.open_path(first)
+    r.load(second)
+    switches, old_navigate = [], r.navigate
+    r.navigate = lambda *a: switches.append(a)
+    pump(1.5)
+    r.navigate = old_navigate
+    check(not switches and r.path == second, "a load replacing a loading page doesn't bounce back: %d" % len(switches))
+    w.close_doc(r)
+
 
 def safety_test(w):
     """A document's own scripts don't run; links only open other apps when clicked, and non-web ones ask first."""
@@ -594,6 +607,51 @@ def mermaid_test(w):
     w.set_theme(old)
     d.dirty = False
 
+def reading_test(w):
+    path = os.path.join(D, "reading.md")
+    with open(path, "w") as f:
+        f.write("# Start\n\n" + "before\n\n" * 80 + "## Middle\n\n" + "after\n\n" * 80)
+    w.toggle_outline()
+    d = w.open_path(path)
+    w.set_editing(True)
+    check(until(lambda: d.reading_ready and js(d, "return !!document.getElementById('middle')")), "outline page loaded")
+    check(len(w.outline.get_model()) == 2, "outline lists headings")
+    w.outline.row_activated(Gtk.TreePath.new_from_indices([1]), w.outline.get_column(0))
+    check(until(lambda: (js(d, "return scrollY") or 0) > 500 and w.section == 1), "outline click jumps and selects section")
+    check(d.buffer.get_iter_at_mark(d.buffer.get_insert()).get_line() == 162, "outline moves editor caret")
+    w.fill_recent()
+    check(w.recent_menu.get_children()[0].get_label() == path, "recent menu newest first")
+    w.recent_menu.get_children()[-1].activate()
+    check(not w.history_store.recent, "clear recent")
+    w.close_doc(d)
+    d = w.open_path(path)
+    check(until(lambda: d.reading_ready and (js(d, "return scrollY") or 0) > 500), "reading position restored")
+    w.close_doc(d)
+    d = w.open_path(path, "start")
+    check(until(lambda: d.reading_ready and js(d, "return scrollY < 100 && !MD.restore") is True),
+          "explicit anchor overrides saved position")
+    w.set_editing(True)
+    d.buffer.insert(d.buffer.get_end_iter(), "\n### Live")
+    check(until(lambda: len(d.headings) == 3 and d.headings[-1][1] == "Live"), "outline updates after editing")
+    d.save()
+    second = os.path.join(D, "reading-second.md")
+    with open(second, "w") as f:
+        f.write("# Other")
+    other = w.open_path(second)
+    check(w.doc is other and w.doc.headings[0][1] == "Other", "outline follows tabs")
+    w.select(d)
+    w.set_setting("restore_tabs", True)
+    w.save_session()
+    w.close_doc(other)
+    w.close_doc(d)
+    w.history_store = M.ReadingHistory()
+    check(w.history_store.tabs[-2:] == [path, second] and w.history_store.active == path, "session order and active file")
+    check(w.restore_session() and w.doc.path == path, "session reopens active file")
+    w.toggle_outline()
+    w.close_doc(w.doc)
+    w.close_doc(next(tab for tab in w.docs if tab.path == second))
+    w.set_setting("restore_tabs", False)
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
@@ -617,6 +675,7 @@ def fake_main():
         math_test(w)
         mermaid_test(w)
         doc_files_test(w)
+        reading_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

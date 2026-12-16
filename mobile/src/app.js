@@ -4,7 +4,7 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { renderBody, findAll, parseRelease, newer } from "./render.js";
+import { recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
 import { MdFile, isNative } from "./files.js";
 
 const VERSION = __VERSION__;
@@ -62,6 +62,8 @@ function text() { return el.editor.value; }
 function isDirty() { return doc.open && text() !== doc.saved; }
 
 function showDoc(file, { mode } = {}) {
+  rememberPlace();
+  restoring = null;
   doc.open = true;
   doc.uri = file.uri || null;
   doc.name = file.name || "untitled.md";
@@ -73,10 +75,13 @@ function showDoc(file, { mode } = {}) {
   setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
   el.preview.scrollTop = 0; el.editor.scrollTop = 0;
   updateTitle();
+  restorePlace();
   if (doc.uri) { if (file.persisted !== false) addRecent(doc.uri, doc.name); offerDraft(); }
 }
 
 function closeDoc() {
+  rememberPlace();
+  restoring = null;
   if (doc.uri) localStorage.removeItem("draft:" + doc.uri);
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
   el.article.innerHTML = ""; renderedText = null;
@@ -201,12 +206,104 @@ function previewTopLine() {
   }
   return line;
 }
-function scrollPreviewToLine(line) {
+// Persist the top source block and the fraction already read within it.
+let positionTimer, restoring = null;
+function positions() {
+  try {
+    const list = JSON.parse(localStorage.getItem("mdview.positions"));
+    if (Array.isArray(list)) return list.filter(p => p && Number.isFinite(p.line) && Number.isFinite(p.offset));
+  } catch {}
+  return [];
+}
+
+function rememberPlace() {
+  clearTimeout(positionTimer);
+  if (!doc.uri || restoring) return;
+  let line = 0, offset = 0;
+  if (document.body.dataset.mode === "edit") {
+    line = Math.floor(el.editor.scrollTop / Math.max(1, el.editor.scrollHeight) * text().split("\n").length);
+  } else if (el.preview.scrollTop) {
+    line = previewTopLine();
+    const block = el.article.querySelector(`[data-line="${line}"]`);
+    if (block) {
+      const box = block.getBoundingClientRect();
+      offset = (el.preview.getBoundingClientRect().top - box.top) / Math.max(1, box.height);
+    }
+  }
+  const list = recentPositions(positions(), { uri: doc.uri, line, offset });
+  try { localStorage.setItem("mdview.positions", JSON.stringify(list)); } catch {}
+}
+
+function restorePlace() {
+  const place = doc.uri && positions().find(p => p.uri === doc.uri);
+  if (!place) return;
+  restoring = place;
+  const deadline = Date.now() + 4000;
+  function check() {
+    if (restoring !== place) return;
+    if (document.body.dataset.mode !== "edit" && Date.now() < deadline &&
+        (document.fonts.status === "loading" || [...el.article.querySelectorAll("img")].some(i => !i.complete) ||
+         [...el.article.querySelectorAll(".mermaid-block")].some(m => !m.querySelector("svg,.mermaid-msg")))) {
+      setTimeout(check, 80);
+      return;
+    }
+    restoring = null;
+    if (doc.mode === "edit") scrollEditorToLine(place.line, true);
+    if (document.body.dataset.mode !== "edit") scrollPreviewToLine(place.line, place.offset);
+  }
+  requestAnimationFrame(check);
+}
+
+for (const pane of [el.preview, el.editor]) {
+  pane.addEventListener("scroll", () => {
+    clearTimeout(positionTimer);
+    positionTimer = setTimeout(rememberPlace, 250);
+  });
+  for (const event of ["pointerdown", "wheel", "keydown"]) {
+    pane.addEventListener(event, () => { restoring = null; });
+  }
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) rememberPlace(); });
+window.addEventListener("pagehide", rememberPlace);
+
+function renderOutline() {
+  const list = $("#outline");
+  list.replaceChildren();
+  if (!doc.open) return;
+  render();
+  const headings = el.article.querySelectorAll("h1,h2,h3,h4,h5,h6");
+  const top = el.preview.getBoundingClientRect().top;
+  let current;
+  for (const h of headings) {
+    const button = document.createElement("button");
+    button.className = "ditem";
+    button.style.paddingLeft = (8 + (+h.tagName[1] - 1) * 14) + "px";
+    button.textContent = h.textContent || h.id || "§";
+    if (doc.mode === "view" && h.getBoundingClientRect().top <= top + 10) current = button;
+    button.addEventListener("click", () => {
+      restoring = null;
+      closeDrawer();
+      if (doc.mode === "edit") scrollEditorToLine(+(h.closest("[data-line]")?.dataset.line || 0), true);
+      alignPreview(h);
+    });
+    list.appendChild(button);
+  }
+  if (current) current.setAttribute("aria-current", "location");
+  if (!headings.length) list.textContent = "No headings";
+}
+
+function alignPreview(block, offset = null) {
+  const box = block.getBoundingClientRect();
+  el.preview.scrollTop += box.top - el.preview.getBoundingClientRect().top + (offset === null ? -8 : box.height * offset);
+}
+
+function scrollPreviewToLine(line, offset = null) {
   let best = null;
   for (const b of el.article.querySelectorAll("[data-line]")) {
     if (+b.dataset.line <= line) best = b; else break;
   }
-  el.preview.scrollTop = best ? best.offsetTop - 8 : 0;
+  if (best && (line || offset)) alignPreview(best, offset);
+  else el.preview.scrollTop = 0;
 }
 function editorLineOffset(line) {
   const t = text();
@@ -628,7 +725,7 @@ function maybeCheck() {
 }
 
 // ---------- drawer, dialogs, toast ----------
-function openDrawer() { renderRecent(); syncSettingsUi(); el.drawer.classList.add("open"); el.scrim.hidden = false; }
+function openDrawer() { renderOutline(); renderRecent(); syncSettingsUi(); el.drawer.classList.add("open"); el.scrim.hidden = false; }
 function closeDrawer() { el.drawer.classList.remove("open"); el.scrim.hidden = true; }
 function syncSettingsUi() {
   for (const b of document.querySelectorAll("[data-theme-set]")) b.classList.toggle("on", b.dataset.themeSet === settings.theme);
@@ -766,7 +863,8 @@ function wire() {
     e.preventDefault();
     if (h.startsWith("#")) {
       const t = document.getElementById(decodeURIComponent(h.slice(1)));
-      if (t) el.preview.scrollTop = t.offsetTop - 8;
+      restoring = null;
+      if (t) alignPreview(t);
     } else if (/^(https?|mailto|tel):/i.test(h)) {
       MdFile.openUrl({ url: h });
     } else if (h) {

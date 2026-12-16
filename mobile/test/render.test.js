@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
+import { recentPositions, ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
 import { readVersion } from "../build.mjs";
 
 test("GitHub slugs, like the desktop gh_slug", () => {
@@ -125,4 +125,14 @@ test("GitHub alerts require a standalone marker on the first quote line", () => 
   assert.match(renderBody("> [!TIP]\n>\n> - item"), /Tip<\/p>\s*<ul>/);
   for (const text of ["> [!NOTE] same line", "> before\n> [!NOTE]", ">\n> [!NOTE]", "> [!other]", "```\n> [!TIP]\n```"])
     assert.doesNotMatch(renderBody(text), /markdown-alert/);
+});
+
+test("reading positions are unique by URI and capped at 200", () => {
+  let list = [];
+  for (let i = 0; i <= 200; ++i) list = recentPositions(list, { uri: String(i), line: i });
+  list = recentPositions(list, { uri: "1", line: 42 });
+  assert.equal(list.length, 200);
+  assert.equal(list[0].line, 42);
+  assert.equal(list.filter(p => p.uri === "1").length, 1);
+  assert.ok(!list.some(p => p.uri === "0"));
 });
