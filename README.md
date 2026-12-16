@@ -239,8 +239,9 @@ it is an F key, so it can't get in the way of typing.
 
 ## Troubleshooting
 
-If the app does not start, run it from a terminal (`mdview file.md`). Crashes are also saved to
-`~/.cache/mdview/last-error.log`.
+If the app does not start, run it from a terminal (`mdview file.md`). On Linux, mdview logs error
+types and locations in `~/.cache/mdview/errors.log` (up to 256 KiB). **☰ → Copy Diagnostics** copies
+versions, config and cache paths, and the last 50 log lines to the clipboard. Review paths before sharing.
 
 Rendered parts of large files are cached in `~/.cache/mdview/chunks` (on Windows `%LOCALAPPDATA%\mdview\cache`,
 on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is safe to delete.

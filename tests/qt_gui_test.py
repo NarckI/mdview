@@ -23,6 +23,7 @@ loader = importlib.machinery.SourceFileLoader("mdview_app", SRC)
 spec = importlib.util.spec_from_loader("mdview_app", loader)
 M = importlib.util.module_from_spec(spec)
 loader.exec_module(M)
+M.cache_home = lambda: os.path.join(TMP, "cache")
 M.RENDER_CACHE_DIR = os.path.join(TMP, "cache")   # rendered chunks stay out of the real cache
 if sys.platform == "darwin":
     M.CONFIG = os.path.join(TMP, "cfg", "mdview", "theme")
@@ -31,7 +32,7 @@ if sys.platform == "darwin":
 
 from PySide6.QtCore import QEvent, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication, QTextCursor  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton, QToolButton  # noqa: E402
 
 D = os.path.join(TMP, "docs")
 os.makedirs(D)
@@ -272,7 +273,12 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 5, "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 6, "menu has its items")
+buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
+buttons += [w.back_btn, w.fwd_btn, w.update_btn]
+buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
+check(len(buttons) == 7 and all(b.accessibleName() and b.toolTip() for b in buttons),
+      "glyph buttons have accessible names and tooltips")
 w.show_preferences()
 pump(0.2)
 check(w.prefs is not None and w.prefs.isVisible(), "preferences window opens")

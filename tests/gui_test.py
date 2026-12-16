@@ -251,7 +251,12 @@ def main_test(w):
 def prefs_test(w):
     """Menu items: Preferences (applied live and saved), Keyboard Shortcuts, About, Check for Updates."""
     from gi.repository import Pango
-    check(len(w.menu.get_children()) == 6, "menu has its items")
+    buttons = [b for row in w.findbar.get_children() for b in row.get_children()
+               if isinstance(b, Gtk.Button) and b.get_label() in ("▲", "▼", "✕")]
+    buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
+    check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
+                                    for b in buttons), "glyph buttons have accessible names and tooltips")
+    check(len(w.menu.get_children()) == 7, "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc

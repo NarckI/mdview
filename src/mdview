@@ -7,6 +7,7 @@ import hashlib
 import html as htmlmod
 import json
 import os
+import platform
 import posixpath
 import re
 import secrets
@@ -460,7 +461,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.20.1"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.21.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1213,6 +1214,34 @@ def cache_home():
     return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "mdview")
 
 
+ERROR_LOG_BYTES = 256 * 1024
+_error_lock = threading.Lock()
+
+
+def log_error(msg):
+    """Only pass fixed context and error types, never exception messages or document data."""
+    entry = (time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n").encode("utf-8", "replace")
+    try:
+        with _error_lock:
+            folder = cache_home()
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "errors.log"), "ab") as f:
+                if f.tell() + len(entry) > ERROR_LOG_BYTES:
+                    f.truncate(0)
+                f.write(entry[-ERROR_LOG_BYTES:])
+    except OSError:
+        pass   # a cache failure must not mask the original error
+
+
+def exception_hook(kind, value, tb):
+    original_tb = tb
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    where = f" in {tb.tb_frame.f_code.co_name} line {tb.tb_lineno}" if tb else ""
+    log_error(kind.__name__ + where)
+    sys.__excepthook__(kind, value, original_tb)
+
+
 RENDER_CACHE_DIR = os.path.join(cache_home(), "chunks")
 RENDER_CACHE_BYTES = 200 * 1024 * 1024   # rendered chunks kept on disk (oldest removed first)
 _render_mem = {}                         # key -> [html, tree]: the most recent chunks, in memory
@@ -1261,6 +1290,7 @@ def render_chunk(chunk, refs, line):
         try:
             body = render_body(chunk + "\n\n" + refs if refs else chunk, line == 0)
         except Exception as e:   # keep going rather than leave the page half empty
+            log_error("Render chunk: " + type(e).__name__)
             return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0)[0], line]
         hit = [body, scan_tree(chunk, line == 0)[0]]
         try:
@@ -1754,6 +1784,19 @@ def about_text(toolkit=""):
     if toolkit:
         parts.append(toolkit)
     return " · ".join(parts)
+
+
+def diagnostics_text(ui, toolkit=""):
+    folder = cache_home()
+    try:
+        with _error_lock, open(os.path.join(folder, "errors.log"), "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - ERROR_LOG_BYTES))
+            lines = f.read(ERROR_LOG_BYTES).decode("utf-8", "replace").splitlines()
+    except OSError:
+        lines = []
+    return "\n".join([f"mdview {VERSION} ({ui})", platform.platform(), about_text(toolkit),
+                      f"Config: {os.path.dirname(SETTINGS_FILE)}", f"Cache: {folder}",
+                      "Recent errors:", *lines[-50:]])
 
 
 # ---------- source <-> preview line mapping (for scroll sync) ----------
@@ -4090,8 +4133,10 @@ def run(argv):
             open_btn.connect("clicked", lambda *a: self.open_dialog())
             hb.pack_start(open_btn)
             self.back_btn = Gtk.Button(label="◀")
+            self.back_btn.get_accessible().set_name("Back")
             self.back_btn.connect("clicked", lambda *a: self.nav(True))
             self.fwd_btn = Gtk.Button(label="▶")
+            self.fwd_btn.get_accessible().set_name("Forward")
             self.fwd_btn.connect("clicked", lambda *a: self.nav(False))
             hb.pack_start(self.back_btn)
             hb.pack_start(self.fwd_btn)
@@ -4110,6 +4155,8 @@ def run(argv):
             self.zoom_btn.connect("clicked", lambda *a: self.zoom_by(0))
             hb.pack_end(self.zoom_btn)
             self.update_btn = Gtk.Button(label="⬆ Update available")
+            self.update_btn.get_accessible().set_name("Update available")
+            self.update_btn.set_tooltip_text("Update available")
             self.update_btn.get_style_context().add_class("suggested-action")
             self.update_btn.set_no_show_all(True)
             self.update_btn.connect("clicked", lambda *a: self.apply_update())
@@ -4168,12 +4215,14 @@ def run(argv):
             btn = Gtk.MenuButton()
             btn.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
             btn.set_tooltip_text("Menu")
+            btn.get_accessible().set_name("Menu")
             menu = Gtk.Menu()
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
             for label, aid, fn in (("Preferences", "preferences", self.show_preferences),
                                    ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts),
                                    (None, None, None),
                                    ("Check for Updates", None, self.check_updates_now),
+                                   ("Copy Diagnostics", None, self.copy_diagnostics),
                                    ("Report an Issue", None, lambda: self.open_uri(ISSUES_PAGE)),
                                    ("About mdview", None, self.show_about)):
                 if label is None:
@@ -4479,14 +4528,21 @@ def run(argv):
             if getattr(self, "keys_win", None):
                 self.keys_status.set_text("All shortcuts are back to their defaults.")
 
+        def toolkit_versions(self):
+            gtk = "GTK %d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version())
+            wk = "WebKitGTK %d.%d.%d" % (WebKit2.get_major_version(), WebKit2.get_minor_version(),
+                                        WebKit2.get_micro_version())
+            return gtk + " · " + wk
+
+        def copy_diagnostics(self):
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(diagnostics_text("gtk", self.toolkit_versions()), -1)
+            self.info("Diagnostics copied to clipboard")
+
         def show_about(self):
             dlg = Gtk.AboutDialog(transient_for=self, modal=True)
             dlg.set_program_name("mdview")
             dlg.set_version(VERSION)
-            gtk = "GTK %d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version())
-            wk = "WebKitGTK %d.%d.%d" % (WebKit2.get_major_version(), WebKit2.get_minor_version(),
-                                        WebKit2.get_micro_version())
-            dlg.set_comments("Markdown viewer and editor with GitHub-style rendering.\n\n" + about_text(gtk + " · " + wk))
+            dlg.set_comments("Markdown viewer and editor with GitHub-style rendering.\n\n" + about_text(self.toolkit_versions()))
             dlg.set_website(PROJECT_PAGE)
             dlg.set_website_label("github.com/" + GITHUB_REPO)
             dlg.set_copyright(COPYRIGHT)
@@ -4506,6 +4562,7 @@ def run(argv):
                 try:
                     rel, err = fetch_release(), None
                 except Exception as e:
+                    log_error("Update check: " + type(e).__name__)
                     rel, err = None, e
                 GLib.idle_add(self.on_manual_release, rel, err)
             threading.Thread(target=work, daemon=True).start()
@@ -4609,6 +4666,7 @@ def run(argv):
             d.tab_label.set_max_width_chars(24)
             close = Gtk.Button()
             close.set_relief(Gtk.ReliefStyle.NONE)
+            close.get_accessible().set_name("Close tab")
             close.set_focus_on_click(False)
             close.set_tooltip_text(with_key("Close tab", self.settings, "close_tab"))
             d.close_btn = close
@@ -4973,9 +5031,11 @@ def run(argv):
             self.find_entry.connect("key-press-event", self.on_find_key)
             prev_btn = Gtk.Button(label="▲")
             prev_btn.set_tooltip_text("Previous match (Shift+F3)")
+            prev_btn.get_accessible().set_name("Previous match")
             prev_btn.connect("clicked", lambda *a: self.find_step(True))
             next_btn = Gtk.Button(label="▼")
             next_btn.set_tooltip_text("Next match (F3 / Enter)")
+            next_btn.get_accessible().set_name("Next match")
             next_btn.connect("clicked", lambda *a: self.find_step(False))
             self.case_chk = Gtk.CheckButton(label="Match case")
             self.case_chk.connect("toggled", lambda *a: self.on_find_changed())
@@ -4985,6 +5045,8 @@ def run(argv):
             self.regex_chk.connect("toggled", lambda *a: self.on_find_changed())
             self.count_lbl = Gtk.Label(label="")
             close_btn = Gtk.Button(label="✕")
+            close_btn.get_accessible().set_name("Close find")
+            close_btn.set_tooltip_text("Close find")
             close_btn.set_relief(Gtk.ReliefStyle.NONE)
             close_btn.connect("clicked", lambda *a: self.close_find())
             for w in (self.find_entry, prev_btn, next_btn, self.case_chk, self.regex_chk, self.count_lbl):
@@ -5298,7 +5360,8 @@ def run(argv):
             def work():
                 try:
                     rel = fetch_release()
-                except Exception:
+                except Exception as e:
+                    log_error("Update check: " + type(e).__name__)
                     rel = None
                 GLib.idle_add(self.on_release, rel)
             threading.Thread(target=work, daemon=True).start()
@@ -6411,7 +6474,9 @@ def run_qt(argv):
             self.open_btn = button("Open", "", lambda: self.open_dialog())
             tb.addWidget(self.open_btn)
             self.back_btn = button("◀", "", lambda: self.nav(True))
+            self.back_btn.setAccessibleName("Back")
             self.fwd_btn = button("▶", "", lambda: self.nav(False))
+            self.fwd_btn.setAccessibleName("Forward")
             tb.addWidget(self.back_btn)
             tb.addWidget(self.fwd_btn)
             self.edit_btn = button("✎ Edit", "", self.on_edit_toggled, True)
@@ -6423,6 +6488,8 @@ def run_qt(argv):
             spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             tb.addWidget(spacer)
             self.update_btn = button("⬆ Update available", "", lambda: self.show_update())
+            self.update_btn.setAccessibleName("Update available")
+            self.update_btn.setToolTip("Update available")
             self.update_btn.setStyleSheet("QPushButton { background:#1f883d; color:white; border-radius:4px;"
                                           " padding:3px 10px; } QPushButton:hover { background:#1a7f37; }")
             self.update_act = tb.addWidget(self.update_btn)
@@ -6808,6 +6875,7 @@ def run_qt(argv):
                      ("Keyboard Shortcuts", "shortcuts", self.show_shortcuts, None),
                      (None, None, None, None),
                      ("Check for Updates", None, lambda: self.check_release(True), "ApplicationSpecificRole"),
+                     ("Copy Diagnostics", None, self.copy_diagnostics, None),
                      ("Report an Issue", None, lambda: QDesktopServices.openUrl(QUrl(ISSUES_PAGE)), None),
                      ("About mdview", None, self.show_about, "AboutRole"))
             mac_menu = self.menuBar().addMenu("Help") if MAC else None   # roles move items to the app menu
@@ -6828,6 +6896,7 @@ def run_qt(argv):
             btn = QToolButton()
             btn.setText("☰")
             btn.setToolTip("Menu")
+            btn.setAccessibleName("Menu")
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             btn.setStyleSheet("QToolButton { padding:2px 8px; } QToolButton::menu-indicator { image:none; width:0; }")
@@ -7097,9 +7166,16 @@ def run_qt(argv):
             if getattr(self, "keys_win", None):
                 self.keys_status.setText("All shortcuts are back to their defaults.")
 
-        def show_about(self):
+        def toolkit_versions(self):
             from PySide6 import __version__ as pyside
             from PySide6.QtCore import qVersion
+            return f"Qt {qVersion()} · PySide6 {pyside}"
+
+        def copy_diagnostics(self):
+            QGuiApplication.clipboard().setText(diagnostics_text("qt", self.toolkit_versions()))
+            self.info("Diagnostics copied to clipboard")
+
+        def show_about(self):
             box = QMessageBox(self)
             box.setWindowTitle("About mdview")
             box.setTextFormat(Qt.TextFormat.RichText)
@@ -7107,7 +7183,7 @@ def run_qt(argv):
                         "<p>Markdown viewer and editor with GitHub-style rendering.</p>"
                         f"<p><a href='{PROJECT_PAGE}'>github.com/{GITHUB_REPO}</a></p>"
                         f"<p><small>{htmlmod.escape(COPYRIGHT)} · MIT License</small></p>")
-            box.setInformativeText(about_text(f"Qt {qVersion()} · PySide6 {pyside}"))
+            box.setInformativeText(about_text(self.toolkit_versions()))
             icon = app_icon_path()
             if icon:
                 box.setIconPixmap(QIcon(icon).pixmap(96, 96))
@@ -7236,9 +7312,11 @@ def run_qt(argv):
             self.find_entry.installEventFilter(self)
             prev_btn = QPushButton("▲")
             prev_btn.setToolTip("Previous match (Shift+F3 / Shift+Enter)")
+            prev_btn.setAccessibleName("Previous match")
             prev_btn.clicked.connect(lambda: self.find_step(True))
             next_btn = QPushButton("▼")
             next_btn.setToolTip("Next match (F3 / Enter)")
+            next_btn.setAccessibleName("Next match")
             next_btn.clicked.connect(lambda: self.find_step(False))
             self.case_chk = QCheckBox("Match case")
             self.case_chk.toggled.connect(lambda *a: self.on_find_changed())
@@ -7248,6 +7326,8 @@ def run_qt(argv):
             self.regex_chk.toggled.connect(lambda *a: self.on_find_changed())
             self.count_lbl = QLabel("")
             close_btn = QPushButton("✕")
+            close_btn.setAccessibleName("Close find")
+            close_btn.setToolTip("Close find")
             close_btn.setFlat(True)
             close_btn.clicked.connect(self.close_find)
             for w in (self.find_entry, prev_btn, next_btn, self.case_chk, self.regex_chk, self.count_lbl):
@@ -7872,6 +7952,7 @@ def bad_options(args):
 
 
 def main():
+    sys.excepthook = exception_hook
     for name in ("stdout", "stderr"):   # a windowed (no console) Windows build has neither
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w"))
@@ -7919,16 +8000,7 @@ def main():
         else:
             run(argv)
     except Exception:
-        import traceback
-        err = traceback.format_exc()
-        sys.stderr.write(err)
-        try:
-            d = os.path.join(os.path.expanduser("~/.cache"), "mdview")
-            os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, "last-error.log"), "w") as f:
-                f.write(err)
-        except OSError:
-            pass
+        sys.excepthook(*sys.exc_info())
         sys.exit(1)
 
 

@@ -17,6 +17,48 @@ M = importlib.util.module_from_spec(_spec)
 _loader.exec_module(M)
 
 
+def setUpModule():
+    cache = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(cache.cleanup)
+    M.cache_home = lambda: cache.name
+    M.RENDER_CACHE_DIR = os.path.join(cache.name, "chunks")
+
+
+class Diagnostics(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(M, "cache_home", return_value=tmp.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_log_cap(self):
+        path = Path(M.cache_home(), "errors.log")
+        M.log_error("x" * (M.ERROR_LOG_BYTES + 1))
+        self.assertLessEqual(path.stat().st_size, M.ERROR_LOG_BYTES)
+        M.log_error("latest")
+        self.assertLessEqual(path.stat().st_size, M.ERROR_LOG_BYTES)
+        self.assertIn("latest", path.read_text())
+
+    def test_diagnostics(self):
+        self.assertIn("mdview " + M.VERSION, M.diagnostics_text("gtk"))
+        for i in range(55):
+            M.log_error(f"entry {i:02}")
+        with mock.patch.object(M.sys, "__excepthook__") as hook:
+            try:
+                raise ValueError("private document text")
+            except ValueError:
+                M.exception_hook(*M.sys.exc_info())
+            hook.assert_called_once()
+        report = M.diagnostics_text("qt", "Qt test")
+        for part in ("(qt)", "Qt test", M.platform.platform(), "Python ", "Python-Markdown",
+                     "Pygments", os.path.dirname(M.SETTINGS_FILE), M.cache_home(), "entry 54", "ValueError"):
+            self.assertIn(part, report)
+        self.assertEqual(report.count("entry "), 49)
+        self.assertNotIn("entry 00", report)
+        self.assertNotIn("private document text", report)
+
+
 def flat(tree):
     for node in tree:
         yield node

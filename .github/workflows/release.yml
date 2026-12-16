@@ -53,7 +53,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install "pyside6>=6.8" markdown pygments pyinstaller pillow
+      - run: pip install -r requirements-build.txt
       - name: Build the app
         shell: bash
         run: |
@@ -94,7 +94,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install "pyside6>=6.8" markdown pygments pyinstaller pillow
+      - run: pip install -r requirements-build.txt
       - name: Build the app
         run: |
           mkdir -p build && cp src/mdview build/mdview.py
