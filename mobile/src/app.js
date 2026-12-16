@@ -4,7 +4,7 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
+import { resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
 import { MdFile, isNative } from "./files.js";
 
 const VERSION = __VERSION__;
@@ -55,13 +55,18 @@ function applySettings() {
 }
 
 // ---------- document state ----------
-const doc = { open: false, uri: null, name: "untitled.md", saved: "", writable: false, mode: "view" };
+const doc = { folder: null, open: false, uri: null, name: "untitled.md", saved: "", writable: false, mode: "view" };
 let renderTimer = 0, draftTimer = 0, renderedText = null;
 
 function text() { return el.editor.value; }
 function isDirty() { return doc.open && text() !== doc.saved; }
 
-function showDoc(file, { mode } = {}) {
+function showDoc(file, { mode, navigating = false } = {}) {
+  closeBrowser();
+  if (!navigating) historyStack.length = 0;
+  images.clear();
+  locating = false;
+  doc.folder = file.folder || null;
   rememberPlace();
   restoring = null;
   doc.open = true;
@@ -77,12 +82,17 @@ function showDoc(file, { mode } = {}) {
   updateTitle();
   restorePlace();
   if (doc.uri) { if (file.persisted !== false) addRecent(doc.uri, doc.name); offerDraft(); }
+  if (!doc.folder) locateDoc();
 }
 
 function closeDoc() {
   rememberPlace();
   restoring = null;
   if (doc.uri) localStorage.removeItem("draft:" + doc.uri);
+  images.clear();
+  historyStack.length = 0;
+  doc.folder = null;
+  locating = false;
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
   el.article.innerHTML = ""; renderedText = null;
   closeFind();
@@ -101,14 +111,219 @@ function updateTitle() {
   el.find.hidden = !doc.open;
 }
 
+// ---------- folders and relative links ----------
+const browser = $("#browser");
+let browsing = null;
+const historyStack = [];
+const images = new Map();
+let locating = false;
+
+function folderRow(list, name, icon, click) {
+  const li = document.createElement("li");
+  const b = document.createElement("button");
+  b.className = "recent-item";
+  b.innerHTML = icon + '<span class="rname"></span>';
+  b.lastChild.textContent = name;
+  b.onclick = click;
+  li.append(b);
+  list.append(li);
+  return li;
+}
+
+async function refreshFolders() {
+  try {
+    const { folders = [] } = await MdFile.folders();
+    for (const box of [$("#welcome .folders"), $("#drawer .folders")]) {
+      box.hidden = !folders.length;
+      const list = box.querySelector("ul");
+      list.replaceChildren();
+      for (const folder of folders) {
+        const li = folderRow(list, folder.name, ICONS.folder, () => browse(folder));
+        const x = document.createElement("button");
+        x.className = "recent-x";
+        x.innerHTML = ICONS.close;
+        x.setAttribute("aria-label", "Forget " + folder.name);
+        x.onclick = () => forget(folder);
+        li.append(x);
+      }
+    }
+  } catch (e) { toast(msg(e)); }
+}
+
+async function forget({ tree, name }) {
+  if (await ask("Forget folder?", "Release access to " + name + "?", ["Cancel", "Forget"]) !== 1) return;
+  try {
+    await MdFile.release({ uri: tree });
+    saveRecent(recentList().filter(it => !it.uri.startsWith(tree + "/")).map(it =>
+      it.folder?.tree === tree ? { ...it, folder: null } : it));
+    if (doc.folder?.tree === tree) {
+      doc.folder = null;
+      images.clear();
+      historyStack.length = 0;
+      render(true);
+    }
+    refreshFolders();
+  } catch (e) { toast(msg(e)); }
+}
+
+function closeBrowser() {
+  browsing = null;
+  browser.hidden = true;
+}
+
+function upFolder() {
+  if (browsing.path.length) browse(browsing, browsing.path.slice(0, -1));
+  else closeBrowser();
+}
+
+async function browse({ tree, name }, path = []) {
+  closeDrawer();
+  const folder = { tree, name, path };
+  browsing = folder;
+  browser.hidden = false;
+  browser.querySelector("strong").textContent = [name, ...path].join(" / ");
+  const list = browser.querySelector("ul");
+  list.replaceChildren();
+  browser.scrollTop = 0;
+  if (path.length) folderRow(list, "Up", ICONS.up, upFolder);
+  try {
+    const { entries } = await MdFile.listFolder({ tree, path });
+    if (browsing !== folder) return;
+    for (const entry of entries) {
+      const next = [...path, entry.name];
+      folderRow(list, entry.name, entry.dir ? ICONS.folder : ICONS.file, () =>
+        entry.dir ? browse(folder, next) : openPath({ tree, name, path: next }));
+    }
+    if (!entries.length) {
+      const empty = document.createElement("li");
+      empty.className = "muted";
+      empty.textContent = "No Markdown files here.";
+      list.append(empty);
+    }
+  } catch (e) { if (browsing === folder) toast(msg(e)); }
+}
+
+async function openFolder(attach = false) {
+  closeDrawer();
+  try {
+    const folder = await MdFile.openFolder();
+    refreshFolders();
+    if (!attach) return browse(folder);
+    if (await locateDoc(folder)) return true;
+    toast("That folder doesn't contain this file.");
+    await browse(folder);
+  } catch (e) { if (msg(e) !== "cancelled") toast(msg(e)); }
+}
+
+async function locateDoc(picked) {
+  const uri = doc.uri;
+  if (!uri) return false;
+  locating = true;
+  try {
+    const { tree, path } = await MdFile.locate({ uri, tree: picked?.tree });
+    if (!tree || (picked && picked.tree !== tree)) return false;
+    const folder = picked || ((await MdFile.folders()).folders || []).find(f => f.tree === tree);
+    if (!folder || doc.uri !== uri) return false;
+    doc.folder = { ...folder, path };
+    if (recentList().some(it => it.uri === uri)) addRecent(uri, doc.name);
+    if (renderedText !== null) loadImages(el.article);
+    return true;
+  } catch { return false; }
+  finally { if (doc.uri === uri) locating = false; }
+}
+
+function jumpTo(fragment) {
+  restoring = null;
+  const target = document.getElementById(fragment);
+  if (target && el.article.contains(target)) alignPreview(target);
+}
+
+async function openPath(folder, href, fragment) {
+  if (!(await confirmLeave())) return;
+  const previous = { uri: doc.uri, folder: doc.folder };
+  const panel = browsing;
+  try {
+    const file = await MdFile.readPath({ tree: folder.tree, path: folder.path });
+    if (panel !== browsing || previous.uri !== doc.uri) return;
+    if (href) historyStack.push(previous);
+    showDoc({ ...file, folder }, href ? { navigating: true, mode: "view" } : {});
+    if (fragment) {
+      restoring = folder;
+      await waitForLayout(() => restoring !== folder);
+      if (restoring === folder) jumpTo(fragment);
+    }
+  } catch (e) { toast(href ? `Can't find ${href} in this folder.` : msg(e)); }
+}
+
+async function followLink(href) {
+  if (!doc.folder) {
+    const last = href.split(/[?#]/)[0].split("/").pop();
+    if (!isMarkdownName(resolveRel([], last)?.path[0])) return toast("mdview only opens Markdown files.");
+    const choice = await ask("Open folder", `Open the folder that contains ${doc.name} to follow links and show images.`,
+      ["Cancel", "Open folder"]);
+    if (choice !== 1 || !(await openFolder(true))) return;
+  }
+  const target = resolveRel(doc.folder.path.slice(0, -1), href);
+  if (!target) return toast(`Can't find ${href} in this folder.`);
+  if (!isMarkdownName(target.path[target.path.length - 1])) return toast("mdview only opens Markdown files.");
+  await openPath({ ...doc.folder, path: target.path }, href, target.fragment);
+}
+
+function loadImages(root) {
+  const folder = doc.folder;
+  // A picker file can acquire a tree after its first render. Restore only its images,
+  // preserving headings, search marks and any in-progress layout or print work.
+  for (const button of root.querySelectorAll(".image-placeholder")) {
+    if (button.mdImage) button.replaceWith(button.mdImage);
+  }
+  for (const img of root.querySelectorAll("img[data-rel-src]")) {
+    const src = img.dataset.relSrc;
+    const placeholder = () => {
+      const b = document.createElement("button");
+      b.className = "image-placeholder";
+      b.mdImage = img;
+      if (img.hasAttribute("data-line")) b.dataset.line = img.dataset.line;
+      b.textContent = folder ? "🖼 not found: " + src :
+        "🖼 " + (img.alt || src.split("/").pop()) + " — tap to open its folder";
+      b.onclick = e => { e.preventDefault(); e.stopPropagation(); openFolder(true); };
+      img.replaceWith(b);
+    };
+    const target = folder && resolveRel(folder.path.slice(0, -1), src);
+    if (!target || !isImageName(target.path[target.path.length - 1])) { placeholder(); continue; }
+    const key = JSON.stringify([folder.tree, target.path]);
+    if (!images.has(key)) {
+      images.set(key, MdFile.readImage({ tree: folder.tree, path: target.path })
+        .then(({ mime, data }) => `data:${mime};base64,${data}`));
+    }
+    img.mdPending = true;
+    images.get(key).then(url => {
+      if (!img.isConnected) return;
+      img.onerror = placeholder;
+      img.src = url;
+      img.mdPending = false;
+    }, placeholder);
+  }
+}
+
 // ---------- rendering ----------
 function render(force) {
   const t = text();
   if (!force && t === renderedText) return;
   renderedText = t;
-  const html = DOMPurify.sanitize(renderBody(t), { ADD_ATTR: ["data-line", "target"], FORBID_TAGS: ["style", "form"] });
-  el.article.innerHTML = html;
+  // Keep relative URLs inert until the folder provider supplies their bytes.
+  const fragment = DOMPurify.sanitize(renderBody(t), {
+    RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
+    FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
+  });
+  for (const img of fragment.querySelectorAll("img[src]")) {
+    const src = img.getAttribute("src").trim();
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) continue;
+    img.dataset.relSrc = src;
+    img.removeAttribute("src");
+  }
+  el.article.replaceChildren(fragment);
   renderMath(el.article);
+  loadImages(el.article);
   renderMermaid(el.article);
   for (const box of el.article.querySelectorAll(".wrap-code")) {
     const b = document.createElement("button");
@@ -247,8 +462,8 @@ async function waitForLayout(cancelled, redraw = false) {
   const start = Date.now();
   await new Promise(resolve => requestAnimationFrame(resolve));
   while (!cancelled() && Date.now() - start < 4000) {
-    const pending = document.fonts.status === "loading" ||
-      [...el.article.querySelectorAll("img")].some(i => !i.complete) ||
+    const pending = locating || document.fonts.status === "loading" ||
+      [...el.article.querySelectorAll("img")].some(i => i.mdPending || !i.complete) ||
       [...el.article.querySelectorAll(".mermaid-block")].some(m =>
         !m.querySelector("svg,.mermaid-msg") || (redraw && m.mdTheme !== "default" && Date.now() - start < 2000));
     if (!pending) break;
@@ -384,7 +599,7 @@ function saveRecent(r) { localStorage.setItem("mdview.recent", JSON.stringify(r.
 function addRecent(uri, name) {
   if (!isNative && uri.startsWith("web:")) return;
   const r = recentList().filter((x) => x.uri !== uri);
-  r.unshift({ uri, name, t: Date.now() });
+  r.unshift({ uri, name, folder: doc.folder, t: Date.now() });
   const dropped = r.slice(MAX_RECENT);
   saveRecent(r);
   for (const d of dropped) MdFile.release({ uri: d.uri }).catch(() => {});
@@ -466,7 +681,7 @@ async function openRecent(it) {
   if (doc.open && doc.uri === it.uri) return;
   if (!(await confirmLeave())) return;
   try {
-    showDoc(await MdFile.read({ uri: it.uri }));
+    showDoc({ ...await MdFile.read({ uri: it.uri }), folder: it.folder });
   } catch (e) {
     const c = await ask("Can't open " + it.name, "It may have been moved or deleted, or access was taken away. " + msg(e),
       ["Keep in list", "Remove"]);
@@ -508,7 +723,11 @@ async function saveAs() {
     if (!f || !f.uri) return false;
     localStorage.removeItem("draft:" + old);
     doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
+    doc.folder = null;
+    images.clear();
+    render(true);
     addRecent(doc.uri, doc.name);
+    locateDoc();
     updateTitle(); toast("Saved as " + doc.name);
     return true;
   } catch (e) {
@@ -562,6 +781,7 @@ function findInPreview() {
       if (/^(P|DIV|LI|TR|TD|TH|H[1-6]|PRE|BLOCKQUOTE|BR|HR|TABLE|UL|OL)$/.test(n.tagName) && all && !all.endsWith("\n")) all += "\n";
       continue;
     }
+    if (n.parentElement.closest(".image-placeholder")) continue;
     nodes.push(n); starts.push(all.length); all += n.nodeValue;
   }
   const r = findAll(all, q, { regex: findState.regex, caseSensitive: findState.caseSensitive, limit: 2000 });
@@ -820,9 +1040,19 @@ function about() {
 // ---------- back button ----------
 async function onBack() {
   if (!el.dialog.hidden) return finishDialog(-1);
+  if (browsing) return upFolder();
   if (el.drawer.classList.contains("open")) return closeDrawer();
   if (findState.open) return closeFind();
   if (doc.open && doc.mode === "edit" && doc.uri) return setMode("view");
+  if (doc.open && historyStack.length) {
+    if (!(await confirmLeave())) return;
+    const previous = historyStack.pop();
+    try {
+      const file = await MdFile.read({ uri: previous.uri });
+      showDoc({ ...file, folder: previous.folder }, { navigating: true, mode: "view" });
+    } catch (e) { toast(msg(e)); }
+    return;
+  }
   if (doc.open) { if (await confirmLeave()) closeDoc(); return; }
   App.minimizeApp();
 }
@@ -830,6 +1060,8 @@ async function onBack() {
 // ---------- icons ----------
 const svg = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
 const ICONS = {
+  folder: svg("M3 5h7l2 3h9v11H3z"),
+  up: svg("M12 20V4m-7 7 7-7 7 7"),
   edit: svg("M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"),
   eye: svg("M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"),
   file: svg("M14 3H6v18h12V7l-4-4zm0 0v4h4M9 13h6M9 17h6"),
@@ -838,6 +1070,16 @@ const ICONS = {
 
 // ---------- wiring ----------
 function wire() {
+  refreshFolders();
+  browser.querySelector("button").innerHTML = ICONS.close;
+  browser.querySelector("button").onclick = closeBrowser;
+  for (const id of ["#w-folder", "#d-folder"]) $(id).onclick = () => openFolder();
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && (browsing || dialogResolve || findState.open || el.drawer.classList.contains("open"))) {
+      e.preventDefault();
+      onBack();
+    }
+  });
   $("#b-menu").onclick = openDrawer;
   el.scrim.onclick = closeDrawer;
   el.mode.onclick = () => setMode(doc.mode === "edit" ? "view" : "edit");
@@ -888,7 +1130,7 @@ function wire() {
   $("#f-one").onclick = replaceOne;
   $("#f-all").onclick = replaceAll;
 
-  // Links in the preview: #anchors scroll, web links open in the browser, others can't be followed.
+  // Links in the preview: #anchors scroll, web links open in the browser, relative links stay within the tree.
   el.article.addEventListener("click", (e) => {
     const copy = e.target.closest(".btn-copy");
     if (copy) {
@@ -899,16 +1141,14 @@ function wire() {
       return;
     }
     const a = e.target.closest("a"); if (!a) return;
-    const h = a.getAttribute("href") || "";
+    const h = (a.getAttribute("href") || "").trim();
     e.preventDefault();
     if (h.startsWith("#")) {
-      const t = document.getElementById(decodeURIComponent(h.slice(1)));
-      restoring = null;
-      if (t) alignPreview(t);
+      try { jumpTo(decodeURIComponent(h.slice(1))); } catch { toast("Invalid link"); }
     } else if (/^(https?|mailto|tel):/i.test(h)) {
       MdFile.openUrl({ url: h });
-    } else if (h) {
-      toast("Links to other files can't be followed on Android yet. Open the file with ☰ → Open.");
+    } else if (h && !/^(?:[a-z][a-z0-9+.-]*:|[/?])/i.test(h)) {
+      followLink(h);
     }
   });
 

@@ -225,3 +225,13 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
   pre, tr, img, .katex-display, .math-block, .mermaid-block { break-inside: avoid; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 }
+
+#browser { position: fixed; inset: 0; z-index: 12; overflow: auto; background: var(--bg);
+  padding: calc(var(--st) + 12px) calc(var(--sr) + 16px) calc(var(--sb) + 16px) calc(var(--sl) + 16px); }
+#browser .recentbox { max-width: 720px; margin: auto; }
+#browser header { display: flex; align-items: center; justify-content: space-between; overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--border); padding: 6px 8px; margin-bottom: 8px; }
+#browser .rname { white-space: normal; overflow-wrap: anywhere; }
+.image-placeholder { border-radius: 6px; padding: 4px 8px; max-width: 100%; overflow-wrap: anywhere;
+  font-size: .85em; color: var(--link); background: var(--code); }
+@media print { .image-placeholder { display: none; } }

@@ -175,8 +175,11 @@ plus a small native plugin for files. It is one document at a time rather than t
   changes are kept as a draft and offered back if the app is closed.
 - Choose **☰ → Print or save as PDF…** to print the rendered document or select **Save as PDF** in Android’s print dialog.
 - Shows **⬆ x.y.z** when a newer release is out; **Download** fetches the APK in the browser.
-- Not yet: following links to other local files and showing images with relative paths (Android only gives the app
-  the one file, not its folder), large-file mode, editor colouring.
+- Choose **Open folder** on the welcome screen or in ☰ and grant access once. Under **Folders**, browse the folder
+  and its subfolders. Relative Markdown links and images work inside that tree. Back returns to the previous file.
+  To forget a folder and release access, tap **✕** beside it. If you opened a file separately, tap a relative link
+  or image placeholder to grant access. Some file providers require reopening the file through **Folders**.
+- Large-file mode and editor colouring are still unavailable.
 
 Build it (needs Node 22, JDK 21 and the Android SDK):
 

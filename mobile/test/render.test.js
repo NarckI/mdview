@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { recentPositions, ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
+import { resolveRel, isMarkdownName, isImageName, recentPositions, ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
 import { readVersion } from "../build.mjs";
 
 test("GitHub slugs, like the desktop gh_slug", () => {
@@ -135,4 +135,23 @@ test("reading positions are unique by URI and capped at 200", () => {
   assert.equal(list[0].line, 42);
   assert.equal(list.filter(p => p.uri === "1").length, 1);
   assert.ok(!list.some(p => p.uri === "0"));
+});
+
+test("relative links stay inside the selected tree", () => {
+  const dir = ["docs"];
+  for (const href of ["a.md", "./a.md", "a.md?x=y"])
+    assert.deepEqual(resolveRel(dir, href), { path: ["docs", "a.md"], fragment: "" });
+  assert.deepEqual(resolveRel(dir, "../my%20file.md?q#part%20two"), { path: ["my file.md"], fragment: "part two" });
+  assert.deepEqual(resolveRel(dir, "a\\b.md#x"), { path: ["docs", "a\\b.md"], fragment: "x" });
+  for (const href of ["", "#x", "?q", "../../a.md", "../%2e%2e/a.md", "bad%", "a#%", "a%2fb", "/x", "//x",
+    "http://x", "content:x", "file:x", "javascript:x"]) assert.equal(resolveRel(dir, href), null, href);
+});
+
+test("folder file extensions", () => {
+  for (const ext of ["MD", "markdown", "mdown", "mkd", "txt"]) assert.ok(isMarkdownName("a." + ext));
+  for (const ext of ["png", "jpg", "JPEG", "gif", "webp", "svg", "bmp"]) assert.ok(isImageName("a." + ext));
+  for (const name of ["md", "a.md.exe", "png", "b.png.zip"]) {
+    assert.equal(isMarkdownName(name), false);
+    assert.equal(isImageName(name), false);
+  }
 });

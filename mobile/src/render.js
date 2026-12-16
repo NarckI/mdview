@@ -307,3 +307,24 @@ export function findAll(text, query, { regex = false, caseSensitive = false, lim
 export function recentPositions(records, place) {
   return [place, ...records.filter(p => p.uri !== place.uri)].slice(0, 200);
 }
+
+export const isMarkdownName = name => /\.(md|markdown|mdown|mkd|txt)$/i.test(name);
+export const isImageName = name => /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(name);
+
+export function resolveRel(dirSegs, href) {
+  if (!href || /^(?:[a-z][a-z0-9+.-]*:|[/?#])/i.test(href)) return null;
+  const hash = href.indexOf("#");
+  const raw = (hash < 0 ? href : href.slice(0, hash)).split("?")[0];
+  const path = [...dirSegs];
+  try {
+    for (const part of raw.split("/")) {
+      const name = decodeURIComponent(part);
+      if (!name || name.includes("/")) return null;
+      if (name === "..") {
+        if (!path.length) return null;
+        path.pop();
+      } else if (name !== ".") path.push(name);
+    }
+    return { path, fragment: hash < 0 ? "" : decodeURIComponent(href.slice(hash + 1)) };
+  } catch { return null; }
+}

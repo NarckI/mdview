@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.UriPermission;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
@@ -15,9 +16,13 @@ import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.provider.OpenableColumns;
+import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
+import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -31,6 +36,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,7 +51,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @CapacitorPlugin(name = "MdFile")
 public class MdFilePlugin extends Plugin {
-    private static final long MAX_BYTES = 20L * 1024 * 1024;
     private static final String CONSUMED = "io.github.narcki.mdview.CONSUMED";
     private static final String[] MIME_TYPES = {
         "text/markdown", "text/x-markdown", "text/plain", "text/*", "application/octet-stream"
@@ -163,6 +170,178 @@ public class MdFilePlugin extends Plugin {
             } catch (Exception e) {
                 call.reject(message(e));
             }
+        });
+    }
+
+    // ---------- folder grants and display-name paths ----------
+    @PluginMethod
+    public void openFolder(PluginCall call) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        startActivityForResult(call, intent, "folderPicked");
+    }
+
+    private JSObject folderInfo(Uri tree) {
+        Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+        return new JSObject().put("tree", tree.toString()).put("name", displayName(root));
+    }
+
+    @ActivityCallback
+    private void folderPicked(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Uri tree = resultUri(result);
+        if (tree == null) { call.reject("cancelled"); return; }
+        io.execute(() -> {
+            try {
+                if (!persist(tree, result.getData().getFlags())) throw new IOException("Cannot keep folder access");
+                call.resolve(folderInfo(tree));
+            } catch (Exception e) { call.reject(message(e)); }
+        });
+    }
+
+    private List<Uri> grantedTrees() {
+        List<Uri> trees = new ArrayList<>();
+        for (UriPermission grant : getContext().getContentResolver().getPersistedUriPermissions()) {
+            Uri uri = grant.getUri();
+            if (grant.isReadPermission() && DocumentsContract.isTreeUri(uri)
+                    && uri.getPathSegments().size() == 2) trees.add(uri);
+        }
+        return trees;
+    }
+
+    @PluginMethod
+    public void folders(PluginCall call) {
+        io.execute(() -> {
+            try {
+                JSArray folders = new JSArray();
+                for (Uri tree : grantedTrees()) folders.put(folderInfo(tree));
+                call.resolve(new JSObject().put("folders", folders));
+            } catch (Exception e) { call.reject(message(e)); }
+        });
+    }
+
+    private static String segment(Object value) throws IOException {
+        if (!(value instanceof String)) throw new IOException("Invalid path");
+        String name = (String) value;
+        if (name.isEmpty() || name.equals(".") || name.equals("..") || name.contains("/"))
+            throw new IOException("Invalid path");
+        return name;
+    }
+
+    @PluginMethod
+    public void locate(PluginCall call) {
+        io.execute(() -> {
+            try {
+                Uri uri = Uri.parse(call.getString("uri"));
+                String id = DocumentsContract.getDocumentId(uri);
+                // A new grant can overlap an older one. Check the selected tree specifically.
+                String selected = call.getString("tree");
+                for (Uri tree : grantedTrees()) {
+                    if (selected != null && !selected.equals(tree.toString())) continue;
+                    if (!tree.getAuthority().equals(uri.getAuthority())) continue;
+                    String treeId = DocumentsContract.getTreeDocumentId(tree);
+                    // A storage root ("primary:") has children like "primary:Notes/a.md": no extra slash.
+                    String prefix = treeId.endsWith(":") || treeId.endsWith("/") ? treeId : treeId + "/";
+                    if (!id.startsWith(prefix)) continue;
+                    JSArray path = new JSArray();
+                    for (String part : id.substring(prefix.length()).split("/", -1)) path.put(segment(part));
+                    call.resolve(new JSObject().put("tree", tree.toString()).put("path", path));
+                    return;
+                }
+            } catch (Exception ignored) { }
+            call.resolve(new JSObject());
+        });
+    }
+
+    private static class Entry {
+        final String id, name;
+        final boolean dir;
+        final long size;
+
+        Entry(String id, String name, boolean dir, long size) {
+            this.id = id;
+            this.name = name;
+            this.dir = dir;
+            this.size = size;
+        }
+    }
+
+    private List<Entry> children(Uri tree, String id) throws IOException {
+        Uri uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
+        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE };
+        List<Entry> entries = new ArrayList<>();
+        try (Cursor cur = getContext().getContentResolver().query(uri, columns, null, null, null)) {
+            if (cur == null) throw new IOException("Cannot list folder");
+            while (cur.moveToNext()) {
+                if (cur.isNull(0) || cur.isNull(1)) continue;
+                entries.add(new Entry(cur.getString(0), cur.getString(1),
+                    Document.MIME_TYPE_DIR.equals(cur.getString(2)), cur.isNull(3) ? 0 : cur.getLong(3)));
+            }
+        }
+        return entries;
+    }
+
+    private Entry walk(Uri tree, JSArray path) throws IOException {
+        if (path == null) throw new IOException("Invalid path");
+        Entry current = new Entry(DocumentsContract.getTreeDocumentId(tree), "", true, 0);
+        for (int i = 0; i < path.length(); i++) {
+            String name = segment(path.opt(i));
+            if (!current.dir) throw new IOException("Not found");
+            Entry match = null;
+            for (Entry child : children(tree, current.id)) {
+                if (name.equals(child.name)) { match = child; break; }
+            }
+            if (match == null) throw new IOException("Not found");
+            current = match;
+        }
+        return current;
+    }
+
+    @PluginMethod
+    public void listFolder(PluginCall call) {
+        io.execute(() -> {
+            try {
+                Uri tree = Uri.parse(call.getString("tree"));
+                Entry folder = walk(tree, call.getArray("path"));
+                if (!folder.dir) throw new IOException("Not found");
+                List<Entry> items = children(tree, folder.id);
+                items.sort((a, b) -> a.dir == b.dir ? a.name.compareToIgnoreCase(b.name) : a.dir ? -1 : 1);
+                JSArray entries = new JSArray();
+                for (Entry item : items) {
+                    if (item.name.startsWith(".") || (!item.dir && !item.name.matches("(?i).*\\.(md|markdown|mdown|mkd|txt)$"))) continue;
+                    entries.put(new JSObject().put("name", item.name).put("dir", item.dir).put("size", item.size));
+                }
+                call.resolve(new JSObject().put("entries", entries));
+            } catch (Exception e) { call.reject(message(e)); }
+        });
+    }
+
+    @PluginMethod
+    public void readPath(PluginCall call) { readFromTree(call, false); }
+
+    @PluginMethod
+    public void readImage(PluginCall call) { readFromTree(call, true); }
+
+    private void readFromTree(PluginCall call, boolean image) {
+        io.execute(() -> {
+            try {
+                Uri tree = Uri.parse(call.getString("tree"));
+                Entry file = walk(tree, call.getArray("path"));
+                if (file.dir) throw new IOException("Not found");
+                Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, file.id);
+                if (!image) {
+                    call.resolve(readFile(uri).put("persisted", true));
+                    return;
+                }
+                if (!file.name.matches("(?i).*\\.(png|jpe?g|gif|webp|svg|bmp)$"))
+                    throw new IOException("Unsupported image");
+                String ext = file.name.substring(file.name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+                String mime = "image/" + (ext.equals("jpg") ? "jpeg" : ext.equals("svg") ? "svg+xml" : ext);
+                String data = Base64.encodeToString(readBytes(uri, 10), Base64.NO_WRAP);
+                call.resolve(new JSObject().put("data", data).put("mime", mime));
+            } catch (Exception e) { call.reject(message(e)); }
         });
     }
 
@@ -307,7 +486,7 @@ public class MdFilePlugin extends Plugin {
         catch (SecurityException ignored) { return false; }
     }
 
-    private JSObject readFile(Uri uri) throws IOException {
+    private byte[] readBytes(Uri uri, int limitMB) throws IOException {
         ContentResolver cr = getContext().getContentResolver();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (InputStream in = cr.openInputStream(uri)) {
@@ -317,11 +496,15 @@ public class MdFilePlugin extends Plugin {
             long total = 0;
             while ((n = in.read(buf)) > 0) {
                 total += n;
-                if (total > MAX_BYTES) throw new IOException("The file is bigger than 20 MB");
+                if (total > limitMB * 1024L * 1024) throw new IOException("The file is bigger than " + limitMB + " MB");
                 out.write(buf, 0, n);
             }
         }
-        String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+        return out.toByteArray();
+    }
+
+    private JSObject readFile(Uri uri) throws IOException {
+        String text = new String(readBytes(uri, 20), StandardCharsets.UTF_8);
         if (text.startsWith("﻿")) text = text.substring(1);
         JSObject o = new JSObject();
         o.put("uri", uri.toString());

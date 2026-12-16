@@ -34,15 +34,24 @@
   </div>
 </div>
 
+<section id="browser" hidden aria-label="Folder browser">
+  <div class="recentbox">
+    <header><strong></strong><button class="recent-x" aria-label="Close folder browser"></button></header>
+    <ul></ul>
+  </div>
+</section>
+
 <main id="main">
   <section id="welcome">
     <h1>mdview</h1>
     <p class="muted">Markdown viewer and editor</p>
     <div class="wbuttons">
       <button id="w-open" class="big primary">Open a file</button>
+      <button id="w-folder" class="big">Open folder</button>
       <button id="w-new" class="big">New file</button>
     </div>
     <p class="muted small">Tip: open .md files from your file manager with “Open with → mdview”.</p>
+    <div class="recentbox folders" hidden><h3>Folders</h3><ul></ul></div>
     <div class="recentbox"><h3>Recent</h3><ul id="w-recent"></ul><p class="muted small none">No recent files yet.</p></div>
   </section>
   <textarea id="editor" spellcheck="false" autocapitalize="sentences" aria-label="Markdown source"></textarea>
@@ -68,12 +77,14 @@
 <nav id="drawer" aria-label="Menu">
   <div class="dhead"><b>mdview</b> <span class="muted small" id="about-ver"></span></div>
   <button id="d-open" class="ditem">Open…</button>
+  <button id="d-folder" class="ditem">Open folder</button>
   <button id="d-new" class="ditem">New file</button>
   <button id="d-saveas" class="ditem doc-only">Save a copy…</button>
   <button id="d-print" class="ditem doc-only">Print or save as PDF…</button>
   <button id="d-replace" class="ditem doc-only">Find and replace</button>
   <button id="d-close" class="ditem doc-only">Close file</button>
   <section class="doc-only"><h3>Outline</h3><div id="outline"></div></section>
+  <div class="recentbox folders" hidden><h3>Folders</h3><ul></ul></div>
   <div class="recentbox"><h3>Recent</h3><ul id="recent"></ul><p class="muted small none">No recent files yet.</p></div>
   <h3>Settings</h3>
   <div class="srow"><span>Theme</span>
