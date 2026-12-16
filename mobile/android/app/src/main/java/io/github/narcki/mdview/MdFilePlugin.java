@@ -1,6 +1,8 @@
 package io.github.narcki.mdview;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.SharedPreferences;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -21,6 +23,7 @@ import android.provider.DocumentsContract.Document;
 import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -31,6 +34,8 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -120,13 +125,83 @@ public class MdFilePlugin extends Plugin {
 
     @PluginMethod
     public void launchFile(PluginCall call) {
-        JSObject file;
-        synchronized (lock) {
-            pageReady = true;
-            file = pending;
-            pending = null;
+        // Queue behind fileFromIntent so a slow launch intent wins over crash restoration.
+        io.execute(() -> {
+            JSObject file;
+            synchronized (lock) {
+                pageReady = true;
+                file = pending;
+                pending = null;
+            }
+            call.resolve(file != null ? file : new JSObject());
+        });
+    }
+
+    @PluginMethod
+    public void takeCrashNotice(PluginCall call) {
+        SharedPreferences prefs = getContext().getSharedPreferences(MainActivity.RECOVERY, Context.MODE_PRIVATE);
+        JSObject result = new JSObject();
+        result.put("crashed", prefs.getBoolean("didCrash", false));
+        prefs.edit().remove("didCrash").apply();
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void share(PluginCall call) {
+        String text = call.getString("text", "");
+        boolean asFile = call.getBoolean("asFile", false);
+        // Intent strings are parcelled as UTF-16.
+        if (!asFile && text.length() > 250 * 1024) {
+            call.reject("Too much text to send. Share as a Markdown file instead.");
+            return;
         }
-        call.resolve(file != null ? file : new JSObject());
+        io.execute(() -> {
+            try {
+                Intent send = new Intent(Intent.ACTION_SEND);
+                if (asFile) {
+                    String name = call.getString("name", "");
+                    if (name.isEmpty() || name.length() > 100 || name.equals(".") || name.equals("..")
+                            || name.contains("/") || name.contains("\\") || name.matches(".*\\p{Cc}.*")) {
+                        call.reject("Invalid share file name");
+                        return;
+                    }
+                    Context ctx = getContext();
+                    Uri uri = shareFile(ctx, name, text);
+                    send.setType(call.getString("mime", "text/markdown"));
+                    send.putExtra(Intent.EXTRA_SUBJECT, name);
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.setClipData(ClipData.newRawUri(name, uri));
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } else {
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_TEXT, text);
+                }
+                Activity activity = getActivity();
+                activity.runOnUiThread(() -> {
+                    try {
+                        activity.startActivity(Intent.createChooser(send, null));
+                        call.resolve();
+                    } catch (Exception e) { call.reject(message(e)); }
+                });
+            } catch (Exception e) { call.reject(message(e)); }
+        });
+    }
+
+    private Uri shareFile(Context ctx, String name, String text) throws IOException {
+        File dir = new File(ctx.getCacheDir(), "share");
+        if (!dir.mkdirs() && !dir.isDirectory()) throw new IOException("Cannot create share folder");
+        long cutoff = System.currentTimeMillis() - 86400000L;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File old : files) {
+                if (old.isFile() && old.lastModified() < cutoff) old.delete();
+            }
+        }
+        File file = new File(dir, name);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+        return FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", file);
     }
 
     // ---------- open ----------

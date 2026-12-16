@@ -19,6 +19,14 @@ function lookup({ tree, path }) {
   return node;
 }
 
+function download(file) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
 const web = {
   openFolder() {
     return new Promise((resolve, reject) => {
@@ -109,15 +117,23 @@ const web = {
   },
   async write() { throw new Error("not writable"); },
   async saveAs({ name, text }) {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
-    a.download = name || "untitled.md";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    const uri = "web:" + a.download + ":" + Date.now();
+    name ||= "untitled.md";
+    download(new File([text], name, { type: "text/markdown" }));
+    const uri = "web:" + name + ":" + Date.now();
     web._mem[uri] = text;
-    return { uri, name: a.download, writable: false };
+    return { uri, name, writable: false };
   },
+  async share({ name, mime, text, asFile }) {
+    if (!asFile && navigator.share) return navigator.share({ text });
+    const file = new File([text], name, { type: mime });
+    const data = { files: [file] };
+    if (navigator.share && (!navigator.canShare || navigator.canShare(data))) {
+      try { return await navigator.share(data); }
+      catch (e) { if (e.name === "AbortError") throw e; }
+    }
+    download(file);
+  },
+  async takeCrashNotice() { return { crashed: false }; },
   async print() { return window.print(); },
   async launchFile() { return {}; },
   async openUrl({ url }) { window.open(url, "_blank", "noopener"); },

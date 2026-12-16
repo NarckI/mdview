@@ -174,6 +174,8 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
 - Choose **☰ → Print or save as PDF…** to print the rendered document or select **Save as PDF** in Android’s print dialog.
+- Use **☰ → Share…** to send the current edits as a Markdown file, standalone HTML, or plain text.
+- If the WebView stops unexpectedly, mdview tries to reopen the document and recover its latest draft.
 - Shows **⬆ x.y.z** when a newer release is out; **Download** fetches the APK in the browser.
 - Choose **Open folder** on the welcome screen or in ☰ and grant access once. Under **Folders**, browse the folder
   and its subfolders. Relative Markdown links and images work inside that tree. Back returns to the previous file.

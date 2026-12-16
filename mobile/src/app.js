@@ -1,5 +1,6 @@
 // mdview for Android: the whole UI. One document at a time, preview / edit (side by side on wide screens),
 // find and replace, recent files, themes, text size, update notice from GitHub releases.
+import { exportHtml, shareName } from "./exporthtml.js";
 import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
@@ -61,7 +62,19 @@ let renderTimer = 0, draftTimer = 0, renderedText = null;
 function text() { return el.editor.value; }
 function isDirty() { return doc.open && text() !== doc.saved; }
 
-function showDoc(file, { mode, navigating = false } = {}) {
+const SESSION = "mdview.session";
+let sessionDirty = false;
+function rememberSession(dirty = isDirty()) {
+  sessionDirty = dirty;
+  const { uri, name, folder, mode } = doc;
+  try {
+    if (doc.open) localStorage.setItem(SESSION, JSON.stringify({ uri, name, folder, mode, dirty }));
+    else localStorage.removeItem(SESSION);
+  } catch { /* storage full */ }
+}
+
+function showDoc(file, { mode, navigating = false, draft } = {}) {
+  clearTimeout(draftTimer);
   closeBrowser();
   if (!navigating) historyStack.length = 0;
   images.clear();
@@ -74,21 +87,25 @@ function showDoc(file, { mode, navigating = false } = {}) {
   doc.name = file.name || "untitled.md";
   doc.saved = file.text || "";
   doc.writable = !!file.writable;
-  el.editor.value = doc.saved;
+  el.editor.value = draft?.text ?? doc.saved;
   renderedText = null;
   closeFind();
   setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
   el.preview.scrollTop = 0; el.editor.scrollTop = 0;
   updateTitle();
   restorePlace();
-  if (doc.uri) { if (file.persisted !== false) addRecent(doc.uri, doc.name); offerDraft(); }
+  if (doc.uri) {
+    if (file.persisted !== false) addRecent(doc.uri, doc.name);
+    if (!draft) offerDraft();
+  }
   if (!doc.folder) locateDoc();
 }
 
 function closeDoc() {
   rememberPlace();
   restoring = null;
-  if (doc.uri) localStorage.removeItem("draft:" + doc.uri);
+  clearTimeout(draftTimer);
+  localStorage.removeItem("draft:" + (doc.uri || "new"));
   images.clear();
   historyStack.length = 0;
   doc.folder = null;
@@ -103,6 +120,7 @@ function closeDoc() {
 function updateTitle() {
   el.name.textContent = doc.open ? doc.name : "mdview";
   const d = isDirty();
+  if (d !== sessionDirty) rememberSession(d);
   el.dirty.hidden = !d;
   el.save.hidden = !d;
   document.body.classList.toggle("has-doc", doc.open);
@@ -158,6 +176,7 @@ async function forget({ tree, name }) {
       it.folder?.tree === tree ? { ...it, folder: null } : it));
     if (doc.folder?.tree === tree) {
       doc.folder = null;
+      rememberSession();
       images.clear();
       historyStack.length = 0;
       render(true);
@@ -225,6 +244,7 @@ async function locateDoc(picked) {
     const folder = picked || ((await MdFile.folders()).folders || []).find(f => f.tree === tree);
     if (!folder || doc.uri !== uri) return false;
     doc.folder = { ...folder, path };
+    rememberSession();
     if (recentList().some(it => it.uri === uri)) addRecent(uri, doc.name);
     if (renderedText !== null) loadImages(el.article);
     return true;
@@ -482,6 +502,46 @@ async function restorePlace() {
   if (document.body.dataset.mode !== "edit") scrollPreviewToLine(place.line, place.offset);
 }
 
+function snapshotHtml() {
+  render();
+  const copy = el.article.cloneNode(true);
+  const originals = el.article.querySelectorAll(".image-placeholder");
+  copy.querySelectorAll(".image-placeholder").forEach((button, i) => {
+    const img = originals[i].mdImage;
+    if (img) button.replaceWith(img.cloneNode(true));
+  });
+  for (const img of copy.querySelectorAll("img[data-rel-src]")) {
+    if (!img.hasAttribute("src")) img.setAttribute("src", img.dataset.relSrc);
+    img.removeAttribute("data-rel-src");
+  }
+  for (const node of copy.querySelectorAll("button.btn-copy, .mermaid-msg, script")) node.remove();
+  for (const mark of copy.querySelectorAll("mark.mdfind")) mark.replaceWith(...mark.childNodes);
+  for (const block of copy.querySelectorAll(".mermaid-block")) {
+    if (!block.querySelector("svg")) block.classList.remove("mermaid-done");
+  }
+  // Top-level rules only, excluding the dark theme and print media queries.
+  const sheet = $('link[href="style.css"]').sheet;
+  const css = Array.from(sheet.cssRules)
+    .filter(r => /^(?::root|\.markdown|article blockquote|\.hljs-)/.test(r.selectorText))
+    .map(r => r.cssText).join("\n");
+  return exportHtml(doc.name, copy.innerHTML, css);
+}
+
+async function shareDoc() {
+  closeDrawer();
+  if (!doc.open) return;
+  const choice = await ask("Share…", doc.name, ["Markdown (.md)", "HTML (.html)", "Plain text", "Cancel"]);
+  if (choice < 0 || choice > 2) return;
+  try {
+    await MdFile.share({
+      name: shareName(doc.name, [".md", ".html", ".txt"][choice]),
+      mime: ["text/markdown", "text/html", "text/plain"][choice],
+      text: choice === 1 ? snapshotHtml() : text(),
+      asFile: choice !== 2,
+    });
+  } catch (e) { if (e.name !== "AbortError") toast(msg(e)); }
+}
+
 async function printDoc() {
   closeDrawer();
   const root = document.documentElement;
@@ -573,9 +633,11 @@ function scrollEditorToLine(line, moveCaret) {
 
 function setMode(mode, { keepPlace = true } = {}) {
   const from = doc.mode;
+  if (keepPlace && from !== mode && isDirty()) writeDraft();
   let line = null;
   if (keepPlace && from !== mode) line = from === "edit" ? lineAtCaret() : previewTopLine();
   doc.mode = mode;
+  rememberSession();
   const split = mode === "edit" && isWide();
   document.body.dataset.mode = split ? "split" : mode;
   el.mode.innerHTML = mode === "edit" ? ICONS.eye : ICONS.edit;
@@ -639,13 +701,15 @@ function ago(t) {
 }
 function saveDraft() {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    const key = "draft:" + (doc.uri || "new");
-    try {
-      if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.saved.length, t: Date.now() }));
-      else localStorage.removeItem(key);
-    } catch { /* storage full: drafts are best effort */ }
-  }, 800);
+  draftTimer = setTimeout(writeDraft, 800);
+}
+function writeDraft() {
+  clearTimeout(draftTimer);
+  const key = "draft:" + (doc.uri || "new");
+  try {
+    if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.saved.length, t: Date.now() }));
+    else localStorage.removeItem(key);
+  } catch { /* storage full: drafts are best effort */ }
 }
 function readDraft(key) {
   try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
@@ -724,6 +788,7 @@ async function saveAs() {
     localStorage.removeItem("draft:" + old);
     doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
     doc.folder = null;
+    rememberSession();
     images.clear();
     render(true);
     addRecent(doc.uri, doc.name);
@@ -1088,6 +1153,7 @@ function wire() {
   el.update.onclick = showUpdate;
   for (const id of ["#w-open", "#d-open"]) $(id).onclick = () => { closeDrawer(); openPicker(); };
   for (const id of ["#w-new", "#d-new"]) $(id).onclick = () => { closeDrawer(); newDoc(); };
+  $("#d-share").onclick = shareDoc;
   $("#d-print").onclick = printDoc;
   $("#d-saveas").onclick = () => { closeDrawer(); if (doc.open) saveAs(); };
   $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
@@ -1104,7 +1170,8 @@ function wire() {
   $("#s-updates").onchange = (e) => { setSetting("checkUpdates", e.target.checked); if (e.target.checked) checkUpdates(false); };
 
   el.editor.addEventListener("input", () => {
-    updateTitle(); saveDraft();
+    if (isDirty() !== sessionDirty) writeDraft(); else saveDraft();
+    updateTitle();
     if (document.body.dataset.mode === "split") scheduleRender();
     if (findState.open && findState.q) { const r = findAll(text(), findState.q, findState); findState.matches = r.matches; el.fcount.textContent = r.matches.length ? `${r.matches.length} found` : "No results"; findState.cur = -1; }
   });
@@ -1161,11 +1228,11 @@ function wire() {
     window.visualViewport.addEventListener("resize", fit); fit();
   }
   document.addEventListener("visibilitychange", () => { if (!document.hidden) maybeCheck(); });
-  window.addEventListener("beforeunload", (e) => { if (isDirty()) { saveDraft(); e.preventDefault(); } });
+  window.addEventListener("beforeunload", (e) => { if (isDirty()) { writeDraft(); e.preventDefault(); } });
 
   if (isNative) {
     App.addListener("backButton", onBack);
-    App.addListener("pause", () => { if (isDirty()) saveDraft(); });
+    App.addListener("pause", () => { if (isDirty()) writeDraft(); });
     MdFile.addListener("fileOpened", async (f) => {
       if (f && (typeof f.text === "string" || f.error) && await confirmLeave()) openIncoming(f);
     });
@@ -1176,7 +1243,41 @@ function wire() {
 function openIncoming(f) {
   if (!f) return;
   if (f.error) toast("Could not open the file: " + f.error);
-  else if (typeof f.text === "string") showDoc(f, f.uri ? {} : { mode: f.text ? "view" : "edit" });
+  else if (typeof f.text === "string") {
+    if (f.uri) showDoc(f);
+    else {
+      showDoc({ ...f, text: "" }, { mode: f.text ? "view" : "edit", draft: f });
+      if (f.text) writeDraft();
+    }
+  }
+}
+
+async function restoreSession() {
+  const session = readDraft(SESSION);
+  if (!session) return;
+  const { uri, name, folder, mode, dirty } = session;
+  const draft = dirty && readDraft("draft:" + (uri || "new"));
+  let file = { name, text: "" };
+  if (uri) {
+    try {
+      file = await MdFile.read({ uri });
+      file.folder = folder;
+      file.persisted = recentList().some(item => item.uri === uri);
+    } catch (e) {
+      if (!draft) throw e;
+      // A temporary URI grant may have expired. Keep the draft available as a new file.
+    }
+  }
+  showDoc(file, { mode, draft });
+  if (!file.uri && draft) writeDraft();
+}
+
+async function launch(crashed, incoming) {
+  if (incoming?.error) return openIncoming(incoming);
+  if (typeof incoming?.text === "string") openIncoming(incoming);
+  else if (crashed) await restoreSession();
+  else localStorage.removeItem(SESSION);
+  if (crashed) toast("The page stopped unexpectedly and was reloaded.");
 }
 
 async function start() {
@@ -1187,12 +1288,17 @@ async function start() {
   updateTitle();
   $("#about-ver").textContent = VERSION;
   try {
-    openIncoming(await MdFile.launchFile());
+    const { crashed } = await MdFile.takeCrashNotice();
+    await launch(crashed, await MdFile.launchFile());
   } catch (e) { toast("Could not open the file: " + msg(e)); }
   setTimeout(maybeCheck, 3000);
   setInterval(() => { if (!document.hidden) maybeCheck(); }, UPDATE_EVERY);
 }
 
 // Test hooks (used by test/ui.html in a desktop browser).
-window.mdviewTest = { showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings };
+window.mdviewTest = {
+  shareDoc, snapshotHtml,
+  simulateCrashRestart: incoming => launch(true, incoming),
+  showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings,
+};
 start();
