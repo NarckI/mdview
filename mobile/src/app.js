@@ -1057,7 +1057,7 @@ function syncSettingsUi() {
   $("#s-esize").textContent = settings.editorSize + "px";
   $("#s-wrap").checked = settings.wrap;
   $("#s-openedit").checked = settings.openInEdit;
-  $("#s-updates").checked = settings.checkUpdates;
+  if (!__PLAY__) $("#s-updates").checked = settings.checkUpdates;
 }
 
 let dialogResolve = null;
@@ -1150,7 +1150,6 @@ function wire() {
   el.mode.onclick = () => setMode(doc.mode === "edit" ? "view" : "edit");
   el.save.onclick = () => save();
   el.find.onclick = () => (findState.open ? closeFind() : openFind(false));
-  el.update.onclick = showUpdate;
   for (const id of ["#w-open", "#d-open"]) $(id).onclick = () => { closeDrawer(); openPicker(); };
   for (const id of ["#w-new", "#d-new"]) $(id).onclick = () => { closeDrawer(); newDoc(); };
   $("#d-share").onclick = shareDoc;
@@ -1158,7 +1157,7 @@ function wire() {
   $("#d-saveas").onclick = () => { closeDrawer(); if (doc.open) saveAs(); };
   $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
   $("#d-replace").onclick = () => { closeDrawer(); if (doc.open) { if (doc.mode !== "edit") setMode("edit"); openFind(true); } };
-  $("#d-updates").onclick = () => { closeDrawer(); checkUpdates(true); };
+  $("#d-privacy").onclick = () => { closeDrawer(); MdFile.openUrl({ url: REPO + "/blob/main/PRIVACY.md" }); };
   $("#d-about").onclick = () => { closeDrawer(); about(); };
   for (const b of document.querySelectorAll("[data-theme-set]")) b.onclick = () => { setSetting("theme", b.dataset.themeSet); syncSettingsUi(); };
   $("#s-size-dn").onclick = () => { setSetting("textSize", Math.max(60, settings.textSize - 10)); syncSettingsUi(); };
@@ -1167,7 +1166,6 @@ function wire() {
   $("#s-esize-up").onclick = () => { setSetting("editorSize", Math.min(28, settings.editorSize + 1)); syncSettingsUi(); };
   $("#s-wrap").onchange = (e) => setSetting("wrap", e.target.checked);
   $("#s-openedit").onchange = (e) => setSetting("openInEdit", e.target.checked);
-  $("#s-updates").onchange = (e) => { setSetting("checkUpdates", e.target.checked); if (e.target.checked) checkUpdates(false); };
 
   el.editor.addEventListener("input", () => {
     if (isDirty() !== sessionDirty) writeDraft(); else saveDraft();
@@ -1227,7 +1225,6 @@ function wire() {
     const fit = () => document.documentElement.style.setProperty("--vvh", window.visualViewport.height + "px");
     window.visualViewport.addEventListener("resize", fit); fit();
   }
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) maybeCheck(); });
   window.addEventListener("beforeunload", (e) => { if (isDirty()) { writeDraft(); e.preventDefault(); } });
 
   if (isNative) {
@@ -1283,6 +1280,18 @@ async function launch(crashed, incoming) {
 async function start() {
   el.mode.innerHTML = ICONS.edit;
   applySettings();
+  if (__PLAY__) {
+    el.update.remove();
+    $("#s-updates").closest("label").remove();
+    $("#d-updates").remove();
+  } else {
+    el.update.onclick = showUpdate;
+    $("#d-updates").onclick = () => { closeDrawer(); checkUpdates(true); };
+    $("#s-updates").onchange = (e) => { setSetting("checkUpdates", e.target.checked); if (e.target.checked) checkUpdates(false); };
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) maybeCheck(); });
+    setTimeout(maybeCheck, 3000);
+    setInterval(() => { if (!document.hidden) maybeCheck(); }, UPDATE_EVERY);
+  }
   wire();
   renderRecent();
   updateTitle();
@@ -1291,8 +1300,6 @@ async function start() {
     const { crashed } = await MdFile.takeCrashNotice();
     await launch(crashed, await MdFile.launchFile());
   } catch (e) { toast("Could not open the file: " + msg(e)); }
-  setTimeout(maybeCheck, 3000);
-  setInterval(() => { if (!document.hidden) maybeCheck(); }, UPDATE_EVERY);
 }
 
 // Test hooks (used by test/ui.html in a desktop browser).

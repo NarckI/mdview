@@ -159,4 +159,5 @@ jobs:
           prev=$(git describe --tags --abbrev=0 2>/dev/null || true)
           if [ -n "$prev" ]; then git log --no-merges --format='- %s' "$prev..HEAD" > notes.md
           else git log -1 --format='- %s' > notes.md; fi
+          test -s "out/mdview-$ver-android.apk" && test -s "out/mdview-$ver-android.aab" || exit 1
           gh release create "v$ver" out/* --title "mdview $ver" --notes-file notes.md --target "$GITHUB_SHA"

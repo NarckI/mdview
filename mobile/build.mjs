@@ -10,17 +10,23 @@ export function readVersion() {
   return m[1];
 }
 
+export function appOptions(store = process.env.MDVIEW_STORE) {
+  return {
+    entryPoints: ["src/app.js"],
+    bundle: true,
+    define: { __VERSION__: JSON.stringify(readVersion()), __PLAY__: JSON.stringify(store === "play") },
+  };
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const version = readVersion();
   await build({
-    entryPoints: ["src/app.js"],
-    bundle: true,
+    ...appOptions(),
     minify: !process.argv.includes("--dev"),
     sourcemap: process.argv.includes("--dev"),
     format: "iife",
     target: ["chrome90"],
     outfile: "www/app.js",
-    define: { __VERSION__: JSON.stringify(version) },
     logLevel: "info",
   });
   // KaTeX's stylesheet and fonts (woff2 only: the WebView reads it) for app.js renderMath

@@ -1,5 +1,5 @@
 # Builds the Android app (mobile/). Runs on pushes to branches that touch mobile/ (debug or signed APK as an
-# artifact) and is called by release.yml, which attaches the signed APK to the GitHub release.
+# artifact) and is called by release.yml, which attaches the signed APK and Play bundle to the GitHub release.
 name: Android
 
 on:
@@ -37,29 +37,36 @@ jobs:
         run: npm test
       - name: Build the web app and copy it into the Android project
         run: node build.mjs && npx cap sync android
-      - name: Build the APK
+      - name: Build the APK and signed Play bundle
         env:
           KEYSTORE_B64: ${{ secrets.MDVIEW_KEYSTORE_B64 }}
           MDVIEW_KEYSTORE_PASSWORD: ${{ secrets.MDVIEW_KEYSTORE_PASSWORD }}
         run: |
           ver=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' ../src/mdview)
           cd android
-          if [ -n "$KEYSTORE_B64" ]; then
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$MDVIEW_KEYSTORE_PASSWORD" ]; then
+            trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
             export MDVIEW_KEYSTORE="$RUNNER_TEMP/release.jks"
             ./gradlew --no-daemon assembleRelease
             cp app/build/outputs/apk/release/app-release.apk "../mdview-$ver-android.apk"
+            # Replace only the packaged web assets after preserving the GitHub APK.
+            (cd .. && MDVIEW_STORE=play node build.mjs && npx cap copy android)
+            ./gradlew --no-daemon bundleRelease
+            unzip -p app/build/outputs/bundle/release/app-release.aab base/assets/public/app.js | cmp - ../www/app.js
+            cp app/build/outputs/bundle/release/app-release.aab "../mdview-$ver-android.aab"
           elif [ "${{ inputs.release }}" = "true" ]; then
             echo "::error::release builds need the MDVIEW_KEYSTORE_B64 and MDVIEW_KEYSTORE_PASSWORD secrets"; exit 1
           else
             ./gradlew --no-daemon assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "../mdview-$ver-android-debug.apk"
           fi
-          rm -f "$RUNNER_TEMP/release.jks"
       - uses: actions/upload-artifact@v7
         with:
           name: android
-          path: mobile/mdview-*.apk
+          path: |
+            mobile/mdview-*.apk
+            mobile/mdview-*.aab
 
   smoke:
     needs: apk
