@@ -135,6 +135,7 @@ body:not(.has-doc) .doc-only { display: none; }
 .dbox h2 { margin: 0 0 10px; font-size: 19px; }
 .dbody { overflow: auto; color: var(--muted); font-size: 15px; }
 .dbody.pre { white-space: pre-wrap; }
+.dbody input { display: block; width: 100%; padding: 10px; margin: 10px 0; color: var(--fg); background: var(--bg); border: 1px solid var(--muted); border-radius: 6px; font-size: 16px; }
 .dbuttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .dbuttons button { padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border); font-weight: 600; font-size: 15px; }
 #toast { position: fixed; left: 50%; bottom: calc(var(--sb) + 72px); transform: translate(-50%, 20px); opacity: 0; z-index: 30;

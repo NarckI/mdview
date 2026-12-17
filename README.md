@@ -10,6 +10,7 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 
 ## Features
 
+- [Open from GitHub](#open-from-github) on desktop and Android. Browse a repository and read Markdown without cloning it.
 - GitHub-style rendering and heading anchors, so `[link](#some-heading)` jumps work
 - GitHub alerts on desktop and Android. Start a quote with `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` or `> [!CAUTION]` on its own line.
 - Drop Markdown files onto the desktop window to open new tabs or switch to existing ones.
@@ -83,6 +84,29 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   and Linux; see [Update notifications](#update-notifications)). On Linux, running from a clone also offers
   **Update available** whenever your repo changes, and restarts on the new code with your tabs reopened
   (see [Updating without reinstalling](#updating-without-reinstalling-linux-from-a-clone))
+
+## Open from GitHub
+
+Choose **☰ → Open from GitHub…** on desktop or Android. Enter `owner/repo`, a repository URL such as
+`https://github.com/NarckI/mdview`, or a GitHub URL containing `/tree/<ref>/<folder>` or `/blob/<ref>/<file.md>`.
+mdview uses the default branch unless the URL specifies a ref. It opens the requested file, or the folder’s
+`README.md` first when available. Otherwise it opens the first Markdown file it finds there.
+
+Use the desktop folder sidebar or **☰ → Browse owner/repo** on Android to choose another file. Relative
+Markdown links and images resolve inside the repository. Back returns to the previous linked document.
+**Recent** remembers repositories locally. GitHub documents are read-only. **Save As…** (desktop **Ctrl+S**)
+saves a local Markdown copy. Linked files and images stay in the repository.
+
+Public repositories work without a token. For private repositories or higher rate limits, enter a personal
+access token with read access to repository contents. mdview sends it only to `api.github.com` over HTTPS.
+It stores the token in a separate `github-token` file beside desktop settings (mode 0600 on Unix) or in
+Android WebView localStorage. Both are plain text. Leave the field blank to reuse the token. Use **Forget
+saved token** and click **Open** on desktop, or tap **Forget token** on Android, to remove it.
+
+mdview caches repository trees in memory for the session and keeps up to 32 MB of file and image responses.
+Restart to fetch fresh copies. The limits are 5 MB per Markdown file and 10 MB per image.
+Repositories whose recursive tree GitHub truncates cannot be browsed.
+If GitHub reports a rate limit, wait for it to reset or supply a token.
 
 ## Install
 

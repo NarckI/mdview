@@ -7,7 +7,7 @@ test("only the GitHub bundle includes the release check and download dialog", as
   for (const store of ["", "play"]) {
     const result = await build({ ...appOptions(store), minify: true, write: false });
     const js = result.outputFiles[0].text;
-    for (const marker of ["api.github.com", "Could not check for updates", "Release page"]) {
+    for (const marker of ["api.github.com/repos/NarckI/mdview/releases/latest", "Could not check for updates", "Release page"]) {
       assert.equal(js.includes(marker), store !== "play", marker);
     }
   }

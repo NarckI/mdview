@@ -265,7 +265,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 15 and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+    check(any(x.get_label() == "Open from GitHub…" for x in w.menu.get_children()) and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -919,6 +919,8 @@ def fake_main():
         print_checks(w, D, check, until, js, cancel)
         reading_test(w)
         folder_test(w)
+        from github_checks import github_checks
+        github_checks(M, w, D, check, until, js)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

@@ -1,5 +1,6 @@
 // mdview for Android: the whole UI. One document at a time, preview / edit (side by side on wide screens),
 // find and replace, recent files, themes, text size, update notice from GitHub releases.
+import { githubClient, githubTarget } from "./github.js";
 import { exportHtml, shareName } from "./exporthtml.js";
 import DOMPurify from "dompurify";
 import katex from "katex";
@@ -96,7 +97,7 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   restorePlace();
   if (doc.uri) {
     if (file.persisted !== false) addRecent(doc.uri, doc.name);
-    if (!draft) offerDraft();
+    if (!draft && !doc.folder?.github) offerDraft();
   }
   if (!doc.folder) locateDoc();
 }
@@ -122,11 +123,69 @@ function updateTitle() {
   const d = isDirty();
   if (d !== sessionDirty) rememberSession(d);
   el.dirty.hidden = !d;
-  el.save.hidden = !d;
+  const repo = !!doc.folder?.github;
+  el.save.hidden = !d && !repo;
+  el.save.textContent = repo ? "Save As…" : "Save";
+  $("#d-repo").hidden = !repo;
+  $("#d-repo").textContent = repo ? "Browse " + doc.folder.name : "";
+  $("#d-replace").hidden = repo;
   document.body.classList.toggle("has-doc", doc.open);
   el.welcome.hidden = doc.open;
-  el.mode.hidden = !doc.open;
+  el.mode.hidden = !doc.open || repo;
   el.find.hidden = !doc.open;
+}
+
+// ---------- GitHub ----------
+const tokenKey = "mdview.githubToken";
+let client;
+function repository(input) {
+  client ||= githubClient(localStorage.getItem(tokenKey) || "");
+  return client(input);
+}
+
+async function githubDialog() {
+  closeDrawer();
+  const saved = !!localStorage.getItem(tokenKey);
+  const choice = ask("Open from GitHub", "Optional token stored in localStorage on this device." +
+    (saved ? " Leave blank to reuse it." : ""), saved ? ["Cancel", "Forget token", "Open"] : ["Cancel", "Open"]);
+  const box = el.dialog.querySelector(".dbody");
+  const repo = document.createElement("input"), token = document.createElement("input");
+  repo.placeholder = "owner/repo or GitHub URL";
+  token.type = "password";
+  token.autocomplete = "off";
+  token.placeholder = "Personal access token (optional)";
+  box.prepend(repo);
+  box.append(token);
+  repo.focus();
+  const answer = await choice;
+  const value = token.value.trim();
+  token.value = "";
+  token.remove();
+  repo.remove();
+  if (answer < 1) return;
+  if (saved && answer === 1) {
+    localStorage.removeItem(tokenKey);
+    client = null;
+    return toast("GitHub token removed");
+  }
+  try {
+    const input = repo.value;
+    const target = githubTarget(input);
+    if (value) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(value)) return toast("Invalid GitHub token format.");
+      localStorage.setItem(tokenKey, value);
+      client = null;
+    }
+    const previous = doc.uri;
+    toast("Opening " + target.repo + "…");
+    const tree = await repository(input);
+    if (previous !== doc.uri) return;
+    await openPath({ ...tree.folder, path: tree.first() });
+  } catch (e) { toast(msg(e)); }
+}
+
+async function readFolderFile(folder) {
+  return folder.github ? (await repository(folder.tree)).read(folder.path) : MdFile.readPath(folder);
 }
 
 // ---------- folders and relative links ----------
@@ -195,9 +254,9 @@ function upFolder() {
   else closeBrowser();
 }
 
-async function browse({ tree, name }, path = []) {
+async function browse({ tree, name, github }, path = []) {
   closeDrawer();
-  const folder = { tree, name, path };
+  const folder = { tree, name, path, github };
   browsing = folder;
   browser.hidden = false;
   browser.querySelector("strong").textContent = [name, ...path].join(" / ");
@@ -206,12 +265,12 @@ async function browse({ tree, name }, path = []) {
   browser.scrollTop = 0;
   if (path.length) folderRow(list, "Up", ICONS.up, upFolder);
   try {
-    const { entries } = await MdFile.listFolder({ tree, path });
+    const entries = github ? (await repository(tree)).entries(path) : (await MdFile.listFolder({ tree, path })).entries;
     if (browsing !== folder) return;
     for (const entry of entries) {
       const next = [...path, entry.name];
       folderRow(list, entry.name, entry.dir ? ICONS.folder : ICONS.file, () =>
-        entry.dir ? browse(folder, next) : openPath({ tree, name, path: next }));
+        entry.dir ? browse(folder, next) : openPath({ ...folder, path: next }));
     }
     if (!entries.length) {
       const empty = document.createElement("li");
@@ -263,7 +322,7 @@ async function openPath(folder, href, fragment) {
   const previous = { uri: doc.uri, folder: doc.folder };
   const panel = browsing;
   try {
-    const file = await MdFile.readPath({ tree: folder.tree, path: folder.path });
+    const file = await readFolderFile(folder);
     if (panel !== browsing || previous.uri !== doc.uri) return;
     if (href) historyStack.push(previous);
     showDoc({ ...file, folder }, href ? { navigating: true, mode: "view" } : {});
@@ -272,7 +331,11 @@ async function openPath(folder, href, fragment) {
       await waitForLayout(() => restoring !== folder);
       if (restoring === folder) jumpTo(fragment);
     }
-  } catch (e) { toast(href ? `Can't find ${href} in this folder.` : msg(e)); }
+  } catch (e) {
+    if (folder.github && !href && !panel && !browsing && previous.uri === doc.uri)
+      await browse(folder, folder.path.slice(0, -1));
+    toast(href && !folder.github ? `Can't find ${href} in this folder.` : msg(e));
+  }
 }
 
 async function followLink(href) {
@@ -305,15 +368,17 @@ function loadImages(root) {
       if (img.hasAttribute("data-line")) b.dataset.line = img.dataset.line;
       b.textContent = folder ? "🖼 not found: " + src :
         "🖼 " + (img.alt || src.split("/").pop()) + " — tap to open its folder";
-      b.onclick = e => { e.preventDefault(); e.stopPropagation(); openFolder(true); };
+      if (folder?.github) b.disabled = true;
+      else b.onclick = e => { e.preventDefault(); e.stopPropagation(); openFolder(true); };
       img.replaceWith(b);
     };
     const target = folder && resolveRel(folder.path.slice(0, -1), src);
     if (!target || !isImageName(target.path[target.path.length - 1])) { placeholder(); continue; }
     const key = JSON.stringify([folder.tree, target.path]);
     if (!images.has(key)) {
-      images.set(key, MdFile.readImage({ tree: folder.tree, path: target.path })
-        .then(({ mime, data }) => `data:${mime};base64,${data}`));
+      const request = folder.github ? repository(folder.tree).then(tree => tree.image(target.path))
+        : MdFile.readImage({ tree: folder.tree, path: target.path });
+      images.set(key, request.then(({ mime, data }) => `data:${mime};base64,${data}`));
     }
     img.mdPending = true;
     images.get(key).then(url => {
@@ -321,7 +386,7 @@ function loadImages(root) {
       img.onerror = placeholder;
       img.src = url;
       img.mdPending = false;
-    }, placeholder);
+    }, e => { if (folder.github && img.isConnected) toast(msg(e)); placeholder(); });
   }
 }
 
@@ -334,10 +399,18 @@ function render(force) {
   const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront), {
     RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
+    ...(doc.folder?.github ? {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ["style", "form", "audio", "video", "source", "track", "input"],
+      FORBID_ATTR: ["srcset", "data-rel-src", "style", "background", "poster", "ping"],
+    } : {}),
   });
   for (const img of fragment.querySelectorAll("img[src]")) {
     const src = img.getAttribute("src").trim();
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) continue;
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
+      if (doc.folder?.github && !/^data:image\//i.test(src)) img.removeAttribute("src");
+      continue;
+    }
     img.dataset.relSrc = src;
     img.removeAttribute("src");
   }
@@ -682,6 +755,7 @@ function scrollEditorToLine(line, moveCaret) {
 }
 
 function setMode(mode, { keepPlace = true } = {}) {
+  if (doc.folder?.github) mode = "view";
   const from = doc.mode;
   if (keepPlace && from !== mode && isDirty()) writeDraft();
   let line = null;
@@ -710,15 +784,16 @@ function recentList() {
 function saveRecent(r) { localStorage.setItem("mdview.recent", JSON.stringify(r.slice(0, MAX_RECENT))); renderRecent(); }
 function addRecent(uri, name) {
   if (!isNative && uri.startsWith("web:")) return;
-  const r = recentList().filter((x) => x.uri !== uri);
+  if (doc.folder?.github) name = doc.folder.name + " / " + name;
+  const r = recentList().filter(x => x.uri !== uri && (!doc.folder?.github || x.folder?.tree !== doc.folder.tree));
   r.unshift({ uri, name, folder: doc.folder, t: Date.now() });
   const dropped = r.slice(MAX_RECENT);
   saveRecent(r);
-  for (const d of dropped) MdFile.release({ uri: d.uri }).catch(() => {});
+  for (const d of dropped) if (!d.folder?.github) MdFile.release({ uri: d.uri }).catch(() => {});
 }
 function removeRecent(uri) {
   saveRecent(recentList().filter((x) => x.uri !== uri));
-  MdFile.release({ uri }).catch(() => {});
+  if (!uri.startsWith("https://github.com/")) MdFile.release({ uri }).catch(() => {});
 }
 function renderRecent() {
   const r = recentList();
@@ -792,6 +867,7 @@ async function openPicker() {
   }
 }
 async function openRecent(it) {
+  if (it.folder?.github) return openPath(it.folder);
   if (doc.open && doc.uri === it.uri) return;
   if (!(await confirmLeave())) return;
   try {
@@ -837,6 +913,7 @@ async function saveAs() {
     if (!f || !f.uri) return false;
     localStorage.removeItem("draft:" + old);
     doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
+    if (doc.folder?.github) historyStack.length = 0;
     doc.folder = null;
     rememberSession();
     images.clear();
@@ -1164,7 +1241,7 @@ async function onBack() {
     if (!(await confirmLeave())) return;
     const previous = historyStack.pop();
     try {
-      const file = await MdFile.read({ uri: previous.uri });
+      const file = previous.folder?.github ? await readFolderFile(previous.folder) : await MdFile.read({ uri: previous.uri });
       showDoc({ ...file, folder: previous.folder }, { navigating: true, mode: "view" });
     } catch (e) { toast(msg(e)); }
     return;
@@ -1197,6 +1274,8 @@ function wire() {
     }
   });
   $("#b-menu").onclick = openDrawer;
+  $("#d-github").onclick = githubDialog;
+  $("#d-repo").onclick = () => browse(doc.folder, doc.folder.path.slice(0, -1));
   el.scrim.onclick = closeDrawer;
   el.mode.onclick = () => setMode(doc.mode === "edit" ? "view" : "edit");
   el.save.onclick = () => save();
@@ -1309,6 +1388,7 @@ async function restoreSession() {
   const session = readDraft(SESSION);
   if (!session) return;
   const { uri, name, folder, mode, dirty } = session;
+  if (folder?.github) return; // Reconnect only on explicit user action.
   const draft = dirty && readDraft("draft:" + (uri || "new"));
   let file = { name, text: "" };
   if (uri) {

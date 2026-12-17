@@ -434,7 +434,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 14 and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+check(any(x.text() == "Open from GitHub…" for x in w.menu.actions()) and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -810,6 +810,8 @@ cancel = patch.object(QPrintDialog, "exec", return_value=0)
 print_checks(w, D, check, until, js, cancel)
 reading_test(w)
 folder_test(w)
+from github_checks import github_checks
+github_checks(M, w, D, check, until, js)
 
 print("\n%d failure(s)" % len(fails))
 for d in w.docs:

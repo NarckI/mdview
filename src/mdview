@@ -20,6 +20,8 @@ import tempfile
 import textwrap
 import threading
 import time
+import urllib.request
+import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1191,7 +1193,7 @@ def width_js(width):
     return "document.documentElement.removeAttribute('data-width')"
 
 
-def page_head(title, attr):
+def page_head(title, attr, repo=False):
     """Start of a preview page, up to <body>, and the nonce our own <script> must carry.
 
     A Markdown file can contain raw HTML, and that HTML is shown as written. Its scripts are not run: the
@@ -1202,6 +1204,9 @@ def page_head(title, attr):
     nonce = secrets.token_urlsafe(18)
     csp = (f"script-src 'nonce-{nonce}'; object-src 'none'; base-uri 'none'; form-action 'none'; "
            "connect-src 'none'; frame-src http: https:")
+    if repo:
+        csp = csp.replace("frame-src http: https:", "default-src 'none'; frame-src 'none'; "
+                          "style-src 'unsafe-inline'; img-src data:; font-src data:")
     return nonce, document_head(title, attr, csp)
 
 
@@ -1314,6 +1319,8 @@ def word_image_size(data):
 
 
 def word_image(base_dir, src):
+    if base_dir is None:
+        return
     # Check decoded paths before any filesystem access, including Windows mixed separators.
     path = urllib.parse.unquote(src.split("#")[0].split("?")[0]).replace("\\", "/").strip()
     if not path or path.startswith("//"):
@@ -1960,7 +1967,7 @@ def document_head(title, attr, csp):
 
 def render(text, title="Markdown", theme="auto", width="normal", doc=None):
     body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
-    nonce, head = page_head(title, page_attrs(theme, width))
+    nonce, head = page_head(title, page_attrs(theme, width), getattr(doc, "repo", None))
     return (f"{head}<body><article>{body}</article>"
             f"<script nonce='{nonce}'>{JS}{tag_call(text, body, doc)}</script></body></html>")
 
@@ -2385,6 +2392,7 @@ DEFAULT_SETTINGS = {
     "restore_tabs": False,
     "last_folder": "",
     "recent_folders": [],
+    "recent_repos": [],
     "folder_width": 240,
     "outline": False,
     "scroll_sync": True,      # keep editor and preview scrolled to the same place
@@ -2407,6 +2415,8 @@ def clean_settings(raw):
         elif k == "folder_width":
             if type(v) is int and 100 <= v <= 10000:
                 s[k] = v
+        elif k == "recent_repos" and isinstance(v, list):
+            s[k] = [url for url in v if isinstance(url, str) and url.startswith("https://github.com/")][:10]
         elif k in ("last_folder", "recent_folders"):
             paths = [v] if k == "last_folder" else v
             if isinstance(paths, list):
@@ -2455,7 +2465,10 @@ DOC_BOMS = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE, "utf-16-
 
 def read_doc(path):
     with open(path, "rb") as f:
-        data = f.read()
+        return decode_doc(f.read())
+
+
+def decode_doc(data):
     for encoding, marker in DOC_BOMS.items():
         if data.startswith(marker):
             text = data[len(marker):].decode(encoding)
@@ -3568,7 +3581,7 @@ def write_docx_export(win, doc, dest):
             return win.message("Choose a different name to avoid overwriting the source file.")
         text = doc.text() if doc.ready else doc.text_cache
         base = os.path.dirname(doc.path) if doc.path else start_dir()
-        write_atomic(dest, export_docx(text, doc.title(), base, win.settings["show_front"]))
+        write_atomic(dest, export_docx(text, doc.title(), None if getattr(doc, "repo", None) else base, win.settings["show_front"]))
     except Exception as exc:
         win.message(f"Could not export Word document: {exc}")
 
@@ -4640,12 +4653,294 @@ class ReadingHistory:
             pass
 
 
+# ---------- GitHub (API only, including raw Contents responses) ----------
+class GitHubError(Exception):
+    """Only fixed, user-facing messages. Never include request or response text."""
+
+
+class GitHubNotFound(GitHubError):
+    pass
+
+
+class GitHubTarget(NamedTuple):
+    repo: str
+    ref: str
+    path: str
+    blob: bool
+
+    def url(self):
+        base = "https://github.com/" + self.repo
+        if not self.ref:
+            return base
+        kind = "blob" if self.blob else "tree"
+        return (base + "/" + kind + "/" + urllib.parse.quote(self.ref, safe="") +
+                ("/" + urllib.parse.quote(self.path) if self.path else ""))
+
+
+def github_part(part):
+    return bool(part and part not in (".", "..") and not re.search(r"[/\\\x00-\x1f]", part))
+
+
+def github_target(value):
+    bad = GitHubError("Enter owner/repo or an HTTPS GitHub repository, tree or Markdown file URL.")
+    value = value.strip().rstrip("/")
+    prefix = "https://github.com/"
+    if value.startswith(prefix):
+        value = value[len(prefix):].split("#")[0].split("?")[0].rstrip("/")
+    elif value.count("/") != 1:
+        raise bad
+    parts = [urllib.parse.unquote(p) for p in value.split("/")]
+    if len(parts) < 2 or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", "/".join(parts[:2])):
+        raise bad
+    repo = re.sub(r"\.git$", "", parts[1])
+    if not github_part(repo):
+        raise bad
+    name = parts[0] + "/" + repo
+    if len(parts) == 2:
+        return GitHubTarget(name, "", "", False)
+    if len(parts) < 4 or parts[2] not in ("blob", "tree") or not all(
+            github_part(p) for p in parts[3].split("/") + parts[4:]):
+        raise bad
+    path = "/".join(parts[4:])
+    if parts[2] == "blob" and not path.lower().endswith(MD_EXTS):
+        raise bad
+    return GitHubTarget(name, parts[3], path, parts[2] == "blob")
+
+
+def github_relative(source, href):
+    if not href or re.match(r"[/\\#?]|[a-z][a-z0-9+.-]*:", href, re.I):
+        return None
+    path = source.split("/")[:-1]
+    for segment in href.split("#")[0].split("?")[0].split("/"):
+        part = urllib.parse.unquote(segment)
+        if part == ".":
+            continue
+        if part == ".." and path:
+            path.pop()
+        elif github_part(part):
+            path.append(part)
+        else:
+            return None
+    return "/".join(path)
+
+
+def github_token(value=None):
+    folder = os.path.dirname(SETTINGS_FILE)
+    path = os.path.join(folder, "github-token")
+    if value is None:
+        try:
+            with open(path, encoding="ascii") as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return ""
+    if not value:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise GitHubError("Invalid GitHub token format.")
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(value)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+class NoGitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class GitHub:
+    def __init__(self, token="", opener=None):
+        self._token = token
+        self.opener = opener or urllib.request.build_opener(NoGitHubRedirect())
+        self.cache = {}
+        self.raw_bytes = 0
+        self.trees = {}
+        self.lock = threading.Lock()
+
+    def get(self, repo, endpoint, limit=32, raw=False):
+        url = "https://api.github.com/repos/" + repo + endpoint
+        with self.lock:
+            if url in self.cache:
+                return self.cache[url]
+        try:
+            request = urllib.request.Request(url, headers={
+                "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"})
+            if self._token:
+                request.add_unredirected_header("Authorization", "Bearer " + self._token)
+            cap = limit * 1024 * 1024
+            with self.opener.open(request, timeout=20) as response:
+                data = response.read(cap + 1)
+            if len(data) > cap:
+                raise GitHubError(f"GitHub response exceeds {limit} MB.")
+            result = data if raw else json.loads(data)
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in (403, 429):
+                raise GitHubError("GitHub rate limit reached or access denied. Retry later or check your token.") from None
+            if e.code == 404:
+                raise GitHubNotFound("GitHub repository, ref or file unavailable. Check the URL and access token.") from None
+            raise GitHubError(f"GitHub request failed (HTTP {e.code}).") from None
+        except GitHubError:
+            raise
+        except Exception:
+            raise GitHubError("Could not read the GitHub response. Check your connection and token.") from None
+        with self.lock:
+            if raw and url not in self.cache:
+                self.raw_bytes += len(result)
+                while self.raw_bytes > 32 * 1024 * 1024:
+                    oldest = next(k for k, v in self.cache.items() if isinstance(v, bytes))
+                    self.raw_bytes -= len(self.cache.pop(oldest))
+            # Keep the filtered tree alone, not a second copy of every GitHub entry.
+            if not endpoint.startswith("/git/trees/"):
+                self.cache[url] = result
+        return result
+
+    def tree(self, target):
+        try:
+            ref = target.ref or self.get(target.repo, "")["default_branch"]
+            if not all(github_part(p) for p in ref.split("/")):
+                raise GitHubError("Invalid GitHub branch.")
+            # GitHub URLs can contain literal slashes in a branch name.
+            tail = target.path.split("/") if target.path else []
+            while True:
+                if (target.repo, ref) in self.trees:
+                    return self.trees[target.repo, ref]
+                try:
+                    data = self.get(target.repo, "/git/trees/" + urllib.parse.quote(ref, safe="") + "?recursive=1")
+                    break
+                except GitHubNotFound:
+                    if not target.ref or len(tail) <= int(target.blob):
+                        raise
+                    ref += "/" + tail.pop(0)
+            if data.get("truncated"):
+                raise GitHubError("GitHub returned an incomplete tree. This repository is too large.")
+            tree = GitHubTree(self, target.repo, ref, data["tree"])
+            self.trees[target.repo, ref] = tree
+            return tree
+        except (AttributeError, TypeError, KeyError):
+            raise GitHubError("Invalid GitHub tree response.") from None
+
+
+GITHUB_IMAGES = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "gif": "gif",
+                 "webp": "webp", "svg": "svg+xml", "bmp": "bmp"}
+
+
+class GitHubTree:
+    def __init__(self, client, repo, ref, entries):
+        self.client, self.repo, self.ref = client, repo, ref
+        self.files = {e["path"] for e in entries if e["type"] == "blob" and e.get("mode") != "120000"
+                      and all(github_part(p) for p in e["path"].split("/"))}
+        self.markdown = sorted((p for p in self.files if p.lower().endswith(MD_EXTS)), key=str.casefold)
+
+    def rows(self, folder, query=""):
+        prefix = folder + "/" if folder else ""
+        rows = set()
+        for path in self.markdown:
+            if path.startswith(prefix) and query in path.casefold():
+                name, slash, _ = path[len(prefix):].partition("/")
+                rows.add((name, bool(slash)))
+        return sorted(rows, key=lambda row: (not row[1], row[0].casefold()))
+
+    def first(self, target):
+        if target.ref and target.ref != self.ref:
+            extra = self.ref.count("/") - target.ref.count("/")
+            target = target._replace(path="/".join(target.path.split("/")[extra:]))
+        if target.blob:
+            if target.path not in self.markdown:
+                raise GitHubError("Markdown file not found in this repository.")
+            return target.path
+        prefix = target.path + "/" if target.path else ""
+        paths = [p for p in self.markdown if p.startswith(prefix)]
+        if not paths:
+            raise GitHubError("No Markdown files in this folder.")
+        for ext in MD_EXTS:
+            for path in paths:
+                if path[len(prefix):].lower() == "readme" + ext:
+                    return path
+        return paths[0]
+
+    def read(self, path, limit):
+        if path not in self.files:
+            raise GitHubError("File not found in this repository.")
+        return self.client.get(self.repo, "/contents/" + urllib.parse.quote(path) + "?" +
+                               urllib.parse.urlencode({"ref": self.ref}), limit, True)
+
+    def document(self, path, show_front=True):
+        if path not in self.markdown:
+            raise GitHubError("Markdown file not found in this repository.")
+        text, fmt = decode_doc(self.read(path, 5))
+        body = render_body(text, show_front=show_front)
+        parser = GitHubImages()
+        parser.feed(body)
+        images, warning = {}, ""
+        for src in parser.sources:
+            image = github_relative(path, src)
+            if image not in self.files:
+                continue
+            mime = GITHUB_IMAGES.get(image.rsplit(".", 1)[-1].lower())
+            if mime:
+                try:
+                    data = self.read(image, 10)
+                    images[src] = "data:image/" + mime + ";base64," + base64.b64encode(data).decode()
+                except GitHubError as e:
+                    warning = str(e)
+                    break
+        return text, fmt, body, images, warning
+
+
+class GitHubImages(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.sources = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img":
+            self.sources.add(dict(attrs).get("src") or "")
+
+
 class ReadingDoc:
     headings = ()
     heading_lines = ()
     reading_line = 0
     pending_place = None
     reading_ready = updating_preview = False
+
+    repo = repo_path = None
+
+    def save_repo_copy(self):
+        dest = self.win.ask_save_name(self)
+        if dest:
+            try:
+                write_doc(dest, self.text(), self.fmt)
+            except (OSError, UnicodeError):
+                return self.win.message("Could not save the local copy.")
+            self.win.open_path(dest)
+
+    def repo_link(self, uri, newtab):
+        if not self.repo:
+            return False
+        if uri.startswith("https://mdview.invalid/?"):
+            href = urllib.parse.unquote(uri.partition("?")[2])
+            path = github_relative(self.repo_path, href)
+            if path in self.repo.markdown:
+                anchor = urllib.parse.unquote(href.partition("#")[2])
+                self.win.open_repo_file(self.repo, path, anchor, None if newtab else self)
+            return True
+        return uri.lower().startswith("file:")
+
+    def repo_shell(self, theme):
+        # Inject the body only after the empty, nonce-protected shell loads. This
+        # also avoids Qt's setHtml size limit and keeps untrusted head tags inert.
+        return render("", self.title(), theme, self.win.settings["preview_width"], self)
 
     def navigate(self, path, anchor=""):
         """Follow a link inside this tab, remembering where we came from."""
@@ -4663,6 +4958,8 @@ class ReadingDoc:
         stack, other = (self.back, self.fwd) if back else (self.fwd, self.back)
         if not stack or not self.win.confirm_discard(self):
             return
+        if self.repo:
+            return self.win.open_repo_file(self.repo, stack[-1], doc=self, back=back)
         other.append(self.path)
         self.stash()
         self.load(stack.pop())
@@ -4679,6 +4976,9 @@ class ReadingDoc:
             self.win.schedule_history()
 
     def page_ready(self):
+        if self.repo:
+            self.live_html(self.text(), self.repo_body)
+            self.repo_body = None
         self.reading_ready = True
         if self.pending_place:
             self.go_to_place(self.pending_place)
@@ -4739,9 +5039,23 @@ class ReadingDoc:
                            for start, rows in zip(starts, self.heading_parts)
                            for level, title, slug, line in rows])
 
-    def live_html(self, text):
-        body = render_body(text, show_front=self.win.settings["show_front"])
+    def live_html(self, text, body=None):
+        if body is None:
+            body = render_body(text, show_front=self.win.settings["show_front"])
         tag = tag_call(text, body, self)
+        if self.repo:
+            tag += """
+            const images = new Map(%s);
+            for (const img of a.querySelectorAll('img[src]')) {
+                const url = images.get(img.getAttribute('src'));
+                if (url) { img.removeAttribute('srcset'); img.src = url; }
+            }
+            for (const link of a.querySelectorAll('a[href]')) {
+                const href = link.getAttribute('href').trim();
+                if (!/^(#|[a-z][a-z0-9+.-]*:)/i.test(href))
+                    link.href = 'https://mdview.invalid/?' + encodeURIComponent(href);
+            }
+            """ % json.dumps(list(self.repo_images.items()))
         self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
                 % (json.dumps(body), tag))
 
@@ -4861,6 +5175,126 @@ class ReadingWindow:
     folder_query = ""
     width_changed = False
 
+    github = repo_tree = None
+    github_generation = 0
+
+    def open_github(self, value, token=None):
+        try:
+            forget = token == "" and not value.strip()
+            if not forget:
+                target = github_target(value)
+            if token is not None:
+                github_token(token.strip())
+                if self.github:
+                    self.github._token = ""
+                self.github = None
+                self.github_generation += 1
+                self.github_busy(False)
+            if forget:
+                return
+            if self.github is None:
+                self.github = GitHub(github_token())
+        except GitHubError as e:
+            return self.message(str(e))
+        except (OSError, UnicodeError):
+            return self.message("Could not access the GitHub token in settings.")
+        client = self.github
+
+        def fetch():
+            tree = client.tree(target)
+            return tree, tree.first(target)
+
+        def show(tree, path):
+            url = target.url()
+            recent = self.settings["recent_repos"]
+            self.settings["recent_repos"] = [url] + [p for p in recent if p != url][:9]
+            save_settings(self.settings)
+            self.repo_tree = tree
+            self.folder_visible = True
+            self.show_folder(True)
+            self.open_repo_file(tree, path)
+
+        self.github_work(fetch, show)
+
+    def github_work(self, fetch, show):
+        # A newer selection supersedes a slow request. Only touch widgets on the UI thread.
+        self.github_generation += 1
+        generation = self.github_generation
+        self.github_busy(True)
+
+        def done(result, error):
+            if generation != self.github_generation:
+                return
+            self.github_busy(False)
+            if error:
+                self.message(error)
+            else:
+                show(*result)
+
+        def work():
+            result, error = None, None
+            try:
+                result = fetch()
+            except GitHubError as e:
+                error = str(e)
+            except Exception:
+                error = "Could not open the GitHub document."
+            if generation == self.github_generation:
+                self.github_later(lambda: done(result, error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_repo_file(self, tree, path, anchor="", doc=None, back=None):
+        if doc is None:
+            for other in self.docs:
+                if other.repo is tree and other.repo_path == path:
+                    self.github_generation += 1
+                    self.github_busy(False)
+                    self.select(other)
+                    self.mark_file()
+                    if anchor:
+                        other.go_to_place(anchor)
+                    return
+
+        show_front = self.settings["show_front"]
+
+        def show(text, fmt, body, images, warning):
+            if doc and doc not in self.docs:
+                return
+            d = doc or self.add_doc()
+            if doc:
+                if back is None:
+                    d.back.append(d.repo_path)
+                    d.fwd.clear()
+                else:
+                    stack, other = (d.back, d.fwd) if back else (d.fwd, d.back)
+                    stack.pop()
+                    other.append(d.repo_path)
+            d.repo, d.repo_path, d.repo_images = tree, path, images
+            d.fmt = fmt
+            d.repo_body = body if self.settings["show_front"] == show_front else None
+            d.untitled = path.split("/")[-1]
+            d.pending_place = anchor
+            d.reading_ready = False
+            d.show_repo_text(text)
+            d.update_label()
+            if d is self.doc:
+                self.sync_chrome()
+                self.mark_file()
+            if warning:
+                self.message(warning)
+
+        self.github_work(lambda: tree.document(path, show_front), show)
+
+    def open_tree_file(self, path):
+        if self.repo_tree:
+            self.open_repo_file(self.repo_tree, path)
+        else:
+            self.open_path(path)
+
+    def folder_root(self):
+        return "" if self.repo_tree else self.settings["last_folder"]
+
     def folder_resized(self, width):
         if self.folder_visible and 100 <= width <= 10000 and width != self.settings["folder_width"]:
             self.settings["folder_width"] = width
@@ -4877,6 +5311,9 @@ class ReadingWindow:
         if not os.path.isdir(path):
             self.message("Folder unavailable: " + path)
             return
+        self.github_generation += 1
+        self.github_busy(False)
+        self.repo_tree = None
         recent = [p for p in self.settings["recent_folders"] if p != path]
         self.settings["recent_folders"] = [path] + recent[:9]
         self.settings["last_folder"] = path
@@ -4888,6 +5325,9 @@ class ReadingWindow:
         if self.folder_visible:
             self.folder_visible = False
             self.show_folder(False)
+        elif self.repo_tree:
+            self.folder_visible = True
+            self.show_folder(True)
         elif os.path.isdir(self.settings["last_folder"]):
             self.open_folder(self.settings["last_folder"])
         else:
@@ -4898,34 +5338,46 @@ class ReadingWindow:
         self.folder_nodes = {}
         self.loaded_dirs = set()
         self.clear_tree()
-        self.load_branch(self.settings["last_folder"])
+        self.load_branch(self.folder_root())
         self.mark_file()
 
     def load_branch(self, path):
         if path in self.loaded_dirs:
             return
         self.loaded_dirs.add(path)
-        root = self.settings["last_folder"]
+        root = self.folder_root()
         query = self.folder_query
-        if path != root and any(query in part.casefold() for part in os.path.relpath(path, root).split(os.sep)):
+        if not self.repo_tree and path != root and any(query in part.casefold() for part in os.path.relpath(path, root).split(os.sep)):
             query = ""
-        rows, capped = scan_folder(path, query)
+        rows, capped = (self.repo_tree.rows(path, query), False) if self.repo_tree else scan_folder(path, query)
         parent = self.folder_nodes.get(path)
         for name, directory in rows:
-            child = os.path.join(path, name)
+            child = (posixpath if self.repo_tree else os.path).join(path, name)
             self.folder_nodes[child] = self.add_tree_row(parent, name, child, directory)
         if capped or not rows:
             self.add_tree_row(parent, "Scan stopped at 5,000 entries" if capped else "No matching files", "", False)
+
+    def tab_folder(self, d):
+        if d.repo and self.folder_visible and d.repo is not self.repo_tree:
+            self.repo_tree = d.repo
+            self.show_folder(True)
+        else:
+            self.mark_file()
 
     def mark_file(self):
         if not self.folder_visible:
             return
         path = self.doc.path if self.doc else None
-        root = self.settings["last_folder"]
-        if path and path.startswith(os.path.join(root, "")):
+        root = self.folder_root()
+        if self.repo_tree:
+            path = self.doc.repo_path if self.doc and self.doc.repo is self.repo_tree else None
+            parts = path.split("/") if path else []
+        else:
+            parts = os.path.relpath(path, root).split(os.sep) if path and path.startswith(os.path.join(root, "")) else []
+        if parts:
             parent = root
-            for part in os.path.relpath(path, root).split(os.sep)[:-1]:
-                parent = os.path.join(parent, part)
+            for part in parts[:-1]:
+                parent = (posixpath if self.repo_tree else os.path).join(parent, part)
                 if parent not in self.folder_nodes:
                     break
                 self.expand_branch(self.folder_nodes[parent])
@@ -5059,6 +5511,7 @@ class ReadingWindow:
 
     def clear_recent(self):
         self.settings["recent_folders"] = []
+        self.settings["recent_repos"] = []
         save_settings(self.settings)
         self.history_store.recent = []
         self.flush_history()
@@ -5083,6 +5536,7 @@ class ReadingWindow:
         return d
 
     def save_session(self):
+        self.github_generation += 1
         self.save_folder_width()
         h = self.history_store
         h.tabs = []
@@ -5300,6 +5754,13 @@ def run(argv):
                 editor.stop_emission_by_name(signal)
             return False
 
+        def show_repo_text(self, text):
+            self.loading = True
+            self.buffer.set_text(text)
+            self.loading = self.dirty = False
+            self.hist.clear()
+            self.view.load_html(self.repo_shell(self.win.theme), "https://mdview.invalid/")
+
         def base_uri(self):
             if self.path:
                 return Gio.File.new_for_path(self.path).get_uri()
@@ -5450,6 +5911,8 @@ def run(argv):
             self.win.refresh_tab(self)
 
         def save(self):
+            if self.repo:
+                return self.save_repo_copy()
             if self.load_failed:
                 self.win.message("This file could not be opened, so mdview won't save over it.")
                 return
@@ -5679,7 +6142,7 @@ def run(argv):
                 return False
             act = decision.get_navigation_action()
             uri = act.get_request().get_uri()
-            base = self.base_uri()
+            base = "https://mdview.invalid/" if self.repo else self.base_uri()
             if uri.startswith("about:") or uri == base or uri.startswith(base + "#"):
                 return False
             decision.ignore()
@@ -5695,6 +6158,8 @@ def run(argv):
                 # Only clicks switch files (like Qt). A page replaced while still loading makes WebKit send an
                 # "other" navigation back to the old file; following it looped between the two files forever.
                 # Dropped files are handled by the window (on_drop), not by WebKit navigation.
+                return True
+            if self.repo_link(uri, act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL)):
                 return True
             if what == "md":
                 newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
@@ -5942,6 +6407,7 @@ def run(argv):
             menu.connect("show", lambda *_: self.fill_recent())
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
             for label, aid, fn in (("Open Folder…", "open_folder", self.folder_dialog),
+                                   ("Open from GitHub…", None, self.github_dialog),
                                    ("Outline", "outline", self.toggle_outline),
                                    ("Export HTML…", "export", self.export_dialog),
                                    ("Export Word (.docx)…", "export_docx", self.docx_dialog),
@@ -6424,7 +6890,7 @@ def run(argv):
             d.tab_box.show_all()
 
         def refresh_tab(self, d):
-            name = d.title()
+            name = d.title() + (" (GitHub)" if d.repo else "")
             mark = "● " if d.dirty else ""
             if d.tab_label is not None:
                 d.tab_label.set_text(mark + name)
@@ -6518,6 +6984,32 @@ def run(argv):
             split.connect("notify::position", lambda pane, prop: self.folder_resized(pane.get_position()))
             return split
 
+        def github_later(self, fn):
+            GLib.idle_add(fn)
+
+        def github_busy(self, busy):
+            self.folder_btn.set_label("GitHub…" if busy else "Folders")
+
+        def github_dialog(self):
+            dlg = Gtk.Dialog(title="Open from GitHub", transient_for=self, modal=True)
+            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
+            box = dlg.get_content_area()
+            box.set_border_width(12)
+            box.set_spacing(8)
+            repo, token = Gtk.Entry(), Gtk.Entry()
+            repo.set_placeholder_text("owner/repo or GitHub URL")
+            token.set_visibility(False)
+            token.set_placeholder_text("Optional personal access token")
+            clear = Gtk.CheckButton(label="Forget saved token")
+            for widget in (repo, token, Gtk.Label(label="Token saved locally. Leave blank to reuse it."), clear):
+                box.add(widget)
+            dlg.show_all()
+            ok = dlg.run() == Gtk.ResponseType.OK
+            value, secret = repo.get_text(), "" if clear.get_active() else token.get_text() or None
+            dlg.destroy()
+            if ok:
+                self.open_github(value, secret)
+
         def folder_dialog(self):
             dlg = Gtk.FileChooserDialog(title="Open Folder", transient_for=self,
                                         action=Gtk.FileChooserAction.SELECT_FOLDER)
@@ -6531,7 +7023,7 @@ def run(argv):
         def show_folder(self, visible):
             self.folder_panel.set_visible(visible)
             if visible:
-                self.folder_btn.set_tooltip_text(self.settings["last_folder"] + "\n" +
+                self.folder_btn.set_tooltip_text((self.repo_tree.repo if self.repo_tree else self.settings["last_folder"]) + "\n" +
                                                  with_key("Toggle folder sidebar", self.settings, "sidebar"))
                 self.folder_split.set_position(self.settings["folder_width"])
                 self.folder_filter.set_text("")
@@ -6563,7 +7055,7 @@ def run(argv):
                 if not tree.collapse_row(index):
                     tree.expand_row(index, False)
             elif path:
-                self.open_path(path)
+                self.open_tree_file(path)
 
         def expand_branch(self, node):
             tree = self.folder_tree
@@ -6589,6 +7081,10 @@ def run(argv):
             for path in self.settings["recent_folders"]:
                 item = Gtk.MenuItem(label="Folder: " + path)
                 item.connect("activate", lambda _, p=path: self.open_folder(p))
+                menu.append(item)
+            for url in self.settings["recent_repos"]:
+                item = Gtk.MenuItem(label=url)
+                item.connect("activate", lambda _, u=url: self.open_github(u))
                 menu.append(item)
             clear = Gtk.MenuItem(label="Clear Recent")
             clear.connect("activate", lambda *_: self.clear_recent())
@@ -6631,7 +7127,7 @@ def run(argv):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
-            self.mark_file()
+            self.tab_folder(d)
             self.refresh_outline()
             self.touch(d)
             self.sync_chrome()
@@ -6642,7 +7138,9 @@ def run(argv):
             self.edit_btn.handler_block(self.edit_hid)
             self.edit_btn.set_active(editing)
             self.edit_btn.handler_unblock(self.edit_hid)
-            self.save_btn.set_visible(editing)
+            self.edit_btn.set_sensitive(not d.repo)
+            self.save_btn.set_label("Save As…" if d.repo else "💾 Save")
+            self.save_btn.set_visible(editing or bool(d.repo))
             self.refresh_tab(d)
             self.update_nav()
             self.refresh_find_context()
@@ -6700,7 +7198,7 @@ def run(argv):
             dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
             dlg.set_do_overwrite_confirmation(True)
             dlg.set_current_folder(start_dir())
-            dlg.set_current_name(d.untitled + ".md")
+            dlg.set_current_name((d.untitled if d.repo else d.untitled + ".md"))
             dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
             dlg.destroy()
             if not dest:
@@ -6884,6 +7382,8 @@ def run(argv):
         # ---------- editing ----------
         def on_edit_toggled(self, btn):
             d = self.doc
+            if d and d.repo:
+                return self.sync_chrome()
             if d is None:
                 return
             if btn.get_active():
@@ -7914,6 +8414,10 @@ def run_qt(argv):
         def title(self):
             return os.path.basename(self.path) if self.path else self.untitled
 
+        def show_repo_text(self, text):
+            self.set_text(text)
+            self.view.setHtml(self.repo_shell(self.win.page_theme()), QUrl("https://mdview.invalid/"))
+
         def base_url(self):
             if self.path:
                 return QUrl.fromLocalFile(self.path)
@@ -8063,6 +8567,8 @@ def run_qt(argv):
             self.win.refresh_tab(self)
 
         def save(self):
+            if self.repo:
+                return self.save_repo_copy()
             if self.load_failed:
                 self.win.message("This file could not be opened, so mdview won't save over it.")
                 return
@@ -8282,6 +8788,8 @@ def run_qt(argv):
             else only after asking (see link_action)."""
             if not clicked:   # our own setHtml() loads come as data: URLs; stop anything else
                 return url.scheme() in ("data", "about")
+            if self.repo and self.repo_link(bytes(url.toEncoded()).decode("ascii"), newtab):
+                return False
             path = url.toLocalFile() if url.isLocalFile() else ""
             what = link_action(url.scheme(), path, url.host())
             if what == "md":
@@ -8643,7 +9151,7 @@ def run_qt(argv):
 
         # ---------- tabs ----------
         def refresh_tab(self, d):
-            name = d.title()
+            name = d.title() + (" (GitHub)" if d.repo else "")
             mark = "● " if d.dirty else ""
             i = self.tabs.indexOf(d.splitter)
             if i >= 0:
@@ -8727,6 +9235,32 @@ def run_qt(argv):
             split.splitterMoved.connect(lambda pos, index: self.folder_resized(pos))
             return split
 
+        def github_later(self, fn):
+            RELAY.call.emit(fn)
+
+        def github_busy(self, busy):
+            self.folder_btn.setText("GitHub…" if busy else "Folders")
+
+        def github_dialog(self):
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Open from GitHub")
+            form = QFormLayout(dlg)
+            repo, token = QLineEdit(), QLineEdit()
+            token.setEchoMode(QLineEdit.EchoMode.Password)
+            form.addRow("owner/repo or GitHub URL", repo)
+            form.addRow("Optional personal access token", token)
+            form.addRow(QLabel("Token saved locally. Leave blank to reuse it."))
+            clear = QCheckBox("Forget saved token")
+            form.addRow(clear)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel)
+            buttons.accepted.connect(dlg.accept)
+            buttons.rejected.connect(dlg.reject)
+            form.addRow(buttons)
+            if dlg.exec():
+                self.open_github(repo.text(), "" if clear.isChecked() else token.text() or None)
+            token.clear()
+            dlg.deleteLater()
+
         def folder_dialog(self):
             path = QFileDialog.getExistingDirectory(self, "Open Folder", self.settings["last_folder"] or start_dir())
             if path:
@@ -8735,7 +9269,7 @@ def run_qt(argv):
         def show_folder(self, visible):
             self.folder_panel.setVisible(visible)
             if visible:
-                self.folder_btn.setToolTip(self.settings["last_folder"] + "\n" +
+                self.folder_btn.setToolTip((self.repo_tree.repo if self.repo_tree else self.settings["last_folder"]) + "\n" +
                                            with_key("Toggle folder sidebar", self.settings, "sidebar", MAC))
                 width = self.settings["folder_width"]
                 self.folder_split.setSizes([width, max(1, self.folder_split.width() - width - 4)])
@@ -8758,7 +9292,7 @@ def run_qt(argv):
 
         def activate_folder_row(self, item, column):
             if item.path and not item.directory:
-                self.open_path(item.path)
+                self.open_tree_file(item.path)
 
         def expand_branch(self, node):
             node.setExpanded(True)
@@ -8776,6 +9310,8 @@ def run_qt(argv):
             for path in self.settings["recent_folders"]:
                 action = menu.addAction("Folder: " + path.replace("&", "&&"))
                 action.triggered.connect(lambda checked=False, p=path: self.open_folder(p))
+            for url in self.settings["recent_repos"]:
+                menu.addAction(url).triggered.connect(lambda checked=False, u=url: self.open_github(u))
             menu.addAction("Clear Recent").triggered.connect(self.clear_recent)
 
         def toggle_outline(self):
@@ -8808,7 +9344,7 @@ def run_qt(argv):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
-            self.mark_file()
+            self.tab_folder(d)
             self.refresh_outline()
             self.touch(d)
             self.sync_chrome()
@@ -8818,7 +9354,9 @@ def run_qt(argv):
             self.edit_btn.blockSignals(True)
             self.edit_btn.setChecked(d.editing())
             self.edit_btn.blockSignals(False)
-            self.save_act.setVisible(d.editing())
+            self.edit_btn.setEnabled(not d.repo)
+            self.save_btn.setText("Save As…" if d.repo else "💾 Save")
+            self.save_act.setVisible(d.editing() or bool(d.repo))
             self.refresh_tab(d)
             self.update_nav()
             self.refresh_find_context()
@@ -8857,7 +9395,7 @@ def run_qt(argv):
             return d
 
         def ask_save_name(self, d):
-            dest, _ = QFileDialog.getSaveFileName(self, "Save Markdown as", os.path.join(start_dir(), d.untitled + ".md"),
+            dest, _ = QFileDialog.getSaveFileName(self, "Save Markdown as", os.path.join(start_dir(), (d.untitled if d.repo else d.untitled + ".md")),
                                                   "Markdown (*.md *.markdown *.mdown)")
             if not dest:
                 return None
@@ -8967,6 +9505,7 @@ def run_qt(argv):
             self.menu.aboutToShow.connect(self.fill_recent)
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
             items = (("Open Folder…", "open_folder", self.folder_dialog, None),
+                     ("Open from GitHub…", None, self.github_dialog, None),
                      ("Outline", "outline", self.toggle_outline, None),
                      ("Export HTML…", "export", self.export_dialog, None),
                      ("Export Word (.docx)…", "export_docx", self.docx_dialog, None),
@@ -9379,6 +9918,8 @@ def run_qt(argv):
         # ---------- editing ----------
         def on_edit_toggled(self, on):
             d = self.doc
+            if d and d.repo:
+                return self.sync_chrome()
             if d is None:
                 return
             if on:
