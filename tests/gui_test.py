@@ -704,6 +704,10 @@ def keyboard_checks(w):
     def traverse(root, title):
         pump(0.18)
         win = root.get_toplevel()
+        # Without a window manager (CI's Xvfb) a new dialog is not the active window and GTK
+        # does not move focus inside it; present() makes it active.
+        win.present()
+        pump(0.1)
         expected = set(controls(root))
         seen, trail = set(), []
         for _ in range(len(expected) + 12):
