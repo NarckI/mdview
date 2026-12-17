@@ -12,7 +12,7 @@ These records can remain until replaced or cleared. To erase local app data, cle
 
 ## Connections and sharing
 
-- A document can load online images automatically. The host receives the requested URL, including any identifiers in it, your IP address and normal browser request information. A unique image address can reveal that you opened a document. Use offline mode for untrusted documents.
+- A document can load online images automatically. The host receives the requested URL, including any identifiers in it, your IP address and normal browser request information. A unique image address can reveal that you opened a document.
 - Opening a link hands the address to another app. Sharing or printing sends the selected content to the app or service you choose. A cloud file provider may synchronize your files. These providers control their own processing and retention.
 - The Google Play edition does not check GitHub for updates. The GitHub APK checks GitHub's latest release service over HTTPS by default. GitHub receives normal connection information including your IP address, without document text or file names. Turn off automatic checks in the menu. Manual checks also contact GitHub. See [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
 
