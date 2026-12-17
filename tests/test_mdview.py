@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import posixpath
 import random
 import shutil
 import subprocess
@@ -928,7 +929,68 @@ class SelfUpdate(unittest.TestCase):
             M.time.time = real
 
 
-class ExportDocx(unittest.TestCase):
+class DocxAssertions:
+    def validate_docx(self, data):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.parts = {name: archive.read(name) for name in archive.namelist()}
+        xml = {name: ET.fromstring(content) for name, content in self.parts.items()
+               if name.endswith((".xml", ".rels"))}
+        types = xml.pop("[Content_Types].xml")
+        defaults = {t.get("Extension") for t in types if t.get("Extension")}
+        overrides = {t.get("PartName")[1:] for t in types if t.get("PartName")}
+        self.assertLessEqual(overrides, self.parts.keys())
+        for name in self.parts.keys() - {"[Content_Types].xml"} - overrides:
+            self.assertIn(name.rsplit(".", 1)[-1], defaults)
+        relationships = {}
+        for name, root in xml.items():
+            if not name.endswith(".rels"):
+                continue
+            folder, filename = name.split("_rels/")
+            ids = relationships[folder + filename[:-5]] = set()
+            for rel in root:
+                self.assertNotIn(rel.attrib["Id"], ids)
+                ids.add(rel.attrib["Id"])
+                if rel.get("TargetMode") != "External":
+                    self.assertIn(posixpath.normpath(posixpath.join(folder, rel.attrib["Target"])), self.parts)
+        orders = {
+            "rPr": "rStyle rFonts b i strike color sz u shd vertAlign",
+            "pPr": "pStyle keepNext numPr pBdr shd spacing ind jc outlineLvl",
+            "sectPr": "pgSz pgMar",
+        }
+        for name, root in xml.items():
+            for el in root.iter():
+                for key, value in el.attrib.items():
+                    if key.startswith(M.R):
+                        self.assertIn(value, relationships.get(name, set()))
+            for tag, order in orders.items():
+                for props in root.iter(M.W+tag):
+                    indices = [order.split().index(child.tag[len(M.W):]) for child in props]
+                    self.assertEqual(indices, sorted(indices), tag)
+
+        def values(tag, attr="id"):
+            return [el.attrib[M.W+attr] for root in xml.values() for el in root.iter(M.W+tag)]
+
+        for tag in ("footnote", "bookmarkStart", "bookmarkEnd"):
+            ids = values(tag)
+            self.assertEqual(len(ids), len(set(ids)), tag)
+        self.assertCountEqual(values("bookmarkStart"), values("bookmarkEnd"))
+        self.assertLessEqual(set(values("footnoteReference")), set(values("footnote")))
+        self.assertLessEqual(set(values("numId", "val")), set(values("num", "numId")))
+        self.assertLessEqual(set(values("abstractNumId", "val")), set(values("abstractNum", "abstractNumId")))
+        for tag in ("pStyle", "rStyle", "basedOn"):
+            self.assertLessEqual(set(values(tag, "val")), set(values("style", "styleId")))
+        bookmarks = values("bookmarkStart", "name")
+        for root in xml.values():
+            for link in root.iter(M.W+"hyperlink"):
+                if M.W+"anchor" in link.attrib:
+                    self.assertIn(link.get(M.W+"anchor"), bookmarks)
+            for field in root.iter(M.W+"fldSimple"):
+                self.assertIn(field.get(M.W+"instr").split()[1], bookmarks)
+        self.rels = xml["word/_rels/document.xml.rels"]
+        return xml["word/document.xml"]
+
+
+class ExportDocx(DocxAssertions, unittest.TestCase):
     office = shutil.which("soffice") or shutil.which("libreoffice")
 
     def setUp(self):
@@ -937,14 +999,117 @@ class ExportDocx(unittest.TestCase):
         self.folder = Path(tmp.name)
 
     def export(self, text):
-        data = M.export_docx(text, "A & B\x07", self.folder)
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            self.parts = {name: archive.read(name) for name in archive.namelist()}
-        for name, content in self.parts.items():
-            if name.endswith((".xml", ".rels")):
-                ET.fromstring(content)
-        self.rels = ET.fromstring(self.parts["word/_rels/document.xml.rels"])
-        return ET.fromstring(self.parts["word/document.xml"])
+        return self.validate_docx(M.export_docx(text, "A & B\x07", self.folder))
+
+    def test_footnotes(self):
+        doc = self.export("# Title\n\nFirst[^b] again[^b] last[^a]\n\n[^a]: A\n[^b]: **B** [link](https://example.org)")
+        notes = ET.fromstring(self.parts["word/footnotes.xml"])
+        self.assertEqual([el.get(M.W+"id") for el in doc.iter(M.W+"footnoteReference")], ["1", "2"])
+        self.assertEqual(len(list(doc.iter(M.W+"fldSimple"))), 1)
+        self.assertEqual([el.get(M.W+"type") for el in notes[:2]], ["separator", "continuationSeparator"])
+        self.assertEqual(len(list(notes.iter(M.W+"footnoteRef"))), 2)
+        self.assertIn("B", "".join(notes.find(f"./{M.W}footnote[@{M.W}id='1']").itertext()))
+        self.assertTrue(any(r.get("Type").endswith("/footnotes") for r in self.rels))
+        self.assertIn(b"wordprocessingml.footnotes+xml", self.parts["[Content_Types].xml"])
+        self.assertNotIn("Notes", "".join(doc.itertext()))
+
+    def test_equations(self):
+        doc = self.export(r"""$\mathbf{x}_{i}^{2} \to \infty \pm \alpha \times \beta \cdot \pi \le \ge \ne \approx$
+
+$$\left(\frac{\sqrt[3]{y}}{\sqrt{x}}\right) \text{a b}$$
+
+$$\sum_{i=1}^n i + \int_0^1 x + \prod_{k=1}^n k$$
+
+$$\begin{pmatrix}a&b\\c&d\end{pmatrix} \rightarrow \begin{bmatrix}1&2\\3&4\end{bmatrix}$$""")
+        for tag, count in dict(oMath=4, oMathPara=3, sSubSup=1, f=1, rad=2, nary=3, m=2, mr=4,
+                               sty=1, nor=1, d=3).items():
+            self.assertEqual(len(list(doc.iter("{"+M.WORD_MATH+"}"+tag))), count, tag)
+        self.assertIn("→∞±α×β⋅π≤≥≠≈", "".join(doc.itertext()))
+
+    def test_everyday_word_equations(self):
+        formulas = [
+            r"\int_0^\infty e^{-x}\,dx = 1",
+            r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
+            r"\lim_{x \to 0} \frac{\sin x}{x} = 1",
+            r"\left( \frac{a}{b} \right)^2",
+            r"\mathbb{R}^n",
+            r"\hat{x} + \bar{y} + \vec{v}",
+            r"f(x) = \begin{cases} 1 & x > 0 \\ 0 & \text{otherwise} \end{cases}",
+            r"a \quad b \qquad c \; d",
+            r"\sum_{k=0}^{n} \binom{n}{k} = 2^n",
+            r"\log_2 n, \ln x, \exp(x), \max_i a_i",
+            r"\mathrm{d}x",
+            r"x_1, \dots, x_n",
+            r"\begin{bmatrix} a & b \\ c & d \end{bmatrix}",
+            r"\{1,2\}",
+            r"|x| \leq \|y\|",
+            r"\mathcal{O}(n \log n)",
+            r"\overline{AB}",
+            r"\operatorname{tr}(A)",
+            r"\sigma^2 = \frac{1}{N}\sum_{i=1}^N (x_i - \mu)^2",
+            r"P(A \mid B) = \frac{P(B \mid A)P(A)}{P(B)}",
+        ]
+        ns = {"m": M.WORD_MATH}
+        for source in formulas:
+            with self.subTest(source=source):
+                self.assertTrue(M.WordMath(source).sequence())
+                self.assertIsNotNone(M.word_equation(source, True))
+        doc = self.export("\n\n".join("$$" + source + "$$" for source in formulas))
+        equations = doc.findall(".//m:oMath", ns)
+        self.assertEqual(len(equations), 20)
+
+        def check(index, path, value=None):
+            node = equations[index].find(".//" + path, ns)
+            self.assertIsNotNone(node, formulas[index])
+            if value is not None:
+                self.assertEqual(node.get("{" + M.WORD_MATH + "}val"), value)
+
+        check(0, "m:nary/m:naryPr/m:chr", "∫")
+        check(2, "m:func/m:fName/m:limLow/m:lim")
+        check(4, "m:sSup/m:e/m:r/m:rPr/m:scr", "double-struck")
+        check(5, "m:acc/m:accPr/m:chr", "\u0302")
+        check(6, "m:d/m:dPr/m:begChr", "{")
+        check(6, "m:d/m:dPr/m:endChr", "")
+        check(6, "m:d/m:e/m:m/m:mr")
+        check(8, "m:nary/m:e/m:d/m:e/m:f/m:fPr/m:type", "noBar")
+        check(9, "m:func/m:fName/m:limLow/m:e/m:r/m:rPr/m:nor")
+        check(18, "m:nary/m:e/m:sSup/m:e/m:d")
+
+    def test_more_word_equations(self):
+        for source in [
+            r"a\,b\:c\;d\!e\ f",
+            r"\cos x+\tan y+\min_i x_i+\sup_x f+\inf_x g+\det A+\gcd(a,b)",
+            r"\prod_{j=1}^n j",
+            r"\tilde x+\dot y+\ddot z+\underline{AB}",
+            r"\mathbb{NZCQ} \mathcal{AB} \mathbf{Ab} \mathit{Ab} \mathsf{Ab} \mathtt{Ab}",
+            r"\vert x\vert \dots \cdots \ldots \vdots \ddots",
+            r"\dfrac{x}{y}+\tfrac{a}{b}",
+            r"\begin{pmatrix}a\\b\end{pmatrix}\begin{vmatrix}a&b\\c&d\end{vmatrix}\begin{matrix}x&y\end{matrix}",
+            r"\leq \geq \neq \sim \simeq \propto \perp \parallel \cdot \circ \ast \star \oplus \otimes \setminus \emptyset",
+            r"f'(x) + g^{\prime} \langle a \rangle \lfloor x \rfloor \lceil y \rceil",
+            r"\left. x^2 \right|_0^1 + \left\{ x \middle| x>0 \right\}",
+        ]:
+            with self.subTest(source=source):
+                self.assertIsNotNone(M.word_equation(source, False))
+        for source in (r"\sin(\unknown{x})", r"\mathbb{\unknown}", r"\begin{unknown}x\end{unknown}"):
+            self.assertIsNone(M.word_equation(source, False))
+
+    def test_math_fallback(self):
+        doc = self.export(r"$x^2$ and $\unknown{a}+b$" + "\n\n" + r"$$\frac{1}$$")
+        self.assertIn(r"\unknown{a}+b", "".join(doc.itertext()))
+        self.assertIn(r"\frac{1}", "".join(doc.itertext()))
+        self.assertEqual(len(list(doc.iter("{"+M.WORD_MATH+"}oMath"))), 1)
+        for value in ("{"*2000, "x_", r"\left(x", r"\begin{pmatrix}x&y\\a\end{pmatrix}"):
+            self.assertIsNone(M.word_equation(value, False))
+
+    @unittest.skipUnless(importlib.util.find_spec("pygments"), "Pygments unavailable")
+    def test_code_colors(self):
+        doc = self.export("~~~python\ndef f():\n\n    return 42  # test\n~~~")
+        self.assertEqual(["".join(p.itertext()) for p in doc.iter(M.W+"p")],
+                         ["def f():", "", "    return 42  # test"])
+        self.assertLessEqual({"CF222E", "0550AE", "59636E"}, {c.get(M.W+"val") for c in doc.iter(M.W+"color")})
+        self.assertIn(b"Courier New", self.parts["word/styles.xml"])
+        self.assertIn(b"F2F3F5", self.parts["word/styles.xml"])
 
     def test_package(self):
         doc = self.export("# Main\n\n###### Sub\n\nA\x01B & C")
@@ -1015,7 +1180,7 @@ class ExportDocx(unittest.TestCase):
 
     def test_notes_alert_math(self):
         doc = self.export("> [!NOTE]\n> Here\n\n$x^2$[^a]\n\n[^a]: details\n\n```mermaid\ngraph LR\n```")
-        for part in ("Note", "Here", "x^2", "Notes", "details", "Mermaid diagram", "graph LR"):
+        for part in ("Note", "Here", "x2", "Mermaid diagram", "graph LR"):
             self.assertIn(part, "".join(doc.itertext()))
         self.assertIn("Quote", [p.get(M.W+"val") for p in doc.iter(M.W+"pStyle")])
 
@@ -1027,8 +1192,7 @@ class ExportDocx(unittest.TestCase):
         win = mock.Mock(settings=M.DEFAULT_SETTINGS)
         dest = M.docx_name(doc)
         M.write_docx_export(win, doc, dest)
-        with zipfile.ZipFile(dest) as z:
-            self.assertIn(b"cached", z.read("word/document.xml"))
+        self.assertIn("cached", "".join(self.validate_docx(Path(dest).read_bytes()).itertext()))
         M.write_docx_export(win, doc, src)
         win.message.assert_called_once()
         with mock.patch("sys.stderr", io.StringIO()):
@@ -1036,21 +1200,61 @@ class ExportDocx(unittest.TestCase):
             self.assertEqual(M.export_docx_cli([str(src), "-o", str(src), "--force"]), 1)
         self.assertEqual(src.read_text(), "original")
         self.assertEqual(M.export_docx_cli([str(src), "--force"]), 0)
-        with zipfile.ZipFile(dest) as z:
-            self.assertIn(b"original", z.read("word/document.xml"))
+        self.assertIn("original", "".join(self.validate_docx(Path(dest).read_bytes()).itertext()))
 
     def test_large(self):
         text = ("Hello world "*40 + "\n\n") * 4400
         start = time.monotonic()
         data = M.export_docx(text, "Big", self.folder)
         self.assertLess(time.monotonic() - start, 12)
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            self.assertEqual(z.read("word/document.xml").count(b"Hello world"), 4400*40)
+        self.validate_docx(data)
+        self.assertEqual(self.parts["word/document.xml"].count(b"Hello world"), 4400*40)
+
+    def test_combined_document(self):
+        (self.folder/"dot.png").write_bytes(M.base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        self.export(r"""# Sample
+
+[Jump](#sample) **bold** *italic* ~~deleted~~ and `code` $x_i^2$[^note] again[^note]
+
+$$\sum_{i=1}^n \frac{\alpha_i}{\sqrt[3]{x}} \to \infty$$
+
+$$\begin{pmatrix}1&2\\3&4\end{pmatrix}$$
+
+$\unsupported{x}$
+
+~~~python
+def square(x):
+    return x ** 2
+~~~
+
+> Quote
+
+1. Item
+
+- [x] Done
+
+| A | B |
+|---|---:|
+| a | b |
+
+~~~mermaid
+graph LR
+~~~
+
+---
+
+![dot](dot.png)
+
+[^note]: [Source](https://example.org) ![dot](dot.png) $\beta$
+""")
+        self.assertIn("word/_rels/footnotes.xml.rels", self.parts)
 
     @unittest.skipUnless(office, "LibreOffice unavailable")
     def test_libreoffice(self):
         src = self.folder/"sample.docx"
         src.write_bytes(M.export_docx("# First heading\n\n1. item\n\n## Second heading", "Test", self.folder))
+        self.validate_docx(src.read_bytes())
         profile = (self.folder/"profile").as_uri()
         result = subprocess.run([self.office, "-env:UserInstallation=" + profile, "--headless", "--convert-to",
                                  "txt", "--outdir", str(self.folder), str(src)], capture_output=True, timeout=60)
@@ -1151,7 +1355,7 @@ class ReadingNavigation(unittest.TestCase):
             self.assertIsNone(restored.opened(files[0]))
 
 
-class ReadingExtras(unittest.TestCase):
+class ReadingExtras(DocxAssertions, unittest.TestCase):
     def test_bookmarks(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reading.json"
@@ -1181,8 +1385,8 @@ class ReadingExtras(unittest.TestCase):
             self.assertEqual(M.heading_rows(body, tree)[0][3], 3)
             self.assertEqual("SecretValue" in body, show)
             self.assertEqual("SecretValue" in M.export_html(src, show_front=show), show)
-            with zipfile.ZipFile(io.BytesIO(M.export_docx(src, "Test", ".", show))) as z:
-                self.assertEqual(b"SecretValue" in z.read("word/document.xml"), show)
+            doc = self.validate_docx(M.export_docx(src, "Test", ".", show))
+            self.assertEqual("SecretValue" in "".join(doc.itertext()), show)
 
     def test_global_notes(self):
         src = "Early[^b]\n\n" + ("word " * 1000 + "\n\n") * 201 + "Late[^a] again[^b]\n\n[^a]: One\n\n[^b]: Two"

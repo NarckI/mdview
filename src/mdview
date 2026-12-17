@@ -1348,6 +1348,273 @@ def letter_paper(name=None):
         "united states", "canada", "mexico", "philippines")
 
 
+WORD_MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+
+class WordMath:
+    """Parse a small TeX grammar. Reject the whole expression on any leftover syntax."""
+    symbols = dict(zip(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau "
+        "upsilon phi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega "
+        "varepsilon vartheta varpi varrho varsigma varphi infty pm mp times cdot div le leq ge geq ne neq "
+        "approx equiv to rightarrow leftarrow gets leftrightarrow Rightarrow Leftarrow Leftrightarrow "
+        "mapsto uparrow downarrow partial nabla in notin subset subseteq cup cap forall exists ldots cdots".split(),
+        "αβγδϵζηθικλμνξοπρστυϕχψωΓΔΘΛΞΠΣΥΦΨΩεϑϖϱςφ∞±∓×⋅÷≤≤≥≥≠≠≈≡→→←←↔⇒⇐⇔↦↑↓∂∇∈∉⊂⊆∪∩∀∃…⋯"))
+    symbols.update(dict(zip(
+        "sim simeq propto perp parallel circ ast star oplus otimes setminus emptyset prime "
+        "langle rangle lfloor rfloor lceil rceil dots vdots ddots mid vert Vert { } |".split(),
+        "∼≃∝⊥∥∘∗⋆⊕⊗∖∅′⟨⟩⌊⌋⌈⌉…⋮⋱∣|‖{}‖")))
+    alphabets = {
+        "mathbb": ("𝔸", "𝕒", dict(zip("CHNPQRZ", "ℂℍℕℙℚℝℤ"))),
+        "mathcal": ("𝒜", "𝒶", dict(zip("BEFHILMRego", "ℬℰℱℋℐℒℳℛℯℊℴ"))),
+        "mathbf": ("𝐀", "𝐚", {}), "mathit": ("𝐴", "𝑎", {"h": "ℎ"}),
+        "mathsf": ("𝖠", "𝖺", {}), "mathtt": ("𝙰", "𝚊", {}),
+    }
+    spaces = {",": "\u2009", ":": "\u2005", ";": "\u2004",
+              "quad": "\u2003", "qquad": "\u2003\u2003", " ": "\u00a0"}
+    large = {"sum": "∑", "prod": "∏", "int": "∫"}
+    limits = {"lim", "max", "min", "sup", "inf"}
+    functions = limits | set("sin cos tan log ln exp det gcd operatorname".split())
+    accents = {"hat": "\u0302", "bar": "\u0305", "vec": "\u20d7",
+               "tilde": "\u0303", "dot": "\u0307", "ddot": "\u0308"}
+    fonts = {"mathbb": ("double-struck", "p"), "mathcal": ("script", "p"),
+             "mathrm": ("roman", "p"), "mathbf": ("roman", "b"), "mathit": ("roman", "i"),
+             "mathsf": ("sans-serif", "p"), "mathtt": ("monospace", "p")}
+
+    def __init__(self, source):
+        self.tokens = re.findall(r"\\[a-zA-Z]+|\\.|.", source, re.S)
+        self.pos = 0
+        self.style = ""
+
+    def peek(self):
+        while self.pos < len(self.tokens) and self.tokens[self.pos].isspace():
+            self.pos += 1
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else ""
+
+    def take(self, expected=None):
+        token = self.peek()
+        if not token or (expected and token != expected):
+            raise ValueError
+        self.pos += 1
+        return token
+
+    def sequence(self, *stops):
+        parts = []
+        while self.peek() and self.peek() not in stops:
+            parts.append(self.term(parenthesized=")" in stops and self.peek() == "("))
+        return "".join(parts)
+
+    def group(self):
+        self.take("{")
+        value = self.sequence("}")
+        self.take("}")
+        return value
+
+    @staticmethod
+    def run(text, props=""):
+        props = f"<m:rPr>{props}</m:rPr>" if props else ""
+        return f'<m:r>{props}<m:t xml:space="preserve">{word_escape(text)}</m:t></m:r>'
+
+    def operand(self):
+        token = self.peek()
+        if token == "(":
+            return self.term(parenthesized=True)
+        if token.isalnum() or token == "{" or (token.startswith("\\") and token not in
+                                               (r"\right", r"\middle", r"\end", r"\\")):
+            return self.term()
+        return ""
+
+    def term(self, parenthesized=False):
+        token = self.peek()
+        name = token[1:]
+        op = self.large.get(name)
+        base = ""
+        if parenthesized:
+            self.take("(")
+            base = self.delimit("(", self.sequence(")"), ")")
+            self.take(")")
+        elif token in ("|", r"\vert", r"\|", r"\Vert") and token in self.tokens[self.pos+1:]:
+            fence = self.delimiter()
+            base = self.delimit(fence, self.sequence(token), fence)
+            self.take(token)
+        elif op or name in self.functions:
+            self.take()
+            if not op:
+                label = self.literal() if name == "operatorname" else name
+                base = self.run(label, "<m:nor/>")
+            if self.peek() == r"\limits":
+                self.take()
+        else:
+            base = self.atom()
+        scripts = {}
+        while self.peek() in ("_", "^", "'"):
+            mark = self.take()
+            if mark == "'":
+                scripts["^"] = scripts.get("^", "") + self.run("′")
+                continue
+            if mark in scripts:
+                raise ValueError
+            scripts[mark] = self.atom()
+        if name in self.limits and "_" in scripts:
+            base = f'<m:limLow><m:e>{base}</m:e><m:lim>{scripts.pop("_")}</m:lim></m:limLow>'
+        if name in self.functions:
+            label = self.scripted(base, scripts)
+            return f"<m:func><m:fName>{label}</m:fName><m:e>{self.operand()}</m:e></m:func>"
+        return self.scripted(base, scripts, op)
+
+    def scripted(self, base, scripts, op=None):
+        sub = f'<m:sub>{scripts.get("_", "")}</m:sub>'
+        sup = f'<m:sup>{scripts.get("^", "")}</m:sup>'
+        if op:
+            hide = ('<m:subHide m:val="1"/>' if "_" not in scripts else "")
+            hide += '<m:supHide m:val="1"/>' if "^" not in scripts else ""
+            return (f'<m:nary><m:naryPr><m:chr m:val="{op}"/>{hide}</m:naryPr>'
+                    f'{sub}{sup}<m:e>{self.operand()}</m:e></m:nary>')
+        if not scripts:
+            return base
+        kind = "sSubSup" if len(scripts) == 2 else "sSub" if "_" in scripts else "sSup"
+        args = (sub if "_" in scripts else "") + (sup if "^" in scripts else "")
+        return f"<m:{kind}><m:e>{base}</m:e>{args}</m:{kind}>"
+
+    @staticmethod
+    def delimit(left, value, right):
+        return (f'<m:d><m:dPr><m:begChr m:val="{left}"/><m:endChr m:val="{right}"/></m:dPr>'
+                f'<m:e>{value}</m:e></m:d>')
+
+    def delimiter(self):
+        token = self.take()
+        if token == ".":
+            return ""
+        char = self.symbols[token[1:]] if token.startswith("\\") else token
+        if char not in "()[]{}|‖⟨⟩⌊⌋⌈⌉":
+            raise ValueError
+        return char
+
+    def matrix(self):
+        kind = self.literal()
+        fences = {"pmatrix": ("(", ")"), "bmatrix": ("[", "]"), "vmatrix": ("|", "|"),
+                  "cases": ("{", ""), "matrix": None}[kind]
+        rows = []
+        width = None
+        while True:
+            cells = []
+            while True:
+                value = self.sequence("&", r"\\", r"\end")
+                cells.append(f"<m:e>{value}</m:e>")
+                separator = self.take()
+                if separator != "&":
+                    break
+            if width and width != len(cells):
+                raise ValueError
+            width = len(cells)
+            rows.append("<m:mr>" + "".join(cells) + "</m:mr>")
+            if separator == r"\end":
+                break
+        for char in "{" + kind + "}":
+            self.take(char)
+        value = "<m:m>" + "".join(rows) + "</m:m>"
+        return self.delimit(fences[0], value, fences[1]) if fences else value
+
+    def literal(self):
+        self.take("{")
+        start = self.pos
+        while self.peek() != "}":
+            if self.take().startswith(("\\", "{")):
+                raise ValueError
+        value = "".join(self.tokens[start:self.pos])
+        self.take("}")
+        return value
+
+    def atom(self):
+        if self.peek() == "{":
+            return self.group()
+        token = self.take()
+        name = token[1:]
+        if name in ("frac", "dfrac", "tfrac", "binom"):
+            props = '<m:fPr><m:type m:val="noBar"/></m:fPr>' if name == "binom" else ""
+            frac = f"<m:f>{props}<m:num>{self.group()}</m:num><m:den>{self.group()}</m:den></m:f>"
+            return self.delimit("(", frac, ")") if props else frac
+        if token == r"\sqrt":
+            degree = ""
+            if self.peek() == "[":
+                self.take()
+                degree = self.sequence("]")
+                self.take("]")
+            props = "" if degree else '<m:radPr><m:degHide m:val="1"/></m:radPr>'
+            return f"<m:rad>{props}<m:deg>{degree}</m:deg><m:e>{self.group()}</m:e></m:rad>"
+        if token == r"\left":
+            left = self.delimiter()
+            value = self.sequence(r"\right", r"\middle")
+            while self.peek() == r"\middle":
+                self.take()
+                value += self.run(self.delimiter()) + self.sequence(r"\right", r"\middle")
+            self.take(r"\right")
+            return self.delimit(left, value, self.delimiter())
+        if name == "begin":
+            return self.matrix()
+        if name in self.fonts:
+            old = self.style
+            self.style = name
+            try:
+                return self.atom()
+            finally:
+                self.style = old
+        if name in self.accents:
+            return (f'<m:acc><m:accPr><m:chr m:val="{self.accents[name]}"/></m:accPr>'
+                    f'<m:e>{self.atom()}</m:e></m:acc>')
+        if name in ("overline", "underline"):
+            pos = "top" if name == "overline" else "bot"
+            return (f'<m:bar><m:barPr><m:pos m:val="{pos}"/></m:barPr>'
+                    f'<m:e>{self.atom()}</m:e></m:bar>')
+        if name == "text":
+            return self.run(self.literal(), "<m:nor/>")
+        if name == "!":
+            # Approximate a negative thin space at 11 pt using Word character spacing.
+            return ('<m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:spacing w:val="-37"/></w:rPr>'
+                    '<m:t>\u200b</m:t></m:r>')
+        if name in self.spaces:
+            return self.run(self.spaces[name], "<m:nor/>")
+        if token.startswith("\\"):
+            token = self.symbols[name]
+        elif not (token.isalnum() or token in "+-*/=(),.[]<>|:!"):
+            raise ValueError
+        if not self.style:
+            return self.run(token)
+        if self.style == "mathrm":
+            return self.run(token, "<m:nor/>")
+        script, style = self.fonts[self.style]
+        # LibreOffice drops OMML script and style on import. Encode Latin
+        # letters directly, including the older Letterlike Symbols exceptions.
+        if token.isascii() and token.isalpha():
+            upper, lower, exceptions = self.alphabets[self.style]
+            start = upper if token.isupper() else lower
+            token = exceptions.get(token, chr(ord(start) + ord(token.lower()) - ord("a")))
+        return self.run(token, f'<m:scr m:val="{script}"/><m:sty m:val="{style}"/>')
+
+
+def word_equation(source, display):
+    try:
+        value = WordMath(source).sequence()
+    except (ValueError, KeyError, RecursionError):
+        return
+    if value:
+        math = f"<m:oMath>{value}</m:oMath>"
+        return f"<m:oMathPara>{math}</m:oMathPara>" if display else math
+
+
+def word_token_color(token):
+    # Match the preview's light CSS selectors for Pygments spans.
+    if token in ("il", "na", "nb", "no", "kc"):
+        return "0550AE"
+    if token in ("nf", "fm", "nc", "nn", "nd"):
+        return "8250DF"
+    if token in ("o", "ow", "gd"):
+        return "CF222E"
+    return {"nt": "116329", "gi": "1A7F37"}.get(token) or {
+        "c": "59636E", "k": "CF222E", "s": "0A3069", "m": "0550AE", "v": "953800"
+    }.get(token[:1])
+
+
 class WordDocument:
     def __init__(self, base_dir):
         self.base_dir = base_dir
@@ -1355,6 +1622,9 @@ class WordDocument:
         self.rels = []
         self.lists = []
         self.bookmarks = {}
+        self.notes = {}
+        self.references = {}
+        self.in_note = False
         self.blocks = []
         self.runs = []
         self.style = "Normal"
@@ -1402,12 +1672,14 @@ class WordDocument:
         self.style = "Normal"
         self.props = ""
 
-    def run(self, content, fmt, link):
+    def run(self, content, fmt, link, color=None):
         style = "Hyperlink" if link else "CodeChar" if "code" in fmt else ""
         props = f'<w:rStyle w:val="{style}"/>' if style else ""
         for key in ("b", "i", "strike"):
             if key in fmt:
                 props += f"<w:{key}/>"
+        if color:
+            props += f'<w:color w:val="{color}"/>'
         if "sup" in fmt or "sub" in fmt:
             vertical = "superscript" if "sup" in fmt else "subscript"
             props += f'<w:vertAlign w:val="{vertical}"/>'
@@ -1421,6 +1693,62 @@ class WordDocument:
                 value = value.lstrip(" ")
         if value or pre:
             self.run(f'<w:t xml:space="preserve">{word_escape(value)}</w:t>', fmt, link)
+
+    def code_block(self, el):
+        def tokens(node, color=None):
+            if node.tag == "#text":
+                yield node.text, color
+            else:
+                for child in node:
+                    yield from tokens(child, word_token_color(child.get("class", "")) or color)
+
+        # A final newline from CodeHilite terminates the last paragraph.
+        for value, color in tokens(el):
+            for index, piece in enumerate(value.split("\n")):
+                self.style = "Code"
+                if index:
+                    self.flush(True)
+                    self.style = "Code"
+                if piece:
+                    self.run(f'<w:t xml:space="preserve">{word_escape(piece)}</w:t>', (), "", color)
+        self.flush()
+
+    def reference(self, key):
+        # A repeated citation is a cross-reference to the first automatic number.
+        number = self.references.get(key, len(self.references)+1)
+        bookmark = len(self.bookmarks) + number
+        if key in self.references:
+            self.runs.append(f'<w:fldSimple w:instr=" NOTEREF Note{number} \\h ">'
+                             f'<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr>'
+                             f'<w:t>{number}</w:t></w:r></w:fldSimple>')
+            return
+        self.references[key] = number
+        self.runs.append(f'<w:bookmarkStart w:id="{bookmark}" w:name="Note{number}"/>')
+        self.run(f'<w:footnoteReference w:id="{number}"/>', ("sup",), "")
+        self.runs.append(f'<w:bookmarkEnd w:id="{bookmark}"/>')
+
+    def footnotes(self, namespaces, rels):
+        self.rel("footnotes", "footnotes.xml")
+        self.in_note = True
+        self.rels = []
+        notes = [f'<w:footnotes {namespaces}>',
+                 '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>',
+                 '<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r>'
+                 '<w:continuationSeparator/></w:r></w:p></w:footnote>']
+        for key, item in self.notes.items():
+            number = self.references.setdefault(key, len(self.references)+1)
+            self.blocks = []
+            self.run("<w:footnoteRef/>", ("sup",), "")
+            self.text(" ")
+            first = next((child for child in item if child.tag != "#text"), None)
+            if first is not None and first.tag == "p":
+                first.tag = "span"
+            self.walk(item)
+            self.flush()
+            notes.append(f'<w:footnote w:id="{number}">{"".join(self.blocks)}</w:footnote>')
+        self.parts["word/footnotes.xml"] = "".join(notes) + "</w:footnotes>"
+        if self.rels:
+            self.parts["word/_rels/footnotes.xml.rels"] = rels + "".join(self.rels) + "</Relationships>"
 
     def listing(self, node, depth, fmt):
         level = min(depth, 8)
@@ -1484,6 +1812,9 @@ class WordDocument:
                 self.text("☑" if "checked" in el.attrib else "☐", fmt, link)
             elif tag == "a":
                 href = el.get("href", "")
+                if "footnote-ref" in cls and href[1:] in self.notes and not self.in_note:
+                    self.reference(href[1:])
+                    continue
                 target = ""
                 if href.startswith("#") and "footnote-ref" not in cls:
                     key = urllib.parse.unquote(href[1:])
@@ -1498,14 +1829,28 @@ class WordDocument:
                     self.table(el, depth, fmt)
                 else:
                     self.listing(el, depth, fmt)
-            elif tag == "pre" or "mermaid-block" in cls or "math-block" in cls or "math-display" in cls:
+            elif tag == "pre":
+                self.flush()
+                self.code_block(el)
+            elif "math-inline" in cls:
+                value = "".join(el.itertext())
+                equation = word_equation(value, False)
+                if equation:
+                    self.runs.append(equation)
+                else:
+                    self.text(value, fmt + ("code",), link, pre=True)
+            elif "mermaid-block" in cls or "math-block" in cls or "math-display" in cls:
                 self.flush()
                 if "mermaid-block" in cls:
                     self.text("Mermaid diagram", ("b",))
                     self.flush()
                 value = "".join(el.itertext())
-                if tag == "pre":
-                    value = value.removesuffix("\n")
+                if "mermaid-block" not in cls:
+                    equation = word_equation(value, True)
+                    if equation:
+                        self.runs.append(equation)
+                        self.flush()
+                        continue
                 for line in value.split("\n"):
                     self.style = "Code"
                     self.text(line, pre=True)
@@ -1516,11 +1861,6 @@ class WordDocument:
                 self.flush(True)
             elif "footnote" in cls and tag == "div":
                 self.flush()
-                self.style = "Heading2"
-                self.text("Notes")
-                self.flush()
-                for ol in el.findall("ol"):
-                    self.listing(ol, depth, fmt)
             elif tag == "blockquote":
                 self.flush()
                 self.quote += 1
@@ -1547,13 +1887,13 @@ class WordDocument:
                 self.flush()
             else:
                 key = {"strong": "b", "em": "i", "del": "strike", "s": "strike"}.get(tag, tag)
-                if "math-inline" in cls:
-                    key = "code"
                 self.walk(el, depth, fmt + (key,), link)
 
     def package(self, root, title):
         # Word bookmark names have stricter syntax than HTML ids. Resolve forward links too.
         for el in root.iter():
+            if el.tag == "div" and "footnote" in el.get("class", "").split():
+                self.notes.update((li.get("id"), li) for li in el.findall("ol/li") if li.get("id"))
             key = el.get("id")
             if key and re.fullmatch("h[1-6]", el.tag):
                 if key in self.bookmarks:
@@ -1565,17 +1905,21 @@ class WordDocument:
         self.walk(root)
         self.flush()
         width, height = (12240, 15840) if self.letter else (11906, 16838)
+        namespaces = (f'xmlns:w="{W[1:-1]}" xmlns:r="{R[1:-1]}" xmlns:wp="{WP[1:-1]}" xmlns:a="{A[1:-1]}" '
+                      f'xmlns:m="{WORD_MATH}" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"')
         self.parts["word/document.xml"] = (
-            f'<w:document xmlns:w="{W[1:-1]}" xmlns:r="{R[1:-1]}" xmlns:wp="{WP[1:-1]}" xmlns:a="{A[1:-1]}" '
-            'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<w:document {namespaces}>'
             f'<w:body>{"".join(self.blocks)}<w:sectPr><w:pgSz w:w="{width}" w:h="{height}"/>'
             '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" '
             'w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>')
         self.parts["word/styles.xml"] = word_styles()
-        self.parts["word/numbering.xml"] = word_numbering(self.lists)
+        document_rels = self.rels
         package = "http://schemas.openxmlformats.org/package/2006"
         rels = f'<Relationships xmlns="{package}/relationships">'
-        self.parts["word/_rels/document.xml.rels"] = rels + "".join(self.rels) + "</Relationships>"
+        if self.notes:
+            self.footnotes(namespaces, rels)
+        self.parts["word/numbering.xml"] = word_numbering(self.lists)
+        self.parts["word/_rels/document.xml.rels"] = rels + "".join(document_rels) + "</Relationships>"
         self.parts["_rels/.rels"] = (
             rels + f'<Relationship Id="rId1" Type="{R[1:-1]}/officeDocument" Target="word/document.xml"/>'
             f'<Relationship Id="rId2" Type="{package}/relationships/metadata/core-properties" '
@@ -1586,6 +1930,8 @@ class WordDocument:
         mime = "application/vnd.openxmlformats-officedocument.wordprocessingml"
         overrides = "".join(f'<Override PartName="/word/{key}.xml" ContentType="{mime}.{kind}+xml"/>'
                             for key, kind in (("document", "document.main"), ("styles", "styles"), ("numbering", "numbering")))
+        if self.notes:
+            overrides += f'<Override PartName="/word/footnotes.xml" ContentType="{mime}.footnotes+xml"/>'
         images = "".join(f'<Default Extension="{ext}" ContentType="image/{ext}"/>' for ext in ("png", "jpeg", "gif"))
         self.parts["[Content_Types].xml"] = (
             f'<Types xmlns="{package}/content-types"><Default Extension="xml" ContentType="application/xml"/>'

@@ -17,7 +17,10 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   Both use light colours on paper, even in dark mode.
 - Choose **Export Word (.docx)…** from the desktop ☰ menu to save an editable Word copy, including
   unsaved changes. Local PNG, JPEG and GIF images are embedded. Remote images use their alt text.
-  Footnotes appear under **Notes**, and math and Mermaid diagrams are shown as source code.
+  Word numbers footnotes automatically. Code blocks use the light preview colours when Pygments is available.
+  Inline and display math become editable Word equations for common LaTeX such as scripts, fractions,
+  roots, Greek letters, functions, limits, sums, integrals, accents, math alphabets, cases and matrices.
+  Unsupported formulas and Mermaid diagrams stay as source code.
 - Choose **Export HTML…** from the desktop ☰ menu to save the current document with its theme and no app JavaScript.
   Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
