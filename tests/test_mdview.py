@@ -642,11 +642,61 @@ class Updates(unittest.TestCase):
         self.assertTrue(r["page"].startswith("https://"))
 
 
+class FolderScan(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def files(self, *paths):
+        for name in paths:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    def test_visible_files_and_folders_first(self):
+        self.files("a.TXT", "B.markdown", "ab.md", ".hidden.md", "x.png", "empty/no.pdf",
+                   "node_modules/b.md", ".git/c.md", ".folder/a.md", "z/deep/a.md", "Y/b.txt")
+        self.assertEqual(M.scan_folder(self.root), ([("Y", True), ("z", True), ("a.TXT", False),
+                                                    ("ab.md", False), ("B.markdown", False)], False))
+
+    def test_filter_includes_ancestors(self):
+        self.files("notes/sub/Travel.md", "other/sub/list.md", "travel.txt", "logs/a.md")
+        self.assertEqual(M.scan_folder(self.root, "TRAV"), ([("notes", True), ("travel.txt", False)], False))
+        self.assertEqual(M.scan_folder(self.root, "logs"), ([("logs", True)], False))
+
+    def test_cap(self):
+        self.files("a.md", "b.txt", "c.md")
+        rows, capped = M.scan_folder(self.root, limit=2)
+        self.assertTrue(capped)
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(M.scan_folder(self.root, limit=3)[1])
+
+    def test_symlink_loop(self):
+        self.files("sub/no.png", "ok.md")
+        try:
+            (self.root / "sub/loop").symlink_to(self.root, target_is_directory=True)
+            (self.root / "alias.md").symlink_to(self.root / "ok.md")
+        except OSError as exc:
+            self.skipTest(str(exc))
+        self.assertEqual(M.scan_folder(self.root), ([("ok.md", False)], False))
+
+
 class Settings(unittest.TestCase):
     def test_defaults_and_bad_values(self):
         self.assertEqual(M.clean_settings(None), M.DEFAULT_SETTINGS)
         s = M.clean_settings({"wrap": "no", "editor_size": 3, "preview_width": "huge", "editor_font": 5, "junk": 1})
         self.assertEqual(s, M.DEFAULT_SETTINGS)
+
+    def test_folder_settings(self):
+        folder = os.path.abspath("notes ")
+        s = M.clean_settings({"last_folder": folder, "recent_folders": [None, "relative", folder],
+                              "folder_width": 312})
+        self.assertEqual(s["last_folder"], folder)
+        self.assertEqual(s["recent_folders"], [folder])
+        self.assertEqual(s["folder_width"], 312)
+        self.assertEqual(M.clean_settings({"folder_width": -1, "recent_folders": "bad",
+                                           "last_folder": "relative"}), M.DEFAULT_SETTINGS)
 
     def test_valid_values_kept(self):
         raw = {"wrap": False, "editor_size": 14, "preview_width": "wide", "editor_font": " Fira Code ",
@@ -740,16 +790,24 @@ class Shortcuts(unittest.TestCase):
         self.assertIn("tab", c("Ctrl+3", True))
         self.assertIsNotNone(c(None))
 
+    def test_folder_keys_respect_existing_overrides(self):
+        settings = M.clean_settings({"shortcuts": {"replace": ["Ctrl+Shift+F"], "bookmark": ["Ctrl+B"]}})
+        self.assertEqual(M.action_keys(settings, "open_folder"), [])
+        self.assertEqual(M.action_keys(settings, "sidebar"), [])
+        bindings = M.key_bindings(settings)
+        self.assertEqual(bindings["Ctrl+Shift+F"], "replace")
+        self.assertEqual(bindings["Ctrl+B"], "bookmark")
+
     def test_assign_and_settings(self):
         s = M.clean_settings({})
-        new, lost = M.assign_key(s, "replace", ["Ctrl+Shift+F"])
-        self.assertEqual((new, lost), ({"replace": ["Ctrl+Shift+F"]}, []))
+        new, lost = M.assign_key(s, "replace", ["Ctrl+Shift+J"])
+        self.assertEqual((new, lost), ({"replace": ["Ctrl+Shift+J"]}, []))
         s["shortcuts"] = new
-        self.assertEqual(M.key_bindings(s)["Ctrl+Shift+F"], "replace")
+        self.assertEqual(M.key_bindings(s)["Ctrl+Shift+J"], "replace")
         self.assertNotIn("Ctrl+H", M.key_bindings(s))
-        new, lost = M.assign_key(s, "find", ["Ctrl+Shift+F"])   # taken from replace
+        new, lost = M.assign_key(s, "find", ["Ctrl+Shift+J"])   # taken from replace
         self.assertEqual(lost, ["replace"])
-        self.assertEqual(new, {"find": ["Ctrl+Shift+F"], "replace": []})
+        self.assertEqual(new, {"find": ["Ctrl+Shift+J"], "replace": []})
         new, _ = M.assign_key({"shortcuts": new}, "find", ["Ctrl+F"])   # back to its default: not stored
         self.assertEqual(new, {"replace": []})
         new, _ = M.assign_key({}, "zoom_in", ["Ctrl+K"])

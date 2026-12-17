@@ -2383,6 +2383,9 @@ DEFAULT_SETTINGS = {
     "open_in_edit": False,    # open files with the editor shown
     "show_front": True,
     "restore_tabs": False,
+    "last_folder": "",
+    "recent_folders": [],
+    "folder_width": 240,
     "outline": False,
     "scroll_sync": True,      # keep editor and preview scrolled to the same place
     "check_updates": True,    # look for new GitHub releases
@@ -2401,6 +2404,17 @@ def clean_settings(raw):
         if isinstance(default, bool):
             if isinstance(v, bool):
                 s[k] = v
+        elif k == "folder_width":
+            if type(v) is int and 100 <= v <= 10000:
+                s[k] = v
+        elif k in ("last_folder", "recent_folders"):
+            paths = [v] if k == "last_folder" else v
+            if isinstance(paths, list):
+                valid = [p for p in paths if isinstance(p, str) and "\0" not in p and os.path.isabs(p)]
+                if k == "recent_folders":
+                    s[k] = valid[:10]
+                elif valid:
+                    s[k] = valid[0]
         elif k == "editor_size":
             if isinstance(v, (int, float)) and not isinstance(v, bool) and (v == 0 or 6 <= v <= 72):
                 s[k] = int(v)
@@ -2578,6 +2592,8 @@ SHORTCUTS = [
         (None, "Esc", "Esc", "Close the find bar"),
     ]),
     ("View", [
+        ("open_folder", ["Ctrl+Shift+F"], None, "Open Folder…"),
+        ("sidebar", ["Ctrl+B"], None, "Toggle folder sidebar"),
         ("bookmark", ["Ctrl+Shift+D"], None, "Toggle bookmark"),
         ("theme", ["Ctrl+D"], None, "Cycle theme (Auto, Light, Dark)"),
         ("zoom_in", ["Ctrl+=", "Ctrl++"], None, "Zoom in (also Ctrl+scroll)"),
@@ -2671,7 +2687,12 @@ def clean_shortcuts(raw):
 def action_keys(settings, aid, mac=False):
     """The keys for one action: the user's choice if they made one, else the default."""
     custom = (settings or {}).get("shortcuts") or {}
-    return list(custom[aid]) if aid in custom else default_keys(aid, mac)
+    if aid in custom:
+        return list(custom[aid])
+    keys = default_keys(aid, mac)
+    if aid in ("open_folder", "sidebar"):  # older profiles may already use these keys
+        return [k for k in keys if not any(k in overrides for overrides in custom.values())]
+    return keys
 
 
 def key_bindings(settings, mac=False):
@@ -2732,7 +2753,8 @@ def zoom_tip(settings, mac=False):
 
 
 # toolbar buttons whose tooltip names a shortcut: (window attribute, text, action id, other way to do it)
-KEY_TIPS = [("outline_btn", "Toggle outline", "outline", ""),
+KEY_TIPS = [("folder_btn", "Toggle folder sidebar", "sidebar", ""),
+            ("outline_btn", "Toggle outline", "outline", ""),
             ("new_btn", "New blank Markdown file in a new tab", "new", ""),
             ("open_btn", "Open a file in a new tab", "open", ""),
             ("back_btn", "Back", "back", "mouse back button"),
@@ -4778,8 +4800,145 @@ def bookmark_label(text, headings, line):
     return (lines[line].strip()[:40] if line < len(lines) else "") or f"Line {line + 1}"
 
 
+FOLDER_EXTS = (".md", ".markdown", ".txt")
+
+
+def scan_folder(root, query="", limit=5000):
+    """One level, probing descendants only until the first match in each branch.
+    Share a work budget across probes so even an empty tree has bounded cost.
+    """
+    query = query.casefold()
+    remaining = limit
+    capped = False
+
+    def entries(path):
+        nonlocal remaining, capped
+        try:
+            with os.scandir(path) as stream:
+                for entry in stream:
+                    if not remaining:
+                        capped = True
+                        break
+                    remaining -= 1
+                    name = entry.name
+                    if name.startswith(".") or name == "node_modules" or entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        yield name, True
+                    elif name.lower().endswith(FOLDER_EXTS) and entry.is_file(follow_symlinks=False):
+                        yield name, False
+        except OSError:
+            return
+
+    def contains_file(folder, needle):
+        pending = [(folder, needle)]
+        while pending and not capped:
+            path, needle = pending.pop()
+            for name, directory in entries(path):
+                match = needle in name.casefold()
+                if directory:
+                    pending.append((os.path.join(path, name), "" if match else needle))
+                elif match:
+                    return True
+        return False
+
+    rows = []
+    for name, directory in entries(root):
+        match = query in name.casefold()
+        if directory:
+            if not contains_file(os.path.join(root, name), "" if match else query):
+                continue
+        elif not match:
+            continue
+        rows.append((name, directory))
+    rows.sort(key=lambda row: (not row[1], row[0].casefold(), row[0]))
+    return rows, capped
+
+
 class ReadingWindow:
     print_job = None
+    folder_visible = False
+    folder_query = ""
+    width_changed = False
+
+    def folder_resized(self, width):
+        if self.folder_visible and 100 <= width <= 10000 and width != self.settings["folder_width"]:
+            self.settings["folder_width"] = width
+            self.width_changed = True
+
+    def save_folder_width(self):
+        # Use the existing window timer to avoid writing on every pixel of a drag.
+        if self.width_changed:
+            save_settings(self.settings)
+            self.width_changed = False
+
+    def open_folder(self, path):
+        path = os.path.realpath(path)
+        if not os.path.isdir(path):
+            self.message("Folder unavailable: " + path)
+            return
+        recent = [p for p in self.settings["recent_folders"] if p != path]
+        self.settings["recent_folders"] = [path] + recent[:9]
+        self.settings["last_folder"] = path
+        save_settings(self.settings)
+        self.folder_visible = True
+        self.show_folder(True)
+
+    def toggle_folder(self):
+        if self.folder_visible:
+            self.folder_visible = False
+            self.show_folder(False)
+        elif os.path.isdir(self.settings["last_folder"]):
+            self.open_folder(self.settings["last_folder"])
+        else:
+            self.folder_dialog()
+
+    def refresh_folder(self, query=""):
+        self.folder_query = query.casefold()
+        self.folder_nodes = {}
+        self.loaded_dirs = set()
+        self.clear_tree()
+        self.load_branch(self.settings["last_folder"])
+        self.mark_file()
+
+    def load_branch(self, path):
+        if path in self.loaded_dirs:
+            return
+        self.loaded_dirs.add(path)
+        root = self.settings["last_folder"]
+        query = self.folder_query
+        if path != root and any(query in part.casefold() for part in os.path.relpath(path, root).split(os.sep)):
+            query = ""
+        rows, capped = scan_folder(path, query)
+        parent = self.folder_nodes.get(path)
+        for name, directory in rows:
+            child = os.path.join(path, name)
+            self.folder_nodes[child] = self.add_tree_row(parent, name, child, directory)
+        if capped or not rows:
+            self.add_tree_row(parent, "Scan stopped at 5,000 entries" if capped else "No matching files", "", False)
+
+    def mark_file(self):
+        if not self.folder_visible:
+            return
+        path = self.doc.path if self.doc else None
+        root = self.settings["last_folder"]
+        if path and path.startswith(os.path.join(root, "")):
+            parent = root
+            for part in os.path.relpath(path, root).split(os.sep)[:-1]:
+                parent = os.path.join(parent, part)
+                if parent not in self.folder_nodes:
+                    break
+                self.expand_branch(self.folder_nodes[parent])
+        self.select_tree_row(self.folder_nodes.get(path))
+
+    def open_argument(self, path):
+        ap = os.path.abspath(path)
+        if os.path.isdir(ap):
+            self.open_folder(ap)
+        elif not os.path.exists(ap) and ap.lower().endswith(MD_EXTS) and os.path.isdir(os.path.dirname(ap)):
+            self.new_blank(ap)
+        else:
+            self.open_path(path)
 
     def printable(self, d):
         if not d or d.load_failed or d not in self.docs:
@@ -4899,6 +5058,8 @@ class ReadingWindow:
         d.js("mdScroll(%d,0)" % line)
 
     def clear_recent(self):
+        self.settings["recent_folders"] = []
+        save_settings(self.settings)
         self.history_store.recent = []
         self.flush_history()
 
@@ -4922,6 +5083,7 @@ class ReadingWindow:
         return d
 
     def save_session(self):
+        self.save_folder_width()
         h = self.history_store
         h.tabs = []
         if self.settings["restore_tabs"]:
@@ -5305,6 +5467,8 @@ def run(argv):
                 if not save_doc(self, text):
                     return
                 self.mtime = os.path.getmtime(self.path)
+                if first and self.win.folder_visible:
+                    self.win.refresh_folder(self.win.folder_query)
                 self.win.history_store.opened(self.path)
                 self.win.schedule_history()
             except OSError as e:
@@ -5345,6 +5509,8 @@ def run(argv):
                 return self.reload(text)
             self.begin_reading(path, anchor)
             self.path = path
+            if self is self.win.doc:
+                self.win.mark_file()
             self.shown = path
             self.large = len(text) > LARGE_CHARS
             self.loading = True
@@ -5644,6 +5810,10 @@ def run(argv):
             self.open_btn = open_btn = Gtk.Button(label="Open")
             open_btn.connect("clicked", lambda *a: self.open_dialog())
             hb.pack_start(open_btn)
+            self.folder_btn = Gtk.Button(label="Folders")
+            self.folder_btn.get_accessible().set_name("Toggle folder sidebar")
+            self.folder_btn.connect("clicked", lambda *_: self.toggle_folder())
+            hb.pack_start(self.folder_btn)
             self.back_btn = Gtk.Button(label="◀")
             self.back_btn.get_accessible().set_name("Back")
             self.back_btn.connect("clicked", lambda *a: self.nav(True))
@@ -5704,7 +5874,7 @@ def run(argv):
             self.show_outline(self.settings["outline"])
             row.pack_start(self.outline_panel, False, False, 0)
             row.pack_start(self.notebook, True, True, 0)
-            overlay.add(row)
+            overlay.add(self.build_folder(row))
             overlay.add_overlay(self.build_switcher())
             overlay.set_overlay_pass_through(self.switcher, True)
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -5721,6 +5891,7 @@ def run(argv):
                             "export": self.export_dialog, "bookmark": self.toggle_bookmark,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
+                            "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
                             "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
@@ -5770,7 +5941,8 @@ def run(argv):
             menu.connect("show", lambda *_: self.fill_bookmarks())
             menu.connect("show", lambda *_: self.fill_recent())
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
-            for label, aid, fn in (("Outline", "outline", self.toggle_outline),
+            for label, aid, fn in (("Open Folder…", "open_folder", self.folder_dialog),
+                                   ("Outline", "outline", self.toggle_outline),
                                    ("Export HTML…", "export", self.export_dialog),
                                    ("Export Word (.docx)…", "export_docx", self.docx_dialog),
                                    ("Print…", "print", self.print_dialog),
@@ -6311,6 +6483,101 @@ def run(argv):
                 self.bookmark_menu.append(item)
             self.bookmark_menu.show_all()
 
+        def build_folder(self, row):
+            split = self.folder_split = Gtk.Paned()
+            panel = self.folder_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            bar = Gtk.Box()
+            entry = self.folder_filter = Gtk.SearchEntry()
+            entry.set_placeholder_text("Filter names")
+            entry.get_accessible().set_name("Filter folder")
+            entry.set_width_chars(8)
+            entry.connect("search-changed", lambda e: self.refresh_folder(e.get_text()))
+            bar.pack_start(entry, True, True, 0)
+            refresh = self.folder_refresh = Gtk.Button(label="Refresh")
+            refresh.get_accessible().set_name("Refresh folder")
+            refresh.connect("clicked", lambda *_: self.refresh_folder(entry.get_text()))
+            bar.pack_start(refresh, False, False, 0)
+            panel.pack_start(bar, False, False, 0)
+            tree = self.folder_tree = Gtk.TreeView(model=Gtk.TreeStore(str, str, bool))
+            tree.get_accessible().set_name("Folder files")
+            tree.set_headers_visible(False)
+            tree.set_activate_on_single_click(True)
+            tree.set_enable_search(False)
+            cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END, ypad=4)
+            tree.append_column(Gtk.TreeViewColumn("Name", cell, text=0))
+            tree.connect("row-expanded", self.expand_folder_row)
+            tree.connect("row-activated", self.activate_folder_row)
+            scroll = Gtk.ScrolledWindow()
+            scroll.add(tree)
+            panel.pack_start(scroll, True, True, 0)
+            panel.show_all()
+            panel.set_no_show_all(True)
+            panel.hide()
+            split.pack1(panel, False, False)
+            split.pack2(row, True, False)
+            split.connect("notify::position", lambda pane, prop: self.folder_resized(pane.get_position()))
+            return split
+
+        def folder_dialog(self):
+            dlg = Gtk.FileChooserDialog(title="Open Folder", transient_for=self,
+                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
+            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
+            dlg.set_current_folder(self.settings["last_folder"] or start_dir())
+            path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if path:
+                self.open_folder(path)
+
+        def show_folder(self, visible):
+            self.folder_panel.set_visible(visible)
+            if visible:
+                self.folder_btn.set_tooltip_text(self.settings["last_folder"] + "\n" +
+                                                 with_key("Toggle folder sidebar", self.settings, "sidebar"))
+                self.folder_split.set_position(self.settings["folder_width"])
+                self.folder_filter.set_text("")
+                self.refresh_folder()
+                self.folder_tree.realize()  # the shortcut release can arrive before the next layout
+                self.folder_tree.grab_focus()
+
+        def clear_tree(self):
+            self.folder_tree.get_model().clear()
+
+        def add_tree_row(self, parent, name, path, directory):
+            model = self.folder_tree.get_model()
+            node = model.append(parent, [name, path, directory])
+            if directory:
+                model.append(node, ["", "", False])
+            return node
+
+        def expand_folder_row(self, tree, node, index):
+            model = tree.get_model()
+            path = model[node][1]
+            if path not in self.loaded_dirs:
+                placeholder = model.iter_children(node)
+                self.load_branch(path)
+                model.remove(placeholder)
+
+        def activate_folder_row(self, tree, index, column):
+            _, path, directory = tree.get_model()[index]
+            if directory:
+                if not tree.collapse_row(index):
+                    tree.expand_row(index, False)
+            elif path:
+                self.open_path(path)
+
+        def expand_branch(self, node):
+            tree = self.folder_tree
+            tree.expand_row(tree.get_model().get_path(node), False)
+
+        def select_tree_row(self, node):
+            tree = self.folder_tree
+            if node is None:
+                tree.get_selection().unselect_all()
+            else:
+                index = tree.get_model().get_path(node)
+                tree.set_cursor(index)
+                tree.scroll_to_cell(index)
+
         def fill_recent(self):
             menu = self.recent_menu
             for item in menu.get_children():
@@ -6318,6 +6585,10 @@ def run(argv):
             for path in self.history_store.existing(self.history_store.recent):
                 item = Gtk.MenuItem(label=path)
                 item.connect("activate", lambda _, p=path: self.open_path(p))
+                menu.append(item)
+            for path in self.settings["recent_folders"]:
+                item = Gtk.MenuItem(label="Folder: " + path)
+                item.connect("activate", lambda _, p=path: self.open_folder(p))
                 menu.append(item)
             clear = Gtk.MenuItem(label="Clear Recent")
             clear.connect("activate", lambda *_: self.clear_recent())
@@ -6360,6 +6631,7 @@ def run(argv):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            self.mark_file()
             self.refresh_outline()
             self.touch(d)
             self.sync_chrome()
@@ -7153,6 +7425,7 @@ def run(argv):
                 self.message(f"Could not restart: {e}")
 
         def poll(self):  # auto-reload files that change on disk (never over unsaved edits)
+            self.save_folder_width()
             self.check_update()
             for d in list(self.docs):
                 try:
@@ -7224,11 +7497,9 @@ def run(argv):
     w.show_all()
     if len(argv) > 1:
         for p in argv[1:]:
-            ap = os.path.abspath(p)
-            if not os.path.exists(ap) and ap.lower().endswith(MD_EXTS) and os.path.isdir(os.path.dirname(ap)):
-                w.new_blank(ap)   # `mdview notes.md` starts notes.md; it is created on the first save
-            else:
-                w.open_path(p)
+            w.open_argument(p)
+        if not w.docs and w.folder_visible:
+            w.new_blank()
     elif not w.restore_session():
         w.new_blank()
     if not w.docs:
@@ -7257,7 +7528,7 @@ def run_qt(argv):
                                          QWebEngineUrlRequestInterceptor)
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QTreeWidget, QTreeWidgetItem,
                                    QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
                                    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
                                    QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
@@ -7808,6 +8079,8 @@ def run_qt(argv):
                 if not save_doc(self, text):
                     return
                 self.mtime = os.path.getmtime(self.path)
+                if first and self.win.folder_visible:
+                    self.win.refresh_folder(self.win.folder_query)
                 self.win.history_store.opened(self.path)
                 self.win.schedule_history()
             except OSError as e:
@@ -7844,6 +8117,8 @@ def run_qt(argv):
                 return self.reload(text)
             self.begin_reading(path, anchor)
             self.path = path
+            if self is self.win.doc:
+                self.win.mark_file()
             self.shown = path
             self.large = len(text) > LARGE_CHARS
             saved = self.win.saved.pop(path, None)
@@ -8143,6 +8418,9 @@ def run_qt(argv):
             tb.addWidget(self.new_btn)
             self.open_btn = button("Open", "", lambda: self.open_dialog())
             tb.addWidget(self.open_btn)
+            self.folder_btn = button("Folders", "", self.toggle_folder)
+            self.folder_btn.setAccessibleName("Toggle folder sidebar")
+            tb.addWidget(self.folder_btn)
             self.back_btn = button("◀", "", lambda: self.nav(True))
             self.back_btn.setAccessibleName("Back")
             self.fwd_btn = button("▶", "", lambda: self.nav(False))
@@ -8199,7 +8477,7 @@ def run_qt(argv):
             self.show_outline(self.settings["outline"])
             row.addWidget(self.outline)
             row.addWidget(self.tabs, 1)
-            box.addLayout(row, 1)
+            box.addWidget(self.build_folder(row), 1)
             box.addWidget(self.build_findbar())
             self.setCentralWidget(central)
             self.setTabOrder(self.outline, self.menu_button)
@@ -8219,6 +8497,7 @@ def run_qt(argv):
                             "export": self.export_dialog, "bookmark": self.toggle_bookmark,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
+                            "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
                             "outline": self.toggle_outline,
                             "save": self.save, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
@@ -8410,11 +8689,93 @@ def run_qt(argv):
             for label, callback in self.bookmark_items():
                 self.bookmark_menu.addAction(label.replace("&", "&&")).triggered.connect(callback)
 
+        def build_folder(self, row):
+            split = self.folder_split = QSplitter(Qt.Orientation.Horizontal)
+            split.setChildrenCollapsible(False)
+            panel = self.folder_panel = QWidget()
+            layout = QVBoxLayout(panel)
+            layout.setContentsMargins(0, 0, 0, 0)
+            bar = QHBoxLayout()
+            entry = self.folder_filter = QLineEdit()
+            entry.setAccessibleName("Filter folder")
+            entry.setPlaceholderText("Filter names")
+            entry.setClearButtonEnabled(True)
+            self.filter_timer = QTimer(self, singleShot=True)
+            self.filter_timer.timeout.connect(lambda: self.refresh_folder(entry.text()))
+            entry.textChanged.connect(lambda: self.filter_timer.start(150))
+            bar.addWidget(entry)
+            refresh = self.folder_refresh = QPushButton("Refresh")
+            refresh.setAccessibleName("Refresh folder")
+            refresh.clicked.connect(lambda: self.refresh_folder(entry.text()))
+            bar.addWidget(refresh)
+            layout.addLayout(bar)
+            tree = self.folder_tree = QTreeWidget()
+            tree.setAccessibleName("Folder files")
+            tree.setHeaderHidden(True)
+            tree.setTabKeyNavigation(False)
+            tree.itemExpanded.connect(lambda item: self.load_branch(item.path))
+            tree.itemClicked.connect(self.activate_folder_row)
+            tree.itemActivated.connect(self.activate_folder_row)
+            layout.addWidget(tree)
+            panel.hide()
+            split.addWidget(panel)
+            content = QWidget()
+            row.setContentsMargins(0, 0, 0, 0)
+            content.setLayout(row)
+            split.addWidget(content)
+            split.setStretchFactor(1, 1)
+            split.splitterMoved.connect(lambda pos, index: self.folder_resized(pos))
+            return split
+
+        def folder_dialog(self):
+            path = QFileDialog.getExistingDirectory(self, "Open Folder", self.settings["last_folder"] or start_dir())
+            if path:
+                self.open_folder(path)
+
+        def show_folder(self, visible):
+            self.folder_panel.setVisible(visible)
+            if visible:
+                self.folder_btn.setToolTip(self.settings["last_folder"] + "\n" +
+                                           with_key("Toggle folder sidebar", self.settings, "sidebar", MAC))
+                width = self.settings["folder_width"]
+                self.folder_split.setSizes([width, max(1, self.folder_split.width() - width - 4)])
+                self.folder_filter.blockSignals(True)
+                self.folder_filter.clear()
+                self.folder_filter.blockSignals(False)
+                self.refresh_folder()
+                self.folder_tree.setFocus()
+
+        def clear_tree(self):
+            self.folder_tree.clear()
+
+        def add_tree_row(self, parent, name, path, directory):
+            item = QTreeWidgetItem(parent or self.folder_tree, [name])
+            item.path = path
+            item.directory = directory
+            if directory:
+                item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+            return item
+
+        def activate_folder_row(self, item, column):
+            if item.path and not item.directory:
+                self.open_path(item.path)
+
+        def expand_branch(self, node):
+            node.setExpanded(True)
+
+        def select_tree_row(self, node):
+            self.folder_tree.setCurrentItem(node)
+            if node is not None:
+                self.folder_tree.scrollToItem(node)
+
         def fill_recent(self):
             menu = self.recent_menu
             menu.clear()
             for path in self.history_store.existing(self.history_store.recent):
                 menu.addAction(path.replace("&", "&&")).triggered.connect(lambda checked=False, p=path: self.open_path(p))
+            for path in self.settings["recent_folders"]:
+                action = menu.addAction("Folder: " + path.replace("&", "&&"))
+                action.triggered.connect(lambda checked=False, p=path: self.open_folder(p))
             menu.addAction("Clear Recent").triggered.connect(self.clear_recent)
 
         def toggle_outline(self):
@@ -8447,6 +8808,7 @@ def run_qt(argv):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            self.mark_file()
             self.refresh_outline()
             self.touch(d)
             self.sync_chrome()
@@ -8604,7 +8966,8 @@ def run_qt(argv):
             self.menu.aboutToShow.connect(self.fill_bookmarks)
             self.menu.aboutToShow.connect(self.fill_recent)
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
-            items = (("Outline", "outline", self.toggle_outline, None),
+            items = (("Open Folder…", "open_folder", self.folder_dialog, None),
+                     ("Outline", "outline", self.toggle_outline, None),
                      ("Export HTML…", "export", self.export_dialog, None),
                      ("Export Word (.docx)…", "export_docx", self.docx_dialog, None),
                      ("Print…", "print", self.print_dialog, None),
@@ -9549,6 +9912,7 @@ def run_qt(argv):
 
         # ---------- background ----------
         def poll(self):  # auto-reload files that change on disk (never over unsaved edits)
+            self.save_folder_width()
             for d in list(self.docs):
                 try:
                     if d.path and not d.dirty and os.path.getmtime(d.path) != d.mtime:
@@ -9711,11 +10075,9 @@ def run_qt(argv):
     files = [a for a in argv[1:] if not a.startswith("-psn_")]   # macOS adds -psn_... when started from Finder
     if files:
         for p in files:
-            ap = os.path.abspath(p)
-            if not os.path.exists(ap) and ap.lower().endswith(MD_EXTS) and os.path.isdir(os.path.dirname(ap)):
-                w.new_blank(ap)   # `mdview notes.md` starts notes.md; it is created on the first save
-            else:
-                w.open_path(p)
+            w.open_argument(p)
+        if not w.docs and w.folder_visible:
+            w.new_blank()
     elif not getattr(app, "pending", None):
         again, active = take_reopen()   # after an update by the Windows installer
         for p in again:
@@ -9739,6 +10101,7 @@ def run_qt(argv):
 USAGE = """\
 Usage: mdview [OPTIONS] [FILE...]
 
+A directory opens in the folder sidebar.
 Markdown viewer and editor with GitHub-style rendering. Each FILE opens in its own tab;
 with none, a blank document opens. A FILE that does not exist yet is created on the first
 save. .docx and .odt files are converted to Markdown first.

@@ -265,7 +265,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 14 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+    check(len(w.menu.get_children()) == 15 and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -335,15 +335,15 @@ def shortcuts_test(w):
     check("Ctrl+Tab / Ctrl+Shift+Tab" in fixed, "fixed shortcuts are listed too")
     w.start_capture("replace")
     check(w.keys_buttons["replace"].get_label() == "Press a shortcut...", "clicking a shortcut listens for a key")
-    w.capture_key("Ctrl+Shift+F")
-    check(w.settings["shortcuts"] == {"replace": ["Ctrl+Shift+F"]} and M.load_settings()["shortcuts"] == {"replace": ["Ctrl+Shift+F"]},
+    w.capture_key("Ctrl+Shift+J")
+    check(w.settings["shortcuts"] == {"replace": ["Ctrl+Shift+J"]} and M.load_settings()["shortcuts"] == {"replace": ["Ctrl+Shift+J"]},
           "new shortcut saved")
-    check(w.keys_buttons["replace"].get_label() == "Ctrl+Shift+F", "window shows the new key")
-    calls.clear(); press(Gdk.KEY_F, C | S); press(Gdk.KEY_h, C)
+    check(w.keys_buttons["replace"].get_label() == "Ctrl+Shift+J", "window shows the new key")
+    calls.clear(); press(Gdk.KEY_J, C | S); press(Gdk.KEY_h, C)
     check(calls == ["replace"], f"new key works at once and the old one is gone ({calls})")
     w.start_capture("find")
-    w.capture_key("Ctrl+Shift+F")
-    check(w.settings["shortcuts"] == {"find": ["Ctrl+Shift+F"], "replace": []} and "Taken from" in w.keys_status.get_text(),
+    w.capture_key("Ctrl+Shift+J")
+    check(w.settings["shortcuts"] == {"find": ["Ctrl+Shift+J"], "replace": []} and "Taken from" in w.keys_status.get_text(),
           "a key in use moves to the new action, and the window says so")
     w.start_capture("save")
     w.capture_key("K")
@@ -614,6 +614,47 @@ def mermaid_test(w):
     w.set_theme(old)
     d.dirty = False
 
+def folder_test(w):
+    root = os.path.join(D, "sidebar")
+    sub = os.path.join(root, "Notes")
+    os.makedirs(sub)
+    path = os.path.join(sub, "One.txt")
+    with open(path, "w") as f:
+        f.write("one")
+    w.open_argument(root)
+    tree = w.folder_tree
+    widgets = (tree, w.folder_filter, w.folder_btn, w.folder_refresh)
+    check(w.folder_visible and M.load_settings()["last_folder"] == root, "directory argument and saved folder")
+    check(sub in w.folder_nodes and path not in w.folder_nodes, "folder starts collapsed and lazy")
+    w.expand_branch(w.folder_nodes[sub])
+    check(path in w.folder_nodes, "expanding loads children")
+    check(all(x.get_accessible().get_name() for x in widgets), "folder controls have accessible names")
+    count = len(w.docs)
+    tree.row_activated(tree.get_model().get_path(w.folder_nodes[path]), tree.get_column(0))
+    doc = w.doc
+    check(doc.path == path and len(w.docs) == count + 1, "tree opens a text tab")
+    w.select(w.docs[0])
+    w.select(doc)
+    model, node = tree.get_selection().get_selected()
+    check(node is not None and model[node][1] == path, "tree follows active tab")
+    tree.row_activated(tree.get_model().get_path(w.folder_nodes[path]), tree.get_column(0))
+    check(w.doc is doc and len(w.docs) == count + 1, "tree reuses tab")
+    w.folder_filter.set_text("absent")
+    check(until(lambda: sub not in w.folder_nodes), "folder filter hides unmatched branches")
+    w.toggle_folder()
+    w.toggle_folder()
+    check(path in w.folder_nodes, "sidebar restores folder and reveals active file")
+    added = os.path.join(root, "new.md")
+    with open(added, "w") as f:
+        f.write("# New")
+    w.folder_refresh.clicked()
+    check(added in w.folder_nodes, "refresh sees a new file")
+    w.fill_recent()
+    check(any(root in a.get_label() for a in w.recent_menu.get_children()), "recent folder")
+    w.toggle_folder()
+    w.close_doc(doc)
+
+
 def reading_test(w):
     path = os.path.join(D, "reading.md")
     with open(path, "w") as f:
@@ -702,6 +743,7 @@ def keyboard_checks(w):
                 yield from controls(c)
 
     def traverse(root, title):
+        root.get_toplevel().present()  # no window manager to activate dialogs under Xvfb/Xephyr
         pump(0.18)
         win = root.get_toplevel()
         # Without a window manager (CI's Xvfb) a new dialog is not the active window and GTK
@@ -754,6 +796,23 @@ def keyboard_checks(w):
     check(w.get_focus() != w.outline, "Tab leaves outline")
     press(w, Gdk.KEY_O, shifted)
     check(not w.outline_panel.get_visible(), "outline shortcut closes")
+    previous = w.doc
+    target = os.path.join(D, "sidebar-keyboard.md")
+    with open(target, "w") as f:
+        f.write("# Keyboard target")
+    other = w.open_path(target)
+    w.select(previous)
+    w.open_folder(D)
+    press(w, Gdk.KEY_b, ctrl)
+    check(not w.folder_panel.get_visible(), "folder shortcut closes")
+    press(w, Gdk.KEY_b, ctrl)
+    check(w.get_focus() == w.folder_tree and name(w.folder_tree), "folder shortcut focuses tree")
+    w.select_tree_row(w.folder_nodes[target])
+    press(w.folder_tree, Gdk.KEY_Return)
+    check(w.doc is other, "Enter selects existing folder file")
+    w.select(previous)
+    w.close_doc(other)
+    w.folder_btn.clicked()
     for k in [Gdk.KEY_f, Gdk.KEY_h]:
         press(w, k, ctrl)
         check(w.get_focus() == w.find_entry, "find shortcut focuses input")
@@ -859,6 +918,7 @@ def fake_main():
         cancel = patch.object(WebKit2.PrintOperation, "run_dialog", return_value=WebKit2.PrintOperationResponse.CANCEL)
         print_checks(w, D, check, until, js, cancel)
         reading_test(w)
+        folder_test(w)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

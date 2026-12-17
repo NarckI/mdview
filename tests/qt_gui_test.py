@@ -143,6 +143,23 @@ def keyboard_checks(w):
     check(not w.outline.hasFocus(), "Tab leaves outline")
     press(key.Key_O, shifted)
     check(not w.outline.isVisible(), "outline shortcut closes")
+    previous = w.doc
+    target = os.path.join(D, "sidebar-keyboard.md")
+    with open(target, "w") as f:
+        f.write("# Keyboard target")
+    other = w.open_path(target)
+    w.select(previous)
+    w.open_folder(D)
+    press(key.Key_B, ctrl)
+    check(not w.folder_panel.isVisible(), "folder shortcut closes")
+    press(key.Key_B, ctrl)
+    check(w.folder_tree.hasFocus() and name(w.folder_tree), "folder shortcut focuses tree")
+    w.select_tree_row(w.folder_nodes[target])
+    press(key.Key_Return)
+    check(w.doc is other, "Enter selects existing folder file")
+    w.select(previous)
+    w.close_doc(other)
+    w.folder_btn.click()
     for k in [key.Key_F, key.Key_H]:
         press(k, ctrl)
         check(w.find_entry.hasFocus(), "find shortcut focuses input")
@@ -417,7 +434,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 13 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 14 and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -465,12 +482,12 @@ def send(widget, key, mods=Qt.KeyboardModifier.NoModifier, text=""):
 
 send(kb, Qt.Key.Key_Shift, Qt.KeyboardModifier.ShiftModifier)
 check(kb.capturing, "a modifier on its own keeps listening")
-send(kb, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, "F")
-check(w.settings["shortcuts"] == {"replace": ["Ctrl+Shift+F"]} and M.load_settings()["shortcuts"] == {"replace": ["Ctrl+Shift+F"]},
+send(kb, Qt.Key.Key_J, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, "J")
+check(w.settings["shortcuts"] == {"replace": ["Ctrl+Shift+J"]} and M.load_settings()["shortcuts"] == {"replace": ["Ctrl+Shift+J"]},
       "key press captured and saved")
-check(w.keys_buttons["replace"].text() == M.key_label("Ctrl+Shift+F", MAC), "window shows the new key")
+check(w.keys_buttons["replace"].text() == M.key_label("Ctrl+Shift+J", MAC), "window shows the new key")
 seqs = [sc.key().toString() for sc in w.key_objs]
-check("Ctrl+Shift+F" in seqs and "Ctrl+H" not in seqs, "QShortcuts remade with the new key")
+check("Ctrl+Shift+J" in seqs and "Ctrl+H" not in seqs, "QShortcuts remade with the new key")
 w.start_capture("save")
 send(w.keys_buttons["save"], Qt.Key.Key_Question, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, "?")
 check(M.action_keys(w.settings, "save", MAC) == ["Ctrl+?"] and M.action_keys(w.settings, "shortcuts", MAC)[0] == "Ctrl+/",
@@ -690,6 +707,46 @@ with open(bad, "rb") as f:
 d.load(bad)
 check(not d.load_failed and d.mtime, "successful reload enables saving again")
 
+def folder_test(w):
+    root = os.path.join(D, "sidebar")
+    sub = os.path.join(root, "Notes")
+    os.makedirs(sub)
+    path = os.path.join(sub, "One.txt")
+    with open(path, "w") as f:
+        f.write("one")
+    w.open_argument(root)
+    tree = w.folder_tree
+    widgets = (tree, w.folder_filter, w.folder_btn, w.folder_refresh)
+    check(w.folder_visible and M.load_settings()["last_folder"] == root, "directory argument and saved folder")
+    check(sub in w.folder_nodes and path not in w.folder_nodes, "folder starts collapsed and lazy")
+    w.expand_branch(w.folder_nodes[sub])
+    check(path in w.folder_nodes, "expanding loads children")
+    check(all(x.accessibleName() for x in widgets), "folder controls have accessible names")
+    count = len(w.docs)
+    tree.itemActivated.emit(w.folder_nodes[path], 0)
+    doc = w.doc
+    check(doc.path == path and len(w.docs) == count + 1, "tree opens a text tab")
+    w.select(w.docs[0])
+    w.select(doc)
+    check(tree.currentItem() == w.folder_nodes[path], "tree follows active tab")
+    tree.itemActivated.emit(w.folder_nodes[path], 0)
+    check(w.doc is doc and len(w.docs) == count + 1, "tree reuses tab")
+    w.folder_filter.setText("absent")
+    check(until(lambda: sub not in w.folder_nodes), "folder filter hides unmatched branches")
+    w.toggle_folder()
+    w.toggle_folder()
+    check(path in w.folder_nodes, "sidebar restores folder and reveals active file")
+    added = os.path.join(root, "new.md")
+    with open(added, "w") as f:
+        f.write("# New")
+    w.folder_refresh.click()
+    check(added in w.folder_nodes, "refresh sees a new file")
+    w.fill_recent()
+    check(any(root in a.text() for a in w.recent_menu.actions()), "recent folder")
+    w.toggle_folder()
+    w.close_doc(doc)
+
+
 def reading_test(w):
     path = os.path.join(D, "reading.md")
     with open(path, "w") as f:
@@ -752,6 +809,7 @@ from PySide6.QtPrintSupport import QPrintDialog
 cancel = patch.object(QPrintDialog, "exec", return_value=0)
 print_checks(w, D, check, until, js, cancel)
 reading_test(w)
+folder_test(w)
 
 print("\n%d failure(s)" % len(fails))
 for d in w.docs:

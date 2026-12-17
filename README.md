@@ -13,6 +13,14 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - GitHub-style rendering and heading anchors, so `[link](#some-heading)` jumps work
 - GitHub alerts on desktop and Android. Start a quote with `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` or `> [!CAUTION]` on its own line.
 - Drop Markdown files onto the desktop window to open new tabs or switch to existing ones.
+- Choose **☰ → Open Folder…** (`Ctrl+Shift+F`) or run `mdview DIR` to browse a desktop folder.
+  Expand folders with the arrow keys. Click a file or press Enter to open it or select its existing tab.
+  The tree highlights the active file. **Folders** (`Ctrl+B`) hides the sidebar or reopens the last folder.
+  Drag the divider to resize it. The width and last folder are saved, and **Recent** lists up to ten folders.
+- Filter by file or folder name, or choose **Refresh** to pick up changes on disk. The tree shows
+  `.md`, `.markdown` and `.txt` files and their folders, skipping dotfiles, hidden dot folders,
+  symbolic links and `node_modules`. Each expansion checks at most 5,000 entries including searches
+  inside subfolders. A note appears when the list may be incomplete.
 - **Print…** and **Export PDF…** use the live desktop preview, including rendered math and Mermaid diagrams.
   Both use light colours on paper, even in dark mode.
 - Choose **Export Word (.docx)…** from the desktop ☰ menu to save an editable Word copy, including
@@ -238,7 +246,7 @@ Windows, `~/Library/Application Support/mdview` on macOS), next to the theme and
 These are the defaults. To change one, open **Keyboard Shortcuts** (☰ menu, `Ctrl+?` or `F1`), click its key and
 press the new one (`Esc` cancels, `Backspace` removes the shortcut). A key already used by another action moves to
 the new one; ↺ puts a single shortcut back and **Reset All** puts them all back. Your choices are saved in
-`settings.json` (`"shortcuts": {"replace": ["Ctrl+Shift+F"]}`), using `Ctrl` for Cmd on macOS. Tab switching
+`settings.json` (`"shortcuts": {"replace": ["Ctrl+Shift+J"]}`), using `Ctrl` for Cmd on macOS. Tab switching
 (`Ctrl+Tab`, `Alt+1`...`9`), undo/redo, copy/paste and `Esc` stay fixed, and a shortcut needs `Ctrl` or `Alt` unless
 it is an F key, so it can't get in the way of typing.
 
@@ -246,6 +254,8 @@ it is an F key, so it can't get in the way of typing.
 | --- | --- |
 | `Ctrl+N` | New blank file (in a new tab) |
 | `Ctrl+O` | Open a file (in a new tab) |
+| `Ctrl+Shift+F` | Open Folder… |
+| `Ctrl+B` | Toggle folder sidebar |
 | `Ctrl+Shift+E` | Export HTML… |
 | `Ctrl+Shift+W` | Export Word (.docx)… |
 | `Ctrl+P` | Print… |
