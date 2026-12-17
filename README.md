@@ -8,6 +8,14 @@ A small Markdown-only viewer and editor for Linux, Windows, macOS and Android. O
 Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + QtWebEngine). The Android app
 (`mobile/`) is a separate, smaller app with the same look (see [Android](#android)).
 
+## Screenshots
+
+![mdview with the folder sidebar, light theme](screenshots/desktop-light.png)
+
+![Live-preview editor, dark theme](screenshots/desktop-dark-editor.png)
+
+<img src="mobile/store/01-reading.png" alt="mdview on Android" width="260">
+
 ## Features
 
 - [Open from GitHub](#open-from-github) on desktop and Android. Browse a repository and read Markdown without cloning it.
