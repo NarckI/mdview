@@ -705,11 +705,12 @@ def keyboard_checks(w):
         pump(0.18)
         win = root.get_toplevel()
         expected = set(controls(root))
-        seen = set()
-        for _ in range(len(expected) + 8):
+        seen, trail = set(), []
+        for _ in range(len(expected) + 12):
             c = win.get_focus()
-            if seen and (not c or not c.is_ancestor(root)):
-                break
+            trail.append(type(c).__name__ + "/" + name(c) if c else "None")
+            # Without a window manager GTK draws its own title bar (with a focusable close
+            # button) outside root, so skip stops outside root instead of ending the walk.
             if c and c.is_ancestor(root):
                 if c in seen:
                     break
@@ -721,7 +722,8 @@ def keyboard_checks(w):
         reached = seen | {c.get_ancestor(Gtk.ComboBox) for c in seen}
         missing = [type(c).__name__ + "/" + name(c) for c in expected - reached]
         unnamed = [type(c).__name__ for c in seen if not name(c)]
-        check(seen and not missing and not unnamed, f"{title} Tab and names, missing {missing}, unnamed {unnamed}")
+        check(seen and not missing and not unnamed, f"{title} Tab and names, missing {missing}, unnamed {unnamed}"
+              + ("" if not missing else f", focus trail {trail}"))
 
     path = os.path.join(D, "keyboard.md")
     with open(path, "w") as f:
