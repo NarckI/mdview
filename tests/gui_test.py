@@ -714,7 +714,10 @@ def keyboard_checks(w):
                 if c in seen:
                     break
                 seen.add(c)
-            press(win, Gdk.KEY_Tab)
+            # The Tab key's own focus walk; synthetic key events are dropped by toplevels
+            # without focus (CI's Xvfb has no window manager).
+            win.child_focus(Gtk.DirectionType.TAB_FORWARD)
+            pump(0.01)
         reached = seen | {c.get_ancestor(Gtk.ComboBox) for c in seen}
         missing = [type(c).__name__ + "/" + name(c) for c in expected - reached]
         unnamed = [type(c).__name__ for c in seen if not name(c)]
