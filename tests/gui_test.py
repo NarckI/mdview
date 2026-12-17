@@ -809,7 +809,7 @@ def keyboard_checks(w):
     check(w.get_focus() == w.folder_tree and name(w.folder_tree), "folder shortcut focuses tree")
     w.select_tree_row(w.folder_nodes[target])
     press(w.folder_tree, Gdk.KEY_Return)
-    check(w.doc is other, "Enter selects existing folder file")
+    check(until(lambda: w.doc is other, 1), "Enter selects existing folder file")
     w.select(previous)
     w.close_doc(other)
     w.folder_btn.clicked()
