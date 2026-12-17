@@ -254,14 +254,14 @@ export function frontMatter(text) {
   return [rows, end + 1];
 }
 
-export function renderBody(text) {
+export function renderBody(text, showFront = true) {
   const fm = frontMatter(text);
   if (!fm) return renderMd(wikilinksToAnchors(text));
   const [rows, n] = fm;
   const cells = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
   const rest = text.split("\n").slice(n).join("\n");
   // blank lines in place of the front matter keep data-line equal to the source line
-  return `<table class="front-matter" data-line="0"><tbody>${cells}</tbody></table>\n` +
+  return (showFront ? `<table class="front-matter" data-line="0"><tbody>${cells}</tbody></table>\n` : "") +
     renderMd("\n".repeat(n) + wikilinksToAnchors(rest));
 }
 
@@ -327,4 +327,16 @@ export function resolveRel(dirSegs, href) {
     }
     return { path, fragment: hash < 0 ? "" : decodeURIComponent(href.slice(hash + 1)) };
   } catch { return null; }
+}
+
+export function bookmarkAt(source, headings, line) {
+  const heading = headings.filter(h => h.line <= line && h.label).pop();
+  const label = heading?.label || source.split("\n")[line]?.trim().slice(0, 40) || `Line ${line + 1}`;
+  return { line, label };
+}
+
+export function updateBookmarks(saved, uri, line, mark) {
+  const entries = (saved[uri] || []).filter(m => m.line !== line);
+  if (mark) entries.push(mark);
+  return { ...saved, [uri]: entries.slice(-100) };
 }

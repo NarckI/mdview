@@ -86,6 +86,139 @@ d = w.doc
 check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Title A"), "renders the file")
 check(w.windowTitle() == "a.md - mdview", "window title")
 
+def keyboard_checks(w):
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QAccessible
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QWidget, QAbstractButton, QComboBox, QLineEdit, QSpinBox, QFileDialog
+
+    key = Qt.Key
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    shifted = ctrl | Qt.KeyboardModifier.ShiftModifier
+
+    def press(k, mods=Qt.KeyboardModifier.NoModifier, target=None):
+        QTest.keyClick(target or QApplication.focusWidget() or w, k, mods)
+        pump(0.025)
+
+    def name(widget):
+        return QAccessible.queryAccessibleInterface(widget).text(QAccessible.Text.Name).strip()
+
+    def traverse(root, title):
+        controls = {c for c in root.findChildren(QWidget) if c.isVisible() and c.isEnabled()
+                    and (c.focusPolicy() & Qt.FocusPolicy.TabFocus or
+                         isinstance(c, (QAbstractButton, QComboBox, QLineEdit, QSpinBox)))
+                    and not (isinstance(c, QLineEdit) and isinstance(c.parent(), (QComboBox, QSpinBox)))}
+        seen = set()
+        for _ in range(len(controls) + 5):
+            c = QApplication.focusWidget()
+            if c in seen or not c or not root.isAncestorOf(c):
+                break
+            seen.add(c)
+            QTest.keyClick(c, key.Key_Tab)
+        missing = [type(c).__name__ + "/" + name(c) for c in controls - seen]
+        unnamed = [type(c).__name__ for c in seen if not name(c)]
+        check(seen and not missing and not unnamed, f"{title} Tab and names, missing {missing}, unnamed {unnamed}")
+
+    def activate():
+        w.activateWindow()
+        pump(0.08)
+
+    activate()
+    w.set_setting("editor_size", 12)  # enable custom font controls
+    w.set_action_keys("save", ["Ctrl+Alt+S"])  # enable a reset button
+    for k, mods, attr in [(key.Key_Comma, ctrl, "prefs"), (key.Key_F1, Qt.KeyboardModifier.NoModifier, "keys_win")]:
+        press(k, mods)
+        dlg = getattr(w, attr, None)
+        check(dlg and dlg.isVisible(), attr + " opened by shortcut")
+        if dlg:
+            traverse(dlg, attr)
+            press(key.Key_Escape)
+            check(until(lambda: getattr(w, attr) is None, 1), attr + " Escape")
+        activate()
+    w.set_setting("editor_size", 0)
+    w.set_action_keys("save", ["Ctrl+S"])
+    press(key.Key_O, shifted)
+    check(w.outline.hasFocus() and name(w.outline), "outline keyboard focus and name")
+    press(key.Key_Tab)
+    check(not w.outline.hasFocus(), "Tab leaves outline")
+    press(key.Key_O, shifted)
+    check(not w.outline.isVisible(), "outline shortcut closes")
+    for k in [key.Key_F, key.Key_H]:
+        press(k, ctrl)
+        check(w.find_entry.hasFocus(), "find shortcut focuses input")
+        traverse(w.findbar, "find/replace")
+        press(key.Key_F, ctrl)
+        press(key.Key_Tab)
+        press(key.Key_Escape)
+        check(not w.findbar.isVisible(), "Escape closes find")
+    press(key.Key_E, ctrl)
+    press(key.Key_D, shifted)
+
+    def menu(label):
+        activate()
+        press(key.Key_F10)
+        for _ in w.menu.actions():
+            active = w.menu.activeAction()
+            if active and active.text().startswith(label):
+                break
+            press(key.Key_Down, target=w.menu)
+        check(w.menu.isVisible() and active and active.text().startswith(label), "keyboard menu " + label)
+
+    for label, sub in [("Recent", w.recent_menu), ("Bookmarks", w.bookmark_menu)]:
+        menu(label)
+        press(key.Key_Right, target=w.menu)
+        visited = set()
+        for _ in sub.actions():
+            if sub.activeAction():
+                visited.add(sub.activeAction().text())
+            press(key.Key_Down, target=sub)
+        check(sub.isVisible() and len(visited) == len(sub.actions()) and all(visited), label + " arrow traversal and names")
+        press(key.Key_Escape, target=sub)
+        press(key.Key_Escape, target=w.menu)
+        check(not sub.isVisible() and not w.menu.isVisible(), label + " Escape")
+    menu("About")
+    press(key.Key_Return, target=w.menu)
+    traverse(w.about_box, "about")
+    press(key.Key_Escape)
+    check(not QApplication.activeModalWidget(), "about Escape")
+    activate()
+    press(key.Key_D, shifted)
+    w.on_release({"version": "99.0.0", "notes": "", "page": "", "download": None})
+    pump(0.1)
+    # Reach the update button from the toolbar, then cancel the modal with Escape.
+    w.new_btn.setFocus()
+    for _ in range(12):
+        if w.update_btn.hasFocus():
+            break
+        press(key.Key_Tab)
+    check(w.update_btn.hasFocus() and name(w.update_btn), "Tab reaches update")
+
+    def modal(k, mods, title):
+        seen = []
+        def cancel():
+            dlg = QApplication.activeModalWidget()
+            if dlg:
+                seen.append(dlg.windowTitle())
+                if not isinstance(dlg, QFileDialog):
+                    traverse(dlg, title)
+                QTest.keyClick(dlg, key.Key_Escape)
+                if dlg.isVisible():
+                    dlg.reject()
+                    seen.clear()
+        QTimer.singleShot(160, cancel)
+        press(k, mods)
+        check(seen and title in seen[0] and not QApplication.activeModalWidget(), title + " keyboard open and Escape")
+        activate()
+    if w.update_btn.hasFocus():
+        modal(key.Key_Space, Qt.KeyboardModifier.NoModifier, "Update")
+    w.update_act.setVisible(False)
+    w.release = None
+    for k, title in [(key.Key_E, "HTML"), (key.Key_W, "Word"), (key.Key_P, "PDF")]:
+        modal(k, shifted, title)
+
+
+keyboard_checks(w)
+
 # ---- editor, colouring, live preview ----
 w.edit_btn.setChecked(True)
 check(d.editing() and d.text().startswith("# Title A"), "edit shows the text")
@@ -284,7 +417,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 12 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+check(len([x for x in w.menu.actions() if not x.isSeparator()]) == 13 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -357,8 +490,7 @@ send(w.keys_buttons["quit"], Qt.Key.Key_Backspace)
 check(w.settings["shortcuts"].get("quit") == [] and w.keys_buttons["quit"].text() == "None", "Backspace removes a shortcut")
 w.start_capture("shortcuts")
 send(w.keys_buttons["shortcuts"], Qt.Key.Key_F2)
-mk = [a for a in w.menu.actions() if a.text() == "Keyboard Shortcuts"][0]
-check(mk.shortcut().toString() == "F2", "menu shows the new key")
+check(w.menu_keys["shortcuts"].text() == "Keyboard Shortcuts\tF2", "menu shows the new key")
 w.start_capture("edit")
 send(w.keys_buttons["edit"], Qt.Key.Key_E, Qt.KeyboardModifier.AltModifier, "e")
 check(w.edit_btn.toolTip().endswith("(%s)" % M.key_label("Alt+E", MAC)), "tooltip shows the new key (" + w.edit_btn.toolTip() + ")")
@@ -562,6 +694,8 @@ def reading_test(w):
     path = os.path.join(D, "reading.md")
     with open(path, "w") as f:
         f.write("# Start\n\n" + "before\n\n" * 80 + "## Middle\n\n" + "after\n\n" * 80)
+    from reading_checks import front_checks
+    front_checks(w, D, check, until, js)
     w.toggle_outline()
     d = w.open_path(path)
     w.set_editing(True)
@@ -570,6 +704,15 @@ def reading_test(w):
     w.outline.itemClicked.emit(w.outline.item(1))
     check(until(lambda: (js(d, "return scrollY") or 0) > 500 and w.section == 1), "outline click jumps and selects section")
     check(d.editor.textCursor().blockNumber() == 162, "outline moves editor caret")
+    w.actions["bookmark"]()
+    check(M.ReadingHistory().bookmarks[path] == {162: "Middle"}, "bookmark saved to disk")
+    w.jump_heading(0)
+    check(until(lambda: (js(d, "return scrollY") or 0) < 100), "returned to start")
+    w.fill_bookmarks()
+    w.bookmark_menu.actions()[1].trigger()
+    check(until(lambda: w.caret_line(d) == 162 and (js(d, "return scrollY") or 0) > 500), "bookmark jumps")
+    w.actions["bookmark"]()
+    check(not M.ReadingHistory().bookmarks.get(path), "bookmark removed")
     w.fill_recent()
     check(w.recent_menu.actions()[0].text() == path, "recent menu newest first")
     w.recent_menu.actions()[-1].trigger()

@@ -3,6 +3,7 @@
 import base64
 import bisect
 import codecs
+import functools
 import hashlib
 import html as htmlmod
 import io
@@ -23,6 +24,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
+from typing import NamedTuple
 
 import markdown
 
@@ -1143,12 +1145,13 @@ def lib_js(name):
     return js
 
 
-def render_body(text, front=True):
+def render_body(text, front=True, show_front=True, notes=None):
     """HTML of a document. front: the text starts the document, so it may open with front matter."""
     fm = front_matter(text) if front else None
     if fm:
         rest = text.split("\n", fm[1])
-        return front_table(fm[0]) + render_body(rest[fm[1]] if len(rest) > fm[1] else "", False)
+        body = render_body(rest[fm[1]] if len(rest) > fm[1] else "", False, notes=notes)
+        return (front_table(fm[0]) if show_front else "") + body
     text = wikilinks_to_anchors(text)
     text, maths = math_extract(text)
     exts = ["fenced_code", "tables", "sane_lists", "footnotes", gfm_extension()]
@@ -1157,8 +1160,21 @@ def render_body(text, front=True):
         exts.append("codehilite")
     except ImportError:
         pass
-    body = markdown.markdown(text, extensions=exts,
-                             extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
+    if notes:
+        from markdown.extensions.footnotes import FootnoteExtension
+        extension = FootnoteExtension()
+        exts[exts.index("footnotes")] = extension
+    md = markdown.Markdown(extensions=exts,
+                           extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
+    if notes:
+        # Use the native inline processor for escaping, numbering and duplicate IDs.
+        extension.footnotes.update(dict.fromkeys(notes.labels, ""))
+        for label, count in notes.previous.items():
+            for _ in range(count):
+                extension.makeFootnoteRefId(label, found=True)
+        if not notes.tail:
+            md.treeprocessors.deregister("footnote")
+    body = md.convert(text)
     return task_boxes(add_heading_ids(math_restore(body, maths)))
 
 
@@ -1189,11 +1205,11 @@ def page_head(title, attr):
     return nonce, document_head(title, attr, csp)
 
 
-def export_html(text, title="Markdown", theme="auto", width="normal"):
+def export_html(text, title="Markdown", theme="auto", width="normal", show_front=True):
     """Standalone, script-free page. Keep raw document HTML subject to a restrictive CSP."""
     csp = "script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-src 'none'"
     head = document_head(title, page_attrs(theme, width), csp)
-    return f"{head}<body><article>{render_body(text)}</article></body></html>"
+    return f"{head}<body><article>{render_body(text, show_front=show_front)}</article></body></html>"
 
 
 # ---- Word export ----
@@ -1583,9 +1599,9 @@ class WordDocument:
         return buf.getvalue()
 
 
-def export_docx(text, title, base_dir):
+def export_docx(text, title, base_dir, show_front=True):
     parser = WordHTML()
-    parser.feed(render_body(text))
+    parser.feed(render_body(text, show_front=show_front))
     parser.close()
     return WordDocument(base_dir).package(parser.root, title)
 
@@ -1597,7 +1613,7 @@ def document_head(title, attr, csp):
 
 
 def render(text, title="Markdown", theme="auto", width="normal", doc=None):
-    body = render_body(text)
+    body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
     nonce, head = page_head(title, page_attrs(theme, width))
     return (f"{head}<body><article>{body}</article>"
             f"<script nonce='{nonce}'>{JS}{tag_call(text, body, doc)}</script></body></html>")
@@ -1686,16 +1702,15 @@ def large_update_plan(old, old_refs, text, size=None):
     == text), starts their first lines, total the line count, refs the new link definitions, and
     ops [(at, delete, [indexes into final])] the page edits, in old chunk positions, last first.
     Besides the chunks the edit touched, only the chunks that use a link label whose definition
-    changed are rendered again (every chunk carries the definitions, see doc_refs)."""
+    changed or whose footnote dependencies changed are rendered again."""
     p, q, mid = chunk_diff(old, text, size)
     dele = len(old) - p - q
-    refs, redo = old_refs, []
+    refs, changed = old_refs, set()
     if doc_refs("\n".join(old[p:len(old) - q])) != doc_refs("\n".join(mid)):
         refs = doc_refs(text)
         a, b = ref_map(old_refs), ref_map(refs)
         changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
-        redo = [k for k in ref_users(old, changed) if k < p or k >= len(old) - q]
-    if not dele and not mid and not redo:
+    if not dele and not mid and not changed:
         return None
     final = old[:p] + mid + old[len(old) - q:]
     starts, line = [], 0
@@ -1703,6 +1718,17 @@ def large_update_plan(old, old_refs, text, size=None):
         starts.append(line)
         line += chunk.count("\n") + 1
     shift = len(mid) - dele
+    before, after = note_plan(old), note_plan(final)
+    # Reference links inside a definition now live in the final chunk.
+    users = set(ref_users([item.source for item in before], changed))
+    if before and ref_users([before[-1].tail], changed):
+        users.add(len(old) - 1)
+    redo = []
+    for k in range(len(old)):
+        if k < p or k >= p + dele:
+            j = k if k < p else k + shift
+            if k in users or before[k].dependencies != after[j].dependencies or (k == 0) != (j == 0):
+                redo.append(k)
     ops = [(k, 1, [k if k < p else k + shift]) for k in redo]
     if dele or mid:
         ops.append((p, dele, list(range(p, p + len(mid)))))
@@ -1777,10 +1803,14 @@ def _prune_render_cache():
             pass
 
 
-def render_chunk(chunk, refs, line):
+def render_chunk(chunk, refs, line, show_front=True, notes=None):
     """[html, block tree, first line] for one chunk of a large file (called in worker threads).
     Results are cached in memory and on disk, so a large file opens quickly the second time."""
-    key = _render_key(chunk, refs + ("\0front" if line == 0 else ""))
+    if notes:
+        refs_key = refs + "\0notes" + json.dumps(notes.dependencies)
+    else:
+        refs_key = refs
+    key = _render_key(chunk, refs_key + ("\0hidden" if not show_front else "") + ("\0front" if line == 0 else ""))
     hit = _render_mem.get(key)
     path = os.path.join(RENDER_CACHE_DIR, key)
     if hit is None:
@@ -1792,11 +1822,14 @@ def render_chunk(chunk, refs, line):
             hit = None
     if hit is None:
         try:
-            body = render_body(chunk + "\n\n" + refs if refs else chunk, line == 0)
+            source = chunk
+            if notes and notes.tail:
+                source += "\n\n" + notes.tail
+            body = render_body(source + "\n\n" + refs if refs else source, line == 0, show_front, notes)
         except Exception as e:   # keep going rather than leave the page half empty
             log_error("Render chunk: " + type(e).__name__)
-            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0)[0], line]
-        hit = [body, scan_tree(chunk, line == 0)[0]]
+            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0, show_front)[0], line]
+        hit = [body, scan_tree(chunk, line == 0, show_front)[0]]
         try:
             os.makedirs(RENDER_CACHE_DIR, exist_ok=True)
             tmp = "%s.%d.tmp" % (path, threading.get_ident())
@@ -1818,13 +1851,104 @@ def render_chunk(chunk, refs, line):
     return [hit[0], hit[1], line]
 
 
+NOTE_DEF = re.compile(r"^ {0,3}\[\^([^\]]+)\]:")
+NOTE_MARK = re.compile(r"\[\^([^\]\n]+)\]")
+
+
+@functools.lru_cache(maxsize=64)
+def scan_notes(chunk, first):
+    """Chunks break outside fences and indented continuations. Keep source line offsets."""
+    if "[^" not in chunk:
+        return chunk, [], []
+    fm = front_matter(chunk) if first else None
+    lines = chunk.split("\n")
+    defs, marks, fence = [], [], None
+    i = fm[1] if fm else 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if fence:
+            if line.rstrip(" ") == fence:
+                fence = None
+            continue
+        m = FENCE_RE.match(line)
+        if m:
+            fence = m.group(1)
+            continue
+        m = NOTE_DEF.match(line)
+        if m:
+            start = i - 1
+            while i < len(lines):
+                if NOTE_DEF.match(lines[i]):
+                    break
+                if not lines[i].strip():
+                    j = i + 1
+                    while j < len(lines) and not lines[j].strip():
+                        j += 1
+                    if j == len(lines) or not lines[j].expandtabs(4).startswith("    "):
+                        break
+                    i = j
+                i += 1
+            defs.append((m[1], "\n".join(lines[start:i])))
+            lines[start:i] = [""] * (i - start)
+        elif "[^" in line and not line.expandtabs(4).startswith("    "):
+            line = re.sub(r"(`+).*?\1", "", line)
+            marks.extend(NOTE_MARK.findall(line.replace(r"\[", "")))
+    return "\n".join(lines) if defs else chunk, defs, marks
+
+
+class ChunkNotes(NamedTuple):
+    source: str
+    labels: tuple
+    previous: dict
+    tail: str
+    dependencies: tuple
+
+
+def note_plan(chunks):
+    """Per chunk: cleaned text, output dependencies, and Markdown parser state.
+    A new definition affects existing numbers only when inserted before them.
+    An extra use shifts subsequent fnref IDs for that label and its backlinks."""
+    scans = [scan_notes(c, k == 0) for k, c in enumerate(chunks)]
+    definitions = {label: raw for _, defs, _ in scans for label, raw in defs}
+    numbers = {label: i for i, label in enumerate(definitions, 1)}
+    labels = tuple(definitions)
+    counts, plan = {}, []
+    for k, (source, _, marks) in enumerate(scans):
+        last = k == len(scans) - 1
+        previous = counts.copy() if last else {}
+        for label in marks:
+            if label in numbers:
+                previous.setdefault(label, counts.get(label, 0))
+                counts[label] = counts.get(label, 0) + 1
+        tail = "\n\n".join(definitions.values()) if last else ""
+        deps = [(label, numbers[label], n) for label, n in previous.items()]
+        plan.append(ChunkNotes(source, labels, previous, tail, (deps, tail)))
+    return plan
+
+
+def chunk_renderer(chunks, refs, show_front):
+    plan = note_plan(chunks)
+
+    def item(k, line):
+        notes = plan[k]
+        return render_chunk(notes.source, refs, line, show_front or line != 0,
+                            notes if notes.previous or notes.tail else None)
+    return item
+
+
 def split_chunks(text, size=None):
     """Cut a big document into ~size-character pieces at blank lines between top-level blocks
     (never inside a fenced code block or a list/quote). "\n".join(pieces) == text."""
     size = size or CHUNK_CHARS
     lines = text.split("\n")
+    fm = front_matter(text)
     chunks, cur, n, fence = [], [], 0, None
     for i, ln in enumerate(lines):
+        if fm and i < fm[1]:
+            cur.append(ln)
+            n += len(ln) + 1
+            continue
         m = FENCE_RE.match(ln)
         if m:
             if fence is None:
@@ -1911,6 +2035,7 @@ DEFAULT_SETTINGS = {
     "editor_size": 0,         # point size at 100% zoom; 0 = the system size
     "wrap": True,             # wrap long lines in the editor
     "open_in_edit": False,    # open files with the editor shown
+    "show_front": True,
     "restore_tabs": False,
     "outline": False,
     "scroll_sync": True,      # keep editor and preview scrolled to the same place
@@ -2107,12 +2232,14 @@ SHORTCUTS = [
         (None, "Esc", "Esc", "Close the find bar"),
     ]),
     ("View", [
+        ("bookmark", ["Ctrl+Shift+D"], None, "Toggle bookmark"),
         ("theme", ["Ctrl+D"], None, "Cycle theme (Auto, Light, Dark)"),
         ("zoom_in", ["Ctrl+=", "Ctrl++"], None, "Zoom in (also Ctrl+scroll)"),
         ("zoom_out", ["Ctrl+-"], None, "Zoom out"),
         ("zoom_reset", ["Ctrl+0"], None, "Reset zoom to 100%"),
     ]),
     ("Help", [
+        ("menu", ["F10"], None, "Open menu"),
         ("preferences", ["Ctrl+,"], None, "Preferences"),
         ("shortcuts", ["Ctrl+?", "Ctrl+/", "F1"], None, "Keyboard shortcuts"),
     ]),
@@ -2569,7 +2696,7 @@ def _scan(lines, base, top, item=False):
     return out
 
 
-def scan_tree(text, front=True):
+def scan_tree(text, front=True, show_front=True):
     """(blocks, total_lines): the document's blocks as nested [line, kind, kids, key] nodes with
     0-based source lines (kids: the blocks inside a quote or list item, or 0). The preview pairs
     them with the rendered elements (see mdAlign); a block it cannot pair is skipped rather than
@@ -2578,12 +2705,12 @@ def scan_tree(text, front=True):
     fm = front_matter(text) if front else None
     if fm:   # one table, then the rest of the document scanned as usual
         rest = _scan(lines[fm[1]:], fm[1], True)
-        return [[0, "table", 0, ""]] + rest, len(lines)
+        return ([[0, "table", 0, ""]] if show_front else []) + rest, len(lines)
     return _scan(lines, 0, True), len(lines)
 
 
 def tag_call(text, body=None, doc=None):
-    tree, total = scan_tree(text)
+    tree, total = scan_tree(text, show_front=doc is None or doc.win.settings["show_front"])
     if doc is not None:
         doc.set_headings(heading_rows(body, tree))
     return "mdTag(%s,%d);" % (json.dumps(tree, separators=(",", ":")), total)
@@ -3073,7 +3200,7 @@ def write_docx_export(win, doc, dest):
             return win.message("Choose a different name to avoid overwriting the source file.")
         text = doc.text() if doc.ready else doc.text_cache
         base = os.path.dirname(doc.path) if doc.path else start_dir()
-        write_atomic(dest, export_docx(text, doc.title(), base))
+        write_atomic(dest, export_docx(text, doc.title(), base, win.settings["show_front"]))
     except Exception as exc:
         win.message(f"Could not export Word document: {exc}")
 
@@ -3089,7 +3216,7 @@ def write_export(win, doc, dest):
         if doc.path and os.path.realpath(dest) == os.path.realpath(doc.path):
             return win.message("Choose a different name to avoid overwriting the source file.")
         text = doc.text() if doc.ready else doc.text_cache
-        write_doc(dest, export_html(text, doc.title(), win.theme, win.settings["preview_width"]), DEFAULT_FMT)
+        write_doc(dest, export_html(text, doc.title(), win.theme, win.settings["preview_width"], win.settings["show_front"]), DEFAULT_FMT)
     except Exception as exc:
         win.message(f"Could not export HTML: {exc}")
 
@@ -4089,6 +4216,15 @@ class ReadingHistory:
         self.recent = self.existing(data.get("recent"))[:10]
         self.tabs = self.existing(data.get("tabs"))
         self.active = data.get("active") if data.get("active") in self.tabs else None
+        self.bookmarks = {}
+        saved = data.get("bookmarks")
+        if isinstance(saved, dict):
+            for path, entries in saved.items():
+                if os.path.isabs(path) and isinstance(entries, list):
+                    marks = {m[0]: m[1] for m in entries[:100] if isinstance(m, list) and len(m) == 2
+                             and type(m[0]) is int and 0 <= m[0] < 2**31 and isinstance(m[1], str)}
+                    if marks:
+                        self.bookmarks[path] = marks
         self.positions = {}
         positions = data.get("positions")
         if isinstance(positions, dict):
@@ -4110,6 +4246,16 @@ class ReadingHistory:
             self.positions[path] = pos
         return pos
 
+    def toggle(self, path, line, label):
+        marks = self.bookmarks.setdefault(path, {})
+        if line in marks:
+            del marks[line]
+        else:
+            if len(marks) >= 100:
+                del marks[next(iter(marks))]
+            marks[line] = label
+        self.save()
+
     def remember(self, path, line, ratio):
         self.positions.pop(path, None)
         self.positions[path] = [line, ratio]
@@ -4117,7 +4263,8 @@ class ReadingHistory:
             del self.positions[next(iter(self.positions))]
 
     def save(self):
-        data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active)
+        data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active,
+                    bookmarks={p: list(m.items()) for p, m in self.bookmarks.items()})
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             write_doc(self.path, json.dumps(data), DEFAULT_FMT)
@@ -4225,7 +4372,7 @@ class ReadingDoc:
                            for level, title, slug, line in rows])
 
     def live_html(self, text):
-        body = render_body(text)
+        body = render_body(text, show_front=self.win.settings["show_front"])
         tag = tag_call(text, body, self)
         self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
                 % (json.dumps(body), tag))
@@ -4275,6 +4422,14 @@ class PrintJob:
         if error:
             action = "export PDF" if self.dest else "print"
             self.win.message(f"Could not {action}: {error}")
+
+
+def bookmark_label(text, headings, line):
+    for _, title, _, start in reversed(headings):
+        if start <= line and title:
+            return title
+    lines = text.split("\n")
+    return (lines[line].strip()[:40] if line < len(lines) else "") or f"Line {line + 1}"
 
 
 class ReadingWindow:
@@ -4346,6 +4501,56 @@ class ReadingWindow:
     def flush_history(self):
         self.history_pending = False
         self.history_store.save()
+
+    def refresh_front(self):
+        for d in self.docs:
+            text = d.text() if d.ready else d.text_cache
+            if not d.load_failed and front_matter(text):
+                if d.large:
+                    if d.reading_ready:
+                        d.pending_place = [d.reading_line, 0]
+                    d.start_render(text)
+                else:
+                    d.live_html(text)
+
+    def toggle_bookmark(self):
+        d = self.doc
+        if not d or not d.path or d.load_failed:
+            return self.message("Save or open a file before bookmarking.")
+        text = d.text() if d.ready else d.text_cache
+        if self.editing():
+            line = self.caret_line(d)
+        else:
+            line = int(d.reading_line + 0.03)
+            fm = front_matter(text) if not self.settings["show_front"] else None
+            if fm and line < fm[1]:
+                line = fm[1]
+        line = max(0, min(line, text.count("\n")))
+        headings = d.headings
+        if self.editing() and d.preview_busy() and not d.large:
+            headings = document_headings(text)
+        self.history_store.toggle(d.path, line, bookmark_label(text, headings, line))
+
+    def bookmark_items(self):
+        d = self.doc
+        if not d or not d.path or d.load_failed:
+            return
+        yield with_key("Toggle bookmark", self.settings, "bookmark", sys.platform == "darwin"), self.toggle_bookmark
+        for line, label in sorted(self.history_store.bookmarks.get(d.path, {}).items()):
+            title = label if len(label) <= 80 else label[:79] + "…"
+            yield f"{line + 1} · {title}", lambda *, line=line: self.jump_bookmark(line)
+        yield "Remove all for this file", self.clear_bookmarks
+
+    def clear_bookmarks(self):
+        self.history_store.bookmarks.pop(self.doc.path, None)
+        self.history_store.save()
+
+    def jump_bookmark(self, line):
+        d = self.doc
+        line = min(line, (d.text() if d.ready else d.text_cache).count("\n"))
+        d.lock, d.lock_until = "jump", time.monotonic() + 0.4
+        self.jump_editor(d, line)
+        d.js("mdScroll(%d,0)" % line)
 
     def clear_recent(self):
         self.history_store.recent = []
@@ -4894,12 +5099,15 @@ def run(argv):
                                 Gio.File.new_for_path(self.path).get_uri())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
+            show_front = self.win.settings["show_front"]
+
             def work():
+                render_item = chunk_renderer(chunks, refs, show_front)
                 line = 0
                 for i, chunk in enumerate(chunks, 1):
                     if gen != self.render_gen:
                         return
-                    item = render_chunk(chunk, refs, line)
+                    item = render_item(i - 1, line)
                     GLib.idle_add(self.on_chunk, gen, chunk, item, i, len(chunks), total)
                     line += chunk.count("\n") + 1
             threading.Thread(target=work, daemon=True).start()
@@ -4928,14 +5136,17 @@ def run(argv):
             if sum(len(o[2]) for o in ops) > 2:
                 self.js("mdStatus('Updating preview...')")
 
+            show_front = self.win.settings["show_front"]
+
             def work():
+                render_item = chunk_renderer(final, refs, show_front)
                 done = []
                 for at, dele, idx in ops:
                     items = []
                     for k in idx:
                         if gen != self.render_gen:
                             return
-                        items.append(render_chunk(final[k], refs, starts[k]))
+                        items.append(render_item(k, starts[k]))
                     done.append([at, dele, items])
                 GLib.idle_add(self.apply_large, gen, done, starts, total, final, refs)
             threading.Thread(target=work, daemon=True).start()
@@ -5160,7 +5371,8 @@ def run(argv):
             for accel, redo in (("<Control>z", False), ("<Control>y", True), ("<Control><Shift>z", True)):
                 k, mod = Gtk.accelerator_parse(accel)
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
-            self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+            self.actions = {"menu": self.open_menu, "new": self.new_blank, "open": self.open_dialog,
+                            "export": self.export_dialog, "bookmark": self.toggle_bookmark,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "outline": self.toggle_outline,
@@ -5191,6 +5403,10 @@ def run(argv):
             self.connect("destroy", Gtk.main_quit)
 
         # ---------- menu: preferences, shortcuts, about ----------
+        def open_menu(self):
+            self.menu.get_attach_widget().set_active(True)
+            self.menu.select_first(True)
+
         def build_menu(self):
             btn = Gtk.MenuButton()
             btn.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
@@ -5201,6 +5417,11 @@ def run(argv):
             self.recent_menu = Gtk.Menu()
             recent.set_submenu(self.recent_menu)
             menu.append(recent)
+            bookmarks = Gtk.MenuItem(label="Bookmarks")
+            self.bookmark_menu = Gtk.Menu()
+            bookmarks.set_submenu(self.bookmark_menu)
+            menu.append(bookmarks)
+            menu.connect("show", lambda *_: self.fill_bookmarks())
             menu.connect("show", lambda *_: self.fill_recent())
             self.menu_keys = {}   # action id -> menu item showing its key (set by apply_shortcuts)
             for label, aid, fn in (("Outline", "outline", self.toggle_outline),
@@ -5260,6 +5481,8 @@ def run(argv):
             if key == "outline":
                 self.show_outline(value)
                 self.refresh_outline()
+            elif key == "show_front":
+                self.refresh_front()
             elif key == "preview_width":
                 for d in self.docs:
                     d.view.run_javascript(width_js(value), None, None, None)
@@ -5295,6 +5518,15 @@ def run(argv):
 
             def line(label, widget):
                 if label:
+                    widget.get_accessible().set_name(label)
+                    if isinstance(widget, Gtk.ComboBox):
+                        # GTK puts keyboard focus on an internal toggle button.
+                        def name_toggle(child):
+                            if isinstance(child, Gtk.ToggleButton):
+                                child.get_accessible().set_name(label)
+                            elif isinstance(child, Gtk.Container):
+                                child.forall(name_toggle)
+                        widget.forall(name_toggle)
                     grid.attach(Gtk.Label(label=label, xalign=0, margin_start=12), 0, row[0], 1, 1)
                     widget.set_hexpand(True)
                     grid.attach(widget, 1, row[0], 1, 1)
@@ -5356,6 +5588,7 @@ def run(argv):
             line(None, check("Open files in edit mode", "open_in_edit",
                              "Show the editor next to the preview whenever a file is opened"))
             line(None, check("Sync scrolling between editor and preview", "scroll_sync"))
+            line(None, check("Show front matter", "show_front"))
             line(None, check("Restore tabs on startup without files", "restore_tabs"))
 
             section("Updates")
@@ -5403,6 +5636,7 @@ def run(argv):
             self.keys_grid = Gtk.Grid(row_spacing=6, column_spacing=18, border_width=20)
             sw = Gtk.ScrolledWindow()
             sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sw.set_can_focus(False)  # Tab follows the buttons inside the scrolling area
             sw.add(self.keys_grid)
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             box.pack_start(sw, True, True, 0)
@@ -5452,6 +5686,7 @@ def run(argv):
                         k.connect("clicked", lambda b, aid=aid: self.start_capture(aid))
                         self.keys_buttons[aid] = k
                         undo = Gtk.Button.new_from_icon_name("edit-undo-symbolic", Gtk.IconSize.MENU)
+                        undo.get_accessible().set_name("Reset " + what)
                         undo.set_relief(Gtk.ReliefStyle.NONE)
                         undo.set_tooltip_text("Back to the default (%s)" % keys_text(default_keys(aid)))
                         undo.set_sensitive(custom)
@@ -5718,6 +5953,18 @@ def run(argv):
             self.save_session()
             return False
 
+        def caret_line(self, d):
+            return d.buffer.get_iter_at_mark(d.buffer.get_insert()).get_line()
+
+        def fill_bookmarks(self):
+            for child in self.bookmark_menu.get_children():
+                child.destroy()
+            for label, callback in self.bookmark_items():
+                item = Gtk.MenuItem(label=label)
+                item.connect("activate", lambda _, fn=callback: fn())
+                self.bookmark_menu.append(item)
+            self.bookmark_menu.show_all()
+
         def fill_recent(self):
             menu = self.recent_menu
             for item in menu.get_children():
@@ -5733,6 +5980,8 @@ def run(argv):
 
         def toggle_outline(self):
             self.outline_btn.set_active(not self.outline_btn.get_active())
+            if self.settings["outline"]:
+                self.outline.grab_focus()
 
         def show_outline(self, value):
             self.outline_btn.set_active(value)
@@ -5992,6 +6241,9 @@ def run(argv):
                 back = key == Gdk.KEY_ISO_Left_Tab or bool(state & SHIFT)
                 self.mru_step(-1 if back else 1)
                 return True
+            if key == Gdk.KEY_Escape and self.findbar.get_visible() and not self.switching:
+                self.close_find()
+                return True
             if self.switching and key == Gdk.KEY_Escape:
                 self.mru_cancel()
                 return True
@@ -6058,6 +6310,7 @@ def run(argv):
 
             row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             self.find_entry = Gtk.SearchEntry()
+            self.find_entry.get_accessible().set_name("Find")
             self.find_entry.set_placeholder_text("Find")
             self.find_entry.set_width_chars(30)
             self.find_entry.connect("search-changed", lambda *a: self.on_find_changed())
@@ -6092,6 +6345,7 @@ def run(argv):
 
             self.replace_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             self.replace_entry = Gtk.Entry()
+            self.replace_entry.get_accessible().set_name("Replace with")
             self.replace_entry.set_placeholder_text("Replace with")
             self.replace_entry.set_width_chars(30)
             self.replace_entry.connect("activate", lambda *a: self.replace_current())
@@ -7333,12 +7587,15 @@ def run_qt(argv):
             self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
+            show_front = self.win.settings["show_front"]
+
             def work():
+                render_item = chunk_renderer(chunks, refs, show_front)
                 line = 0
                 for i, chunk in enumerate(chunks, 1):
                     if gen != self.render_gen:
                         return
-                    item = render_chunk(chunk, refs, line)
+                    item = render_item(i - 1, line)
                     RELAY.call.emit(lambda a=(gen, chunk, item, i, len(chunks), total): self.on_chunk(*a))
                     line += chunk.count("\n") + 1
             threading.Thread(target=work, daemon=True).start()
@@ -7365,14 +7622,17 @@ def run_qt(argv):
             if sum(len(o[2]) for o in ops) > 2:
                 self.js("mdStatus('Updating preview...')")
 
+            show_front = self.win.settings["show_front"]
+
             def work():
+                render_item = chunk_renderer(final, refs, show_front)
                 done = []
                 for at, dele, idx in ops:
                     items = []
                     for k in idx:
                         if gen != self.render_gen:
                             return
-                        items.append(render_chunk(final[k], refs, starts[k]))
+                        items.append(render_item(k, starts[k]))
                     done.append([at, dele, items])
                 RELAY.call.emit(lambda: self.apply_large(gen, done, starts, total, final, refs))
             threading.Thread(target=work, daemon=True).start()
@@ -7528,7 +7788,7 @@ def run_qt(argv):
             def button(label, tip, fn, checkable=False):
                 b = QPushButton(label)
                 b.setToolTip(tip)
-                b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                 b.setCheckable(checkable)
                 (b.toggled if checkable else b.clicked).connect(fn)
                 return b
@@ -7585,6 +7845,7 @@ def run_qt(argv):
             box.setSpacing(0)
             row = QHBoxLayout()
             self.outline = QListWidget()
+            self.outline.setTabKeyNavigation(False)
             self.outline.setAccessibleName("Outline")
             self.outline.setFixedWidth(210)
             self.outline.itemClicked.connect(lambda item: self.jump_heading(self.outline.row(item)))
@@ -7595,6 +7856,7 @@ def run_qt(argv):
             box.addLayout(row, 1)
             box.addWidget(self.build_findbar())
             self.setCentralWidget(central)
+            self.setTabOrder(self.outline, self.menu_button)
             self.switcher = QLabel(central)
             self.switcher.setTextFormat(Qt.TextFormat.RichText)
             self.switcher.setStyleSheet("QLabel { background: rgba(32,34,38,0.95); color: #ffffff;"
@@ -7607,7 +7869,8 @@ def run_qt(argv):
                     sc.setContext(Qt.ShortcutContext.WindowShortcut)
                     sc.activated.connect(fn)
 
-            self.actions = {"new": self.new_blank, "open": self.open_dialog, "export": self.export_dialog,
+            self.actions = {"menu": self.open_menu, "new": self.new_blank, "open": self.open_dialog,
+                            "export": self.export_dialog, "bookmark": self.toggle_bookmark,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "outline": self.toggle_outline,
@@ -7793,6 +8056,14 @@ def run_qt(argv):
         def ordered_docs(self):
             return [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
 
+        def caret_line(self, d):
+            return d.editor.textCursor().blockNumber()
+
+        def fill_bookmarks(self):
+            self.bookmark_menu.clear()
+            for label, callback in self.bookmark_items():
+                self.bookmark_menu.addAction(label.replace("&", "&&")).triggered.connect(callback)
+
         def fill_recent(self):
             menu = self.recent_menu
             menu.clear()
@@ -7802,6 +8073,8 @@ def run_qt(argv):
 
         def toggle_outline(self):
             self.set_setting("outline", not self.settings["outline"])
+            if self.settings["outline"]:
+                self.outline.setFocus()
 
         def show_outline(self, value):
             self.outline_btn.blockSignals(True)
@@ -7973,9 +8246,16 @@ def run_qt(argv):
             box.exec()
 
         # ---------- menu: preferences, shortcuts, about ----------
+        def open_menu(self):
+            btn = self.menu_button
+            self.menu.popup(btn.mapToGlobal(btn.rect().bottomLeft()))
+            self.menu.setActiveAction(self.menu.actions()[0])
+
         def build_menu(self):
             self.menu = QMenu(self)
             self.recent_menu = self.menu.addMenu("Recent")
+            self.bookmark_menu = self.menu.addMenu("Bookmarks")
+            self.menu.aboutToShow.connect(self.fill_bookmarks)
             self.menu.aboutToShow.connect(self.fill_recent)
             self.menu_keys = {}   # action id -> menu action showing its key (set by apply_shortcuts)
             items = (("Outline", "outline", self.toggle_outline, None),
@@ -7998,18 +8278,17 @@ def run_qt(argv):
                 a = self.menu.addAction(label)
                 a.triggered.connect(fn)
                 if aid:   # the key is shown in the menu; the window's QShortcut does the work
-                    a.setShortcutVisibleInContextMenu(True)
-                    a.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+                    a.setData(label)
                     self.menu_keys[aid] = a
                 if mac_menu is not None:
                     m = mac_menu.addAction(label)
                     m.triggered.connect(fn)
                     m.setMenuRole(getattr(m.MenuRole, role or "NoRole"))
-            btn = QToolButton()
+            self.menu_button = btn = QToolButton()
             btn.setText("☰")
             btn.setToolTip("Menu")
             btn.setAccessibleName("Menu")
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             btn.setStyleSheet("QToolButton { padding:2px 8px; } QToolButton::menu-indicator { image:none; width:0; }")
             btn.setMenu(self.menu)
@@ -8028,6 +8307,8 @@ def run_qt(argv):
             if key == "outline":
                 self.show_outline(value)
                 self.refresh_outline()
+            elif key == "show_front":
+                self.refresh_front()
             elif key == "preview_width":
                 for d in self.docs:
                     d.js(width_js(value))
@@ -8085,10 +8366,12 @@ def run_qt(argv):
             system = QCheckBox("Use the system monospace font")
             system.setChecked(not s["editor_font"] and not s["editor_size"])
             fonts = QFontComboBox()
+            fonts.setAccessibleName("Editor font")
             fonts.setFontFilters(QFontComboBox.FontFilter.MonospacedFonts)
             base = self.doc.editor_family if self.doc else QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
             fonts.setCurrentFont(QFontDatabase.font(s["editor_font"] or base, "", 11))
             size = QSpinBox()
+            size.setAccessibleName("Editor font size")
             size.setRange(6, 72)
             size.setSuffix(" pt")
             size.setValue(int(s["editor_size"] or (self.doc.editor_pt if self.doc else 11)))
@@ -8121,6 +8404,7 @@ def run_qt(argv):
             form.addRow(check("Open files in edit mode", "open_in_edit",
                               "Show the editor next to the preview whenever a file is opened"))
             form.addRow(check("Sync scrolling between editor and preview", "scroll_sync"))
+            form.addRow(check("Show front matter", "show_front"))
             form.addRow(check("Restore tabs on startup without files", "restore_tabs"))
 
             form = section("Updates")
@@ -8155,7 +8439,9 @@ def run_qt(argv):
                 self.key_objs.append(sc)
             for aid, a in getattr(self, "menu_keys", {}).items():
                 ks = action_keys(self.settings, aid, MAC)
-                a.setShortcut(QKeySequence(ks[0]) if ks else QKeySequence())
+                # A real QAction shortcut competes with QShortcut while the menu button has focus.
+                hint = QKeySequence(ks[0]).toString(QKeySequence.SequenceFormat.NativeText) if ks else ""
+                a.setText(a.data() + ("\t" + hint if hint else ""))
             for attr, text, aid, also in KEY_TIPS:
                 getattr(self, attr).setToolTip(with_key(text, self.settings, aid, MAC, also))
             self.zoom_btn.setToolTip(zoom_tip(self.settings, MAC))
@@ -8173,6 +8459,7 @@ def run_qt(argv):
             dlg.destroyed.connect(lambda *a: setattr(self, "keys_win", None))
             dlg.resize(620, 780)
             self.keys_area = QScrollArea()
+            self.keys_area.setAccessibleName("Keyboard shortcuts")
             self.keys_area.setWidgetResizable(True)
             self.keys_area.setFrameShape(self.keys_area.Shape.NoFrame)
             col = QVBoxLayout(dlg)
@@ -8225,6 +8512,7 @@ def run_qt(argv):
                             k.setFont(f)
                         self.keys_buttons[aid] = k
                         undo = QPushButton("↺")
+                        undo.setAccessibleName("Reset " + what)
                         undo.setToolTip("Back to the default (%s)" % keys_text(default_keys(aid, MAC), MAC))
                         undo.setEnabled(custom)
                         undo.setAutoDefault(False)
@@ -8421,6 +8709,7 @@ def run_qt(argv):
             col.setSpacing(4)
             row1 = QHBoxLayout()
             self.find_entry = QLineEdit()
+            self.find_entry.setAccessibleName("Find")
             self.find_entry.setPlaceholderText("Find")
             self.find_entry.setClearButtonEnabled(True)
             self.find_entry.setMinimumWidth(260)
@@ -8454,6 +8743,7 @@ def run_qt(argv):
             row2 = QHBoxLayout(self.replace_row)
             row2.setContentsMargins(0, 0, 0, 0)
             self.replace_entry = QLineEdit()
+            self.replace_entry.setAccessibleName("Replace with")
             self.replace_entry.setPlaceholderText("Replace with")
             self.replace_entry.setMinimumWidth(260)
             self.replace_entry.installEventFilter(self)
@@ -8468,6 +8758,9 @@ def run_qt(argv):
             col.addWidget(self.replace_row)
             self.replace_row.hide()
             self.findbar.hide()
+            close_key = QShortcut(QKeySequence("Escape"), self.findbar)
+            close_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            close_key.activated.connect(self.close_find)
             self.find_update_timer = QTimer(self, singleShot=True)
             self.find_update_timer.timeout.connect(self.do_find_update)
             return self.findbar
@@ -9150,7 +9443,8 @@ def export_docx_cli(args):
         if not opts.force and os.path.lexists(dest):
             raise FileExistsError(f"{dest} exists (use --force to overwrite)")
         text, _ = read_doc(opts.source)
-        write_atomic(dest, export_docx(text, os.path.basename(opts.source), os.path.dirname(opts.source)))
+        write_atomic(dest, export_docx(text, os.path.basename(opts.source), os.path.dirname(opts.source),
+                                       load_settings()["show_front"]))
         return 0
     except Exception as exc:
         print(f"Could not export Word document: {exc}", file=sys.stderr)

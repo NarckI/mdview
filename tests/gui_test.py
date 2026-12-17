@@ -3,16 +3,15 @@ undo across reloads and links, and large-file live preview.
 
     python3 tests/gui_test.py [src/mdview]
 
-Needs an X11 display. The window's contents are rendered in a Gtk.OffscreenWindow, so nothing
-appears on screen. Files are written to a temporary folder."""
-import importlib.util, importlib.machinery, json, os, sys, time, random
+Needs an X11 display. Keyboard tests briefly map dialogs and menus. The remaining checks run offscreen. Files are written to a temporary folder."""
+import importlib.util, importlib.machinery, json, os, sys, time, random, tempfile
+TMP = tempfile.mkdtemp(prefix="mdview-gui-test-")
+os.environ.update(GSETTINGS_BACKEND="memory", GIO_USE_VFS="local", XDG_DATA_HOME=os.path.join(TMP, "data"))
 import gi
 gi.require_version("Gtk", "3.0"); gi.require_version("WebKit2", "4.1")
 from gi.repository import Gtk, GLib  # noqa: E402
 from gi.repository import Gdk  # noqa: E402  (after Gtk, so it is Gdk 3)
-import tempfile
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
-TMP = tempfile.mkdtemp(prefix="mdview-gui-test-")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "cfg")   # zoom/theme files stay out of the real config
 os.environ["XDG_CACHE_HOME"] = os.path.join(TMP, "cache")  # and rendered chunks out of the real cache
 os.environ["MDVIEW_NO_UPDATE_CHECK"] = "1"   # no GitHub requests from tests
@@ -266,7 +265,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(len(w.menu.get_children()) == 13 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+    check(len(w.menu.get_children()) == 14 and {"export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -619,6 +618,8 @@ def reading_test(w):
     path = os.path.join(D, "reading.md")
     with open(path, "w") as f:
         f.write("# Start\n\n" + "before\n\n" * 80 + "## Middle\n\n" + "after\n\n" * 80)
+    from reading_checks import front_checks
+    front_checks(w, D, check, until, js)
     w.toggle_outline()
     d = w.open_path(path)
     w.set_editing(True)
@@ -627,6 +628,15 @@ def reading_test(w):
     w.outline.row_activated(Gtk.TreePath.new_from_indices([1]), w.outline.get_column(0))
     check(until(lambda: (js(d, "return scrollY") or 0) > 500 and w.section == 1), "outline click jumps and selects section")
     check(d.buffer.get_iter_at_mark(d.buffer.get_insert()).get_line() == 162, "outline moves editor caret")
+    w.actions["bookmark"]()
+    check(M.ReadingHistory().bookmarks[path] == {162: "Middle"}, "bookmark saved to disk")
+    w.jump_heading(0)
+    check(until(lambda: (js(d, "return scrollY") or 0) < 100), "returned to start")
+    w.fill_bookmarks()
+    w.bookmark_menu.get_children()[1].activate()
+    check(until(lambda: w.caret_line(d) == 162 and (js(d, "return scrollY") or 0) > 500), "bookmark jumps")
+    w.actions["bookmark"]()
+    check(not M.ReadingHistory().bookmarks.get(path), "bookmark removed")
     w.fill_recent()
     check(w.recent_menu.get_children()[0].get_label() == path, "recent menu newest first")
     w.recent_menu.get_children()[-1].activate()
@@ -660,9 +670,160 @@ def reading_test(w):
     w.close_doc(next(tab for tab in w.docs if tab.path == second))
     w.set_setting("restore_tabs", False)
 
+
+def keyboard_checks(w):
+    from unittest.mock import patch
+    ctrl = Gdk.ModifierType.CONTROL_MASK
+    shifted = ctrl | Gdk.ModifierType.SHIFT_MASK
+
+    def press(widget, key, mods=0):
+        event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+        event.window = widget.get_window()
+        event.set_device(Gdk.Display.get_default().get_default_seat().get_keyboard())
+        event.keyval = key
+        event.state = mods
+        event.hardware_keycode = Gdk.Keymap.get_for_display(widget.get_display()).get_entries_for_keyval(key)[1][0].keycode
+        event.time = int(time.monotonic() * 1000) % (2**32)
+        Gtk.main_do_event(event)
+        event.type = Gdk.EventType.KEY_RELEASE
+        Gtk.main_do_event(event)
+        pump(0.01)
+
+    def name(c):
+        return (c.get_accessible().get_name() or "").strip()
+
+    def controls(root):
+        for c in root.get_children():
+            if not c.get_mapped() or not c.is_sensitive():
+                continue
+            if isinstance(c, (Gtk.Button, Gtk.Entry, Gtk.ComboBox)) or c.get_can_focus():
+                yield c
+            if isinstance(c, Gtk.Container) and not isinstance(c, (Gtk.Button, Gtk.ComboBox)):
+                yield from controls(c)
+
+    def traverse(root, title):
+        pump(0.18)
+        win = root.get_toplevel()
+        expected = set(controls(root))
+        seen = set()
+        for _ in range(len(expected) + 8):
+            c = win.get_focus()
+            if seen and (not c or not c.is_ancestor(root)):
+                break
+            if c and c.is_ancestor(root):
+                if c in seen:
+                    break
+                seen.add(c)
+            press(win, Gdk.KEY_Tab)
+        reached = seen | {c.get_ancestor(Gtk.ComboBox) for c in seen}
+        missing = [type(c).__name__ + "/" + name(c) for c in expected - reached]
+        unnamed = [type(c).__name__ for c in seen if not name(c)]
+        check(seen and not missing and not unnamed, f"{title} Tab and names, missing {missing}, unnamed {unnamed}")
+
+    path = os.path.join(D, "keyboard.md")
+    with open(path, "w") as f:
+        f.write("# Keyboard\n\nExample")
+    d = w.open_path(path)
+    until(lambda: d.reading_ready)
+    w.set_setting("editor_size", 12)
+    w.set_action_keys("save", ["Ctrl+Alt+S"])
+    for k, mods, attr in [(Gdk.KEY_comma, ctrl, "prefs"), (Gdk.KEY_F1, 0, "keys_win")]:
+        press(w, k, mods)
+        dlg = getattr(w, attr, None)
+        check(dlg and dlg.get_visible(), attr + " opened by shortcut")
+        if dlg:
+            traverse(dlg, attr)
+            press(dlg, Gdk.KEY_Escape)
+            check(until(lambda: getattr(w, attr) is None, 1), attr + " Escape")
+            if getattr(w, attr):
+                dlg.destroy()
+    w.set_setting("editor_size", 0)
+    w.set_action_keys("save", ["Ctrl+S"])
+    press(w, Gdk.KEY_O, shifted)
+    check(w.get_focus() == w.outline and name(w.outline), "outline keyboard focus and name")
+    press(w, Gdk.KEY_Tab)
+    check(w.get_focus() != w.outline, "Tab leaves outline")
+    press(w, Gdk.KEY_O, shifted)
+    check(not w.outline_panel.get_visible(), "outline shortcut closes")
+    for k in [Gdk.KEY_f, Gdk.KEY_h]:
+        press(w, k, ctrl)
+        check(w.get_focus() == w.find_entry, "find shortcut focuses input")
+        traverse(w.findbar, "find/replace")
+        press(w, Gdk.KEY_f, ctrl)
+        press(w, Gdk.KEY_Tab)
+        press(w, Gdk.KEY_Escape)
+        check(not w.findbar.get_visible(), "Escape closes find")
+    press(w, Gdk.KEY_E, ctrl)
+    press(w, Gdk.KEY_D, shifted)
+
+    def menu(label):
+        press(w, Gdk.KEY_F10)
+        for _ in w.menu.get_children():
+            active = w.menu.get_selected_item()
+            if active and name(active).startswith(label):
+                break
+            press(w.menu, Gdk.KEY_Down)
+        check(w.menu.get_mapped() and active and name(active).startswith(label), "keyboard menu " + label)
+        return active and name(active).startswith(label)
+
+    for label, sub in [("Recent", w.recent_menu), ("Bookmarks", w.bookmark_menu)]:
+        if menu(label):
+            press(w.menu, Gdk.KEY_Right)
+            visited = set()
+            for _ in sub.get_children():
+                if sub.get_selected_item():
+                    visited.add(name(sub.get_selected_item()))
+                press(sub, Gdk.KEY_Down)
+            check(sub.get_mapped() and len(visited) == len(sub.get_children()) and all(visited),
+                  label + " arrow traversal and names")
+            press(sub, Gdk.KEY_Escape)
+            if w.menu.get_mapped():
+                press(w.menu, Gdk.KEY_Escape)
+            check(not sub.get_mapped() and not w.menu.get_mapped(), label + " Escape")
+        w.menu.popdown()
+
+    def modal(widget, k, mods, kind, title):
+        seen = []
+        def cancel():
+            dlg = next((x for x in Gtk.Window.list_toplevels() if isinstance(x, kind) and x.get_visible()), None)
+            if dlg:
+                try:
+                    if kind != Gtk.FileChooserDialog:
+                        traverse(dlg, title)
+                    else:
+                        check(title in dlg.get_title(), "export dialog title " + title)
+                    dlg.connect("response", lambda _, r: seen.append(r))
+                    press(dlg, Gdk.KEY_Escape)
+                    check(bool(seen), title + " responds to Escape")
+                finally:
+                    if not seen:
+                        dlg.response(Gtk.ResponseType.CANCEL)
+            return False
+        GLib.timeout_add(150, cancel)
+        press(widget, k, mods)
+        check(seen and seen[0] in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT, Gtk.ResponseType.CLOSE),
+              title + " keyboard open and Escape")
+
+    if menu("About"):
+        modal(w.menu, Gdk.KEY_Return, 0, Gtk.AboutDialog, "About")
+    with patch.object(M, "fetch_release", return_value={"version": "99.0.0", "notes": "", "download": None, "page": ""}):
+        if menu("Check for Updates"):
+            modal(w.menu, Gdk.KEY_Return, 0, Gtk.MessageDialog, "Update")
+    w.release = None
+    w.sync_update_btn()
+    for k, title in [(Gdk.KEY_E, "HTML"), (Gdk.KEY_W, "Word"), (Gdk.KEY_P, "PDF")]:
+        modal(w, k, shifted, Gtk.FileChooserDialog, title)
+    w.close_doc(d)
+
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
-    if OFFSCREEN:   # render the window's contents off screen: nothing is mapped on the desktop
+    if OFFSCREEN:
+        w.set_opacity(0)
+        _show(w)
+    keyboard_checks(w)
+    if OFFSCREEN:
+        w.hide()
         child = w.get_child(); w.remove(child)
         off = Gtk.OffscreenWindow(); off.set_default_size(1100, 800); off.add(child); off.show_all()
         w.get_allocated_width = lambda: 1100

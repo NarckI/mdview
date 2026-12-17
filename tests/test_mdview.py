@@ -641,10 +641,6 @@ class Updates(unittest.TestCase):
         self.assertTrue(r["page"].startswith("https://"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Settings(unittest.TestCase):
     def test_defaults_and_bad_values(self):
         self.assertEqual(M.clean_settings(None), M.DEFAULT_SETTINGS)
@@ -1028,7 +1024,7 @@ class ExportDocx(unittest.TestCase):
         src.write_text("original")
         doc = mock.Mock(path=str(src), load_failed=False, ready=False, text_cache="cached")
         doc.title.return_value = "test"
-        win = mock.Mock()
+        win = mock.Mock(settings=M.DEFAULT_SETTINGS)
         dest = M.docx_name(doc)
         M.write_docx_export(win, doc, dest)
         with zipfile.ZipFile(dest) as z:
@@ -1153,3 +1149,95 @@ class ReadingNavigation(unittest.TestCase):
             self.assertIsNone(restored.active)
             self.assertEqual(restored.opened(files[1]), [1.5, 0.2])
             self.assertIsNone(restored.opened(files[0]))
+
+
+class ReadingExtras(unittest.TestCase):
+    def test_bookmarks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reading.json"
+            path.write_text('{"positions": {}}')
+            h = M.ReadingHistory(path)
+            self.assertEqual(h.bookmarks, {})
+            for i in range(101):
+                h.toggle("/a", i, str(i))
+            h.toggle("/b", 1, "other")
+            saved = M.ReadingHistory(path)
+            self.assertEqual(saved.bookmarks["/a"], {i: str(i) for i in range(1, 101)})
+            saved.toggle("/a", 1, "")
+            self.assertNotIn(1, M.ReadingHistory(path).bookmarks["/a"])
+            self.assertEqual(saved.bookmarks["/b"], {1: "other"})
+        source = "a" * 60 + "\n\n# First\n\nBody\n\n## Second"
+        headings = M.document_headings(source)
+        self.assertEqual(M.bookmark_label(source, headings, 0), "a" * 40)
+        self.assertEqual(M.bookmark_label(source, headings, 4), "First")
+        self.assertEqual(M.bookmark_label(source, headings, 6), "Second")
+
+    def test_front_visibility(self):
+        src = "---\ntitle: SecretValue\n---\n# Visible"
+        for show in (True, False):
+            body = M.render_body(src, show_front=show)
+            tree, count = M.scan_tree(src, show_front=show)
+            self.assertEqual(count, 4)
+            self.assertEqual(M.heading_rows(body, tree)[0][3], 3)
+            self.assertEqual("SecretValue" in body, show)
+            self.assertEqual("SecretValue" in M.export_html(src, show_front=show), show)
+            with zipfile.ZipFile(io.BytesIO(M.export_docx(src, "Test", ".", show))) as z:
+                self.assertEqual(b"SecretValue" in z.read("word/document.xml"), show)
+
+    def test_global_notes(self):
+        src = "Early[^b]\n\n" + ("word " * 1000 + "\n\n") * 201 + "Late[^a] again[^b]\n\n[^a]: One\n\n[^b]: Two"
+        self.assertGreater(len(src), M.LARGE_CHARS)
+        chunks = M.split_chunks(src)
+        self.assertGreater(len(chunks), 2)
+        render = M.chunk_renderer(chunks, "", True)
+        bodies = [render(i, i)[0] for i in range(len(chunks))]
+        self.assertIn('href="#fn:b">2</a>', bodies[0])
+        self.assertIn('href="#fn:a">1</a>', bodies[-1])
+        self.assertIn('id="fnref2:b"', bodies[-1])
+        self.assertEqual("".join(bodies).count('class="footnote"'), 1)
+        self.assertIn('class="footnote"', bodies[-1])
+        plan = M.large_update_plan(chunks, "", src.replace("Two", "New"))
+        last = len(chunks) - 1
+        self.assertEqual(plan[0], [(last, 1, [last])])
+        edited = chunks.copy()
+        edited[2] = edited[2].replace("word", "edit", 1)
+        plan = M.large_update_plan(chunks, "", "\n".join(edited))
+        self.assertEqual(plan[0], [(2, 1, [2])])
+
+    def test_note_chunks_match_small_file(self):
+        chunks = ["---\ntitle: Secret[^a]\n---\n\n[^a]: *First*\n    continued\n\n    second paragraph\n\nEarly[^b]\n",
+                  "```\n[^fake]: ignored\n[^b]\n```\n\nLiteral `[^a]` and [^missing]\n",
+                  "Late[^a] again[^b]\n\n[^b]: Second"]
+        for show in (True, False):
+            render = M.chunk_renderer(chunks, "", show)
+            parts = [render(i, i) for i in range(3)]
+            self.assertEqual("\n".join(p[0] for p in parts), M.render_body("\n".join(chunks), show_front=show))
+            self.assertEqual(parts[0][1], M.scan_tree(chunks[0], show_front=show)[0])
+
+    def test_link_in_moved_note(self):
+        chunks = ["[^n]: Visit [site][url]\n", "[url]: https://old.example\n", "End[^n]"]
+        src = "\n".join(chunks)
+        ops, final, starts, _, refs = M.large_update_plan(chunks, M.doc_refs(src), src.replace("old", "new"))
+        self.assertEqual(ops, [(2, 1, [2]), (1, 1, [1])])
+        self.assertIn('href="https://new.example"', M.chunk_renderer(final, refs, True)(2, starts[2])[0])
+
+    def test_note_dependencies(self):
+        chunks = ["Intro\n\n[^a]: Alpha\n", "Middle[^a]\n", "More[^a]\n", "Unrelated\n", "End"]
+        def check(first, indexes):
+            changed = [first] + chunks[1:]
+            ops, final, starts, _, refs = M.large_update_plan(chunks, "", "\n".join(changed))
+            self.assertEqual(sorted(k for _, _, ks in ops for k in ks), indexes)
+            render = M.chunk_renderer(final, refs, True)
+            self.assertEqual("\n".join(render(i, line)[0] for i, line in enumerate(starts)),
+                             M.render_body("\n".join(changed)))
+
+        render = M.chunk_renderer(chunks, "", True)
+        for i in range(len(chunks)):
+            render(i, i)
+        check(chunks[0].replace("Alpha", "New"), [0, 4])
+        check(chunks[0].replace("Intro", "Intro[^a]"), [0, 1, 2, 4])
+        check("New[^b]\n\n[^b]: Beta\n\n" + chunks[0].replace("Intro", "Start"), [0, 1, 2, 4])
+
+
+if __name__ == "__main__":
+    unittest.main()

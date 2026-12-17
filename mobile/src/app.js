@@ -5,7 +5,7 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
 import { MdFile, isNative } from "./files.js";
 
 const VERSION = __VERSION__;
@@ -25,7 +25,7 @@ const el = {
 };
 
 // ---------- settings ----------
-const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, openInEdit: false, checkUpdates: true };
+const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, showFront: true, openInEdit: false, checkUpdates: true };
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem("mdview.settings") || "{}") || {}; } catch { s = {}; }
@@ -33,7 +33,7 @@ function loadSettings() {
   if (["auto", "light", "dark"].includes(s.theme)) out.theme = s.theme;
   if (Number.isFinite(s.textSize)) out.textSize = Math.min(200, Math.max(60, s.textSize));
   if (Number.isFinite(s.editorSize)) out.editorSize = Math.min(28, Math.max(10, s.editorSize));
-  for (const k of ["wrap", "openInEdit", "checkUpdates"]) if (typeof s[k] === "boolean") out[k] = s[k];
+  for (const k of ["wrap", "showFront", "openInEdit", "checkUpdates"]) if (typeof s[k] === "boolean") out[k] = s[k];
   return out;
 }
 let settings = loadSettings();
@@ -331,7 +331,7 @@ function render(force) {
   if (!force && t === renderedText) return;
   renderedText = t;
   // Keep relative URLs inert until the folder provider supplies their bytes.
-  const fragment = DOMPurify.sanitize(renderBody(t), {
+  const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront), {
     RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
   });
@@ -579,6 +579,56 @@ for (const pane of [el.preview, el.editor]) {
 }
 document.addEventListener("visibilitychange", () => { if (document.hidden) rememberPlace(); });
 window.addEventListener("pagehide", rememberPlace);
+
+function renderBookmarks() {
+  const add = $("#bookmark"), list = $("#bookmarks");
+  list.replaceChildren();
+  const uri = doc.uri;
+  add.disabled = !uri;
+  if (!uri) return;
+  const key = "mdview.bookmarks";
+  let saved = {};
+  try {
+    const data = JSON.parse(localStorage.getItem(key));
+    if (data && typeof data === "object" && !Array.isArray(data)) saved = data;
+  } catch { /* Ignore damaged storage. */ }
+  const entries = Array.isArray(saved[uri]) ? saved[uri] : [];
+  saved[uri] = entries.filter(m => Number.isSafeInteger(m?.line) && m.line >= 0 && typeof m.label === "string").slice(-100);
+  function save(line, mark) {
+    try {
+      localStorage.setItem(key, JSON.stringify(updateBookmarks(saved, uri, line, mark)));
+      renderBookmarks();
+    } catch (e) { toast(msg(e)); }
+  }
+  add.onclick = () => {
+    const line = doc.mode === "edit" ? lineAtCaret() : previewTopLine();
+    const headings = Array.from(el.article.querySelectorAll("h1,h2,h3,h4,h5,h6"), h => ({
+      line: Number(h.closest("[data-line]")?.dataset.line), label: h.textContent.trim(),
+    }));
+    save(line, bookmarkAt(text(), headings, line));
+  };
+  for (const mark of [...saved[uri]].sort((a, b) => a.line - b.line)) {
+    const li = document.createElement("li");
+    const jump = document.createElement("button"), remove = document.createElement("button");
+    jump.className = "recent-item";
+    const label = document.createElement("span");
+    label.className = "rname";
+    label.textContent = `${mark.line + 1} · ${mark.label}`;
+    jump.append(label);
+    jump.onclick = () => {
+      restoring = null;
+      closeDrawer();
+      if (doc.mode === "edit") scrollEditorToLine(mark.line, true);
+      if (document.body.dataset.mode !== "edit") scrollPreviewToLine(mark.line);
+    };
+    remove.className = "recent-x";
+    remove.innerHTML = ICONS.close;
+    remove.setAttribute("aria-label", "Remove bookmark " + jump.textContent);
+    remove.onclick = () => save(mark.line);
+    li.append(jump, remove);
+    list.append(li);
+  }
+}
 
 function renderOutline() {
   const list = $("#outline");
@@ -1049,12 +1099,13 @@ function maybeCheck() {
 }
 
 // ---------- drawer, dialogs, toast ----------
-function openDrawer() { renderOutline(); renderRecent(); syncSettingsUi(); el.drawer.classList.add("open"); el.scrim.hidden = false; }
+function openDrawer() { renderOutline(); renderBookmarks(); renderRecent(); syncSettingsUi(); el.drawer.classList.add("open"); el.scrim.hidden = false; }
 function closeDrawer() { el.drawer.classList.remove("open"); el.scrim.hidden = true; }
 function syncSettingsUi() {
   for (const b of document.querySelectorAll("[data-theme-set]")) b.classList.toggle("on", b.dataset.themeSet === settings.theme);
   $("#s-size").textContent = settings.textSize + "%";
   $("#s-esize").textContent = settings.editorSize + "px";
+  $("#s-front").checked = settings.showFront;
   $("#s-wrap").checked = settings.wrap;
   $("#s-openedit").checked = settings.openInEdit;
   $("#s-updates").checked = settings.checkUpdates;
@@ -1165,6 +1216,11 @@ function wire() {
   $("#s-size-up").onclick = () => { setSetting("textSize", Math.min(200, settings.textSize + 10)); syncSettingsUi(); };
   $("#s-esize-dn").onclick = () => { setSetting("editorSize", Math.max(10, settings.editorSize - 1)); syncSettingsUi(); };
   $("#s-esize-up").onclick = () => { setSetting("editorSize", Math.min(28, settings.editorSize + 1)); syncSettingsUi(); };
+  $("#s-front").onchange = e => {
+    setSetting("showFront", e.target.checked);
+    renderedText = null;
+    renderOutline();
+  };
   $("#s-wrap").onchange = (e) => setSetting("wrap", e.target.checked);
   $("#s-openedit").onchange = (e) => setSetting("openInEdit", e.target.checked);
   $("#s-updates").onchange = (e) => { setSetting("checkUpdates", e.target.checked); if (e.target.checked) checkUpdates(false); };

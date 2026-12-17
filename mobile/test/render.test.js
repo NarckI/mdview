@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { resolveRel, isMarkdownName, isImageName, recentPositions, ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
 import { readVersion } from "../build.mjs";
 
 test("GitHub slugs, like the desktop gh_slug", () => {
@@ -154,4 +154,24 @@ test("folder file extensions", () => {
     assert.equal(isMarkdownName(name), false);
     assert.equal(isImageName(name), false);
   }
+});
+
+test("bookmarks use source headings, per-URI limits and removal", () => {
+  const heads = [{ line: 2, label: "One" }, { line: 5, label: "Two" }];
+  assert.equal(bookmarkAt("x".repeat(60), heads, 0).label, "x".repeat(40));
+  assert.equal(bookmarkAt("", heads, 4).label, "One");
+  let saved = updateBookmarks({}, "b", 5, bookmarkAt("", heads, 5));
+  for (let line = 0; line <= 100; line++) saved = updateBookmarks(saved, "a", line, bookmarkAt("", heads, line));
+  assert.equal(saved.a.length, 100);
+  assert.equal(saved.a[0].line, 1);
+  saved = updateBookmarks(JSON.parse(JSON.stringify(saved)), "a", 5);
+  assert.equal(saved.a.some(m => m.line === 5), false);
+  assert.deepEqual(saved.b, [{ line: 5, label: "Two" }]);
+});
+
+test("hiding front matter preserves source lines", () => {
+  const src = "---\ntitle: SecretValue\n---\n# Heading";
+  assert.match(renderBody(src), /SecretValue/);
+  assert.doesNotMatch(renderBody(src, false), /SecretValue|<table/);
+  for (const show of [true, false]) assert.match(renderBody(src, show), /data-line="3"/);
 });

@@ -22,7 +22,12 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
 - Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
 - GitHub extras: task lists, `~~strikethrough~~`, bare `https://` links, footnotes (`[^1]`), and YAML front
-  matter shown as a small table
+  matter shown as a small table. Footnotes share one numbered list even in large files.
+- Turn off **Show front matter** in Preferences or Android settings to hide the table in preview,
+  print and rendered exports. The Markdown source and shared Markdown still include it.
+- Use **☰ → Bookmarks** to toggle the current spot, jump to a saved line or remove all bookmarks for
+  this file. In Edit, the caret sets the spot. Android has **Bookmark this spot** and a ✕ beside each
+  drawer entry. Each file keeps its 100 most recent bookmarks locally. Line numbers stay fixed after edits.
 - Math with KaTeX (bundled, works offline), following GitHub's rules: `$x^2$` and `` $`x^2`$ `` inline, `$$...$$`
   and ` ```math ` blocks for display. Dollar amounts such as "$5 and $10" stay text; write `\$` for a plain dollar
 - Mermaid diagrams in ` ```mermaid ` blocks (bundled, works offline; flowcharts, sequence, class, state, pie,
@@ -212,6 +217,7 @@ fallback instead of the native plugin).
 Open them from the ☰ menu or with `Ctrl+,` (`Cmd+,` on macOS). Changes apply at once, to every open tab:
 
 - **Theme**: follow the system, light or dark (same as `Ctrl+D`)
+- **Show front matter** (on by default) controls the YAML table in previews and rendered exports.
 - **Preview width**: normal (900 px), wide (1200 px) or the full window
 - **Editor font**: the system monospace font, or any monospaced font and size (zoom still scales it)
 - **Wrap long lines** in the editor (on by default)
@@ -253,6 +259,8 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo / redo (while the editor has focus) |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
+| `F10` | Open the ☰ menu (arrow keys to navigate, Esc to close) |
+| `Ctrl+Shift+D` | Toggle bookmark |
 | `Ctrl+D` | Cycle theme (Auto, Light, Dark) |
 | `Ctrl+=` (or `Ctrl++`) / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
 | `Ctrl+0` | Reset zoom to 100% |
@@ -277,11 +285,11 @@ on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is s
   interpolates between their neighbours
 - Files over ~400 KB are coloured around the visible part of the editor as you scroll
 - The first time a large file (over ~1 MB) is opened, its preview fills in piece by piece (about 1.5 s per MB);
-  later opens come from the cache
+  later opens come from the cache. Footnotes are numbered in definition order across chunks. Edits
+  refresh affected chunks and update the endnotes when definitions or backlinks change
 - Preview regex search uses the browser's engine: Python syntax is translated, but atomic groups `(?>...)`,
   possessive quantifiers and scoped flags `(?i:...)` show "Not supported in the preview" (they work in the
   editor). Replace works on the editor text, so `Ctrl+H` switches Edit on
-- In large-file mode a footnote only resolves when its `[^label]:` text is in the same piece as the reference
 - Inline `$...$` math must start and end on the same line (`$$...$$` may span lines); a formula with a `|` inside
   a table cell splits the cell, as on GitHub
 - Mermaid diagrams are drawn in strict mode: `click` callbacks and links inside diagrams don't work. Text inside a
