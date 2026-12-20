@@ -2537,20 +2537,21 @@ def write_atomic(path, data):
         raise
 
 
-def save_doc(doc, text):
+def save_doc(doc, text, dest=None):
+    path = dest or doc.path
     try:
-        write_doc(doc.path, text, doc.fmt)
+        write_doc(path, text, doc.fmt)
     except UnicodeEncodeError as e:
         encoding = doc.fmt["encoding"]
         if encoding.startswith("utf"):   # only lone surrogates fail here; asking about UTF-8 wouldn't help
             raise OSError(f"the text can't be encoded ({e.reason})") from e
         if not doc.win.ask("Save as UTF-8?",
-                           f"{os.path.basename(doc.path)} is saved as {encoding}, which can't hold some characters you typed. "
+                           f"{os.path.basename(path)} is saved as {encoding}, which can't hold some characters you typed. "
                            f"Saving as UTF-8 keeps them; programs that expect {encoding} may show them wrongly.",
                            "Save as UTF-8", "Cancel"):
             return False
         fmt = dict(doc.fmt, encoding="utf-8", bom=False)
-        write_doc(doc.path, text, fmt)
+        write_doc(path, text, fmt)
         doc.fmt = fmt
     return True
 
@@ -2578,6 +2579,7 @@ SHORTCUTS = [
         ("export_pdf", ["Ctrl+Shift+P"], None, "Export PDF…"),
         ("open", ["Ctrl+O"], None, "Open a file in a new tab"),
         ("save", ["Ctrl+S"], None, "Save"),
+        ("save_as", ["Ctrl+Shift+S"], None, "Save As…"),
         ("reload", ["Ctrl+R"], None, "Reload from disk"),
         ("close_tab", ["Ctrl+W"], None, "Close the current tab"),
         ("reopen_tab", ["Ctrl+Shift+T"], None, "Reopen the last closed tab"),
@@ -2703,7 +2705,7 @@ def action_keys(settings, aid, mac=False):
     if aid in custom:
         return list(custom[aid])
     keys = default_keys(aid, mac)
-    if aid in ("open_folder", "sidebar"):  # older profiles may already use these keys
+    if aid in ("open_folder", "sidebar", "save_as"):  # older profiles may already use these keys
         return [k for k in keys if not any(k in overrides for overrides in custom.values())]
     return keys
 
@@ -4916,8 +4918,62 @@ class ReadingDoc:
 
     repo = repo_path = None
 
-    def save_repo_copy(self):
+    def save_name(self):
         dest = self.win.ask_save_name(self)
+        if not dest:
+            return None
+        try:
+            if self.load_failed and same_source(self.path, dest):
+                self.win.message("This file could not be opened, so mdview won't save over it.")
+                return None
+            if any(o is not self and same_source(o.path, dest) for o in self.win.docs):
+                self.win.message(f"{os.path.basename(dest)} is already open in another tab.")
+                return None
+        except OSError as e:
+            self.win.message(f"Could not save: {e}")
+            return None
+        return dest
+
+    def has_recovery_text(self):
+        text = self.text()
+        return bool(text.strip()) and "# Cannot open file" not in text
+
+    def save(self, save_as=False):
+        if not self.ready or self.loading:
+            return
+        if self.repo:
+            return self.save_repo_copy()
+        if self.load_failed and (not save_as or not self.dirty or not self.has_recovery_text()):
+            self.win.message("This file could not be opened, so mdview won't save over it.")
+            return
+        dest = self.save_name() if save_as or not self.path else self.path
+        if not dest:
+            return
+        # A clean tab can auto-reload while the file chooser is open.
+        if not self.ready or self.loading or (self.load_failed and not self.dirty):
+            return
+        text = self.text()
+        changed = dest != self.path
+        try:
+            if not save_doc(self, text, dest):
+                return
+            self.mtime = os.path.getmtime(dest)
+        except OSError as e:
+            self.win.message(f"Could not save: {e}")
+            return
+        self.path, self.load_failed = dest, False
+        if changed:
+            self.shown = dest
+            self.pending_place = None
+            self.reading_line = 0
+            if self.win.folder_visible:
+                self.win.refresh_folder(self.win.folder_query)
+        self.win.history_store.opened(dest)
+        self.win.schedule_history()
+        self.after_save(text, changed)
+
+    def save_repo_copy(self):
+        dest = self.save_name()
         if dest:
             try:
                 write_doc(dest, self.text(), self.fmt)
@@ -5177,6 +5233,14 @@ class ReadingWindow:
 
     github = repo_tree = None
     github_generation = 0
+
+    def save(self):
+        if self.doc is not None:
+            self.doc.save()
+
+    def save_as(self):
+        if self.doc is not None:
+            self.doc.save(save_as=True)
 
     def open_github(self, value, token=None):
         try:
@@ -5910,45 +5974,21 @@ def run(argv):
         def update_label(self):
             self.win.refresh_tab(self)
 
-        def save(self):
-            if self.repo:
-                return self.save_repo_copy()
-            if self.load_failed:
-                self.win.message("This file could not be opened, so mdview won't save over it.")
-                return
-            if not self.ready:
-                return
-            first = not self.path   # untitled: ask for a name
-            if first:
-                dest = self.win.ask_save_name(self)
-                if not dest:
-                    return
-                self.path = dest
-            start, end = self.buffer.get_bounds()
-            text = self.buffer.get_text(start, end, True)
-            try:
-                if not save_doc(self, text):
-                    return
-                self.mtime = os.path.getmtime(self.path)
-                if first and self.win.folder_visible:
-                    self.win.refresh_folder(self.win.folder_query)
-                self.win.history_store.opened(self.path)
-                self.win.schedule_history()
-            except OSError as e:
-                if first:
-                    self.path = None
-                self.win.message(f"Could not save: {e}")
-                return
+        def after_save(self, text, changed):
             self.dirty = False
             self.hist.mark_clean()
             self.update_label()
-            if first:   # it has a folder now, so relative links and images must resolve against it
-                self.shown = self.path
+            if changed and not self.large:   # resolve relative links and images against the new path
                 self.reading_ready = self.updating_preview = False
                 self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self), self.base_uri())
-            if self.large and self.preview_id:   # bring the preview up to date now
-                GLib.source_remove(self.preview_id)
-                self.update_large()
+            if self.large and (changed or self.preview_id):
+                if self.preview_id:
+                    GLib.source_remove(self.preview_id)
+                    self.preview_id = 0
+                if changed:
+                    self.start_render(text)
+                else:
+                    self.update_large()
 
         # ---------- loading ----------
         def load(self, path, anchor=""):
@@ -6358,7 +6398,7 @@ def run(argv):
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
                             "outline": self.toggle_outline,
-                            "save": self.save, "reload": self.reload,
+                            "save": self.save, "save_as": self.save_as, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
                             "quit": self.close, "back": lambda: self.nav(True),
@@ -6409,6 +6449,8 @@ def run(argv):
             for label, aid, fn in (("Open Folder…", "open_folder", self.folder_dialog),
                                    ("Open from GitHub…", None, self.github_dialog),
                                    ("Outline", "outline", self.toggle_outline),
+                                   ("Save", "save", self.save),
+                                   ("Save As…", "save_as", self.save_as),
                                    ("Export HTML…", "export", self.export_dialog),
                                    ("Export Word (.docx)…", "export_docx", self.docx_dialog),
                                    ("Print…", "print", self.print_dialog),
@@ -6598,6 +6640,8 @@ def run(argv):
                 ks = action_keys(self.settings, aid)
                 k, mod = Gtk.accelerator_parse(gtk_accel(ks[0])) if ks else (0, 0)
                 item.get_child().set_accel(k, mod)
+                if aid in ("save", "save_as"):
+                    item.set_tooltip_text(with_key(item.get_label(), self.settings, aid))
             for attr, text, aid, also in KEY_TIPS:
                 getattr(self, attr).set_tooltip_text(with_key(text, self.settings, aid, also=also))
             self.zoom_btn.set_tooltip_text(zoom_tip(self.settings))
@@ -7193,12 +7237,12 @@ def run(argv):
             return d
 
         def ask_save_name(self, d):
-            """Where to save an untitled document; None if cancelled."""
+            """Where to save the document; None if cancelled."""
             dlg = Gtk.FileChooserDialog(title="Save Markdown as", parent=self, action=Gtk.FileChooserAction.SAVE)
             dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
             dlg.set_do_overwrite_confirmation(True)
-            dlg.set_current_folder(start_dir())
-            dlg.set_current_name((d.untitled if d.repo else d.untitled + ".md"))
+            dlg.set_current_folder(os.path.dirname(d.path) if d.path else start_dir())
+            dlg.set_current_name(d.title() if d.path or d.repo else d.untitled + ".md")
             dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
             dlg.destroy()
             if not dest:
@@ -7208,10 +7252,6 @@ def run(argv):
                 if os.path.exists(dest):   # the dialog only checked the name as typed
                     self.message(f"{os.path.basename(dest)} already exists.")
                     return None
-            real = os.path.realpath(dest)
-            if any(o is not d and o.path and os.path.realpath(o.path) == real for o in self.docs):
-                self.message(f"{os.path.basename(dest)} is already open in another tab.")
-                return None
             return dest
 
         def close_current(self):
@@ -7400,10 +7440,6 @@ def run(argv):
                 d.editor_sw.hide()
                 self.save_btn.hide()
             self.refresh_find_context()
-
-        def save(self):
-            if self.doc is not None:
-                self.doc.save()
 
         def reload(self):
             if self.doc is not None and self.doc.path:
@@ -8566,42 +8602,17 @@ def run_qt(argv):
         def update_label(self):
             self.win.refresh_tab(self)
 
-        def save(self):
-            if self.repo:
-                return self.save_repo_copy()
-            if self.load_failed:
-                self.win.message("This file could not be opened, so mdview won't save over it.")
-                return
-            if not self.ready:
-                return
-            first = not self.path   # untitled: ask for a name
-            if first:
-                dest = self.win.ask_save_name(self)
-                if not dest:
-                    return
-                self.path = dest
-            text = self.text()
-            try:
-                if not save_doc(self, text):
-                    return
-                self.mtime = os.path.getmtime(self.path)
-                if first and self.win.folder_visible:
-                    self.win.refresh_folder(self.win.folder_query)
-                self.win.history_store.opened(self.path)
-                self.win.schedule_history()
-            except OSError as e:
-                if first:
-                    self.path = None
-                self.win.message(f"Could not save: {e}")
-                return
+        def after_save(self, text, changed):
             self.editor.document().setModified(False)
             self.update_label()
-            if first:   # it has a folder now, so relative links and images must resolve against it
-                self.shown = self.path
+            if changed and not self.large:   # resolve relative links and images against the new path
                 self.load_html(text, self.title())
-            if self.large and self.preview_timer.isActive():   # bring the preview up to date now
+            if self.large and (changed or self.preview_timer.isActive()):
                 self.preview_timer.stop()
-                self.update_large()
+                if changed:
+                    self.start_render(text)
+                else:
+                    self.update_large()
 
         # ---------- loading ----------
         def load(self, path, anchor=""):
@@ -9007,7 +9018,7 @@ def run_qt(argv):
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
                             "outline": self.toggle_outline,
-                            "save": self.save, "reload": self.reload,
+                            "save": self.save, "save_as": self.save_as, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
                             "quit": self.close, "back": lambda: self.nav(True), "forward": lambda: self.nav(False),
@@ -9395,7 +9406,8 @@ def run_qt(argv):
             return d
 
         def ask_save_name(self, d):
-            dest, _ = QFileDialog.getSaveFileName(self, "Save Markdown as", os.path.join(start_dir(), (d.untitled if d.repo else d.untitled + ".md")),
+            name = d.path or os.path.join(start_dir(), d.untitled if d.repo else d.untitled + ".md")
+            dest, _ = QFileDialog.getSaveFileName(self, "Save Markdown as", name,
                                                   "Markdown (*.md *.markdown *.mdown)")
             if not dest:
                 return None
@@ -9404,10 +9416,6 @@ def run_qt(argv):
                 if os.path.exists(dest):   # the dialog only checked the name as typed
                     self.message(f"{os.path.basename(dest)} already exists.")
                     return None
-            real = os.path.realpath(dest)
-            if any(o is not d and o.path and os.path.realpath(o.path) == real for o in self.docs):
-                self.message(f"{os.path.basename(dest)} is already open in another tab.")
-                return None
             return dest
 
         def close_current(self):
@@ -9507,6 +9515,8 @@ def run_qt(argv):
             items = (("Open Folder…", "open_folder", self.folder_dialog, None),
                      ("Open from GitHub…", None, self.github_dialog, None),
                      ("Outline", "outline", self.toggle_outline, None),
+                     ("Save", "save", self.save, None),
+                     ("Save As…", "save_as", self.save_as, None),
                      ("Export HTML…", "export", self.export_dialog, None),
                      ("Export Word (.docx)…", "export_docx", self.docx_dialog, None),
                      ("Print…", "print", self.print_dialog, None),
@@ -9690,6 +9700,8 @@ def run_qt(argv):
                 # A real QAction shortcut competes with QShortcut while the menu button has focus.
                 hint = QKeySequence(ks[0]).toString(QKeySequence.SequenceFormat.NativeText) if ks else ""
                 a.setText(a.data() + ("\t" + hint if hint else ""))
+                if aid in ("save", "save_as"):
+                    a.setToolTip(with_key(a.data(), self.settings, aid, MAC))
             for attr, text, aid, also in KEY_TIPS:
                 getattr(self, attr).setToolTip(with_key(text, self.settings, aid, MAC, also))
             self.zoom_btn.setToolTip(zoom_tip(self.settings, MAC))
@@ -9938,10 +9950,6 @@ def run_qt(argv):
 
         def editing(self):
             return self.edit_btn.isChecked()
-
-        def save(self):
-            if self.doc is not None:
-                self.doc.save()
 
         def reload(self):
             if self.doc is not None and self.doc.path:

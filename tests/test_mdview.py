@@ -149,6 +149,82 @@ class DocFiles(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"caf\xe9")
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    def save_as_doc(self):
+        doc = M.ReadingDoc()
+        doc.win = mock.Mock(docs=[doc], folder_visible=False)
+        doc.path = str(self.path)
+        doc.win.ask_save_name.return_value = str(self.path.with_name("copy.md"))
+        doc.ready = doc.dirty = True
+        doc.loading = doc.load_failed = False
+        doc.text = mock.Mock(return_value="recovered")
+        doc.after_save = mock.Mock()
+        doc.fmt = M.DEFAULT_FMT.copy()
+        return doc
+
+    def test_save_as_after_failed_load(self):
+        doc = self.save_as_doc()
+        self.path.write_bytes(b"original")
+        doc.load_failed = True
+        for text in ("", "# Cannot open file\n\nerror", "   "):
+            doc.text.return_value = text
+            doc.save(save_as=True)
+        doc.win.ask_save_name.assert_not_called()
+        self.assertEqual(doc.win.message.call_count, 3)
+        doc.text.return_value = "recovered"
+        dest = doc.win.ask_save_name.return_value
+        doc.win.ask_save_name.side_effect = [doc.path, dest]
+        doc.save(save_as=True)
+        self.assertTrue(doc.load_failed)
+        doc.save(save_as=True)
+        self.assertFalse(doc.load_failed)
+        self.assertEqual(doc.path, dest)
+        self.assertEqual(Path(dest).read_text(), "recovered")
+        self.assertEqual(self.path.read_bytes(), b"original")
+
+    def test_save_as_session_and_positions(self):
+        doc = self.save_as_doc()
+        old = doc.path
+        self.path.write_text("original")
+        w = M.ReadingWindow()
+        w.ask_save_name = doc.win.ask_save_name
+        w.schedule_history = w.highlight_section = mock.Mock()
+        doc.win = w
+        w.doc, w.docs = doc, [doc]
+        w.settings = {"restore_tabs": True}
+        w.ordered_docs = lambda: w.docs
+        history = w.history_store = M.ReadingHistory(self.path.with_name("reading.json"))
+        history.remember(old, 10, 0.5)
+        history.toggle(old, 10, "original")
+        doc.save(save_as=True)
+        doc.reading_ready = True
+        doc.record_scroll(2, 0.1)
+        w.save_session()
+        restored = M.ReadingHistory(history.path)
+        self.assertEqual(restored.tabs, [doc.path])
+        self.assertEqual(restored.active, doc.path)
+        self.assertEqual(restored.recent[0], doc.path)
+        self.assertEqual(restored.positions, {old: [10, 0.5], doc.path: [2, 0.1]})
+        self.assertEqual(restored.bookmarks, {old: {10: "original"}})
+
+    def test_save_as_not_ready(self):
+        doc = self.save_as_doc()
+        for doc.ready, doc.loading in ((False, False), (True, True)):
+            doc.save(save_as=True)
+        doc.win.ask_save_name.assert_not_called()
+        doc.text.assert_not_called()
+
+    def test_save_as_encoding_cancel(self):
+        doc = self.save_as_doc()
+        doc.fmt["encoding"] = "cp1252"
+        doc.text.return_value = "😀"
+        doc.win.ask.return_value = False
+        doc.save(save_as=True)
+        doc.win.ask.assert_called_once()
+        self.assertEqual(doc.path, str(self.path))
+        self.assertEqual(doc.fmt["encoding"], "cp1252")
+        self.assertFalse(Path(doc.win.ask_save_name.return_value).exists())
+        doc.after_save.assert_not_called()
+
     def test_encoding_prompt(self):
         self.path.write_bytes(b"caf\xe9\r\n")
         text, fmt = M.read_doc(self.path)
@@ -789,6 +865,12 @@ class Shortcuts(unittest.TestCase):
         self.assertIsNone(c("Alt+3", True))     # macOS jumps with Cmd+1..9
         self.assertIn("tab", c("Ctrl+3", True))
         self.assertIsNotNone(c(None))
+
+    def test_save_as_respects_existing_override(self):
+        self.assertEqual(M.key_bindings({})["Ctrl+Shift+S"], "save_as")
+        settings = M.clean_settings({"shortcuts": {"replace": ["Ctrl+Shift+S"]}})
+        self.assertEqual(M.action_keys(settings, "save_as"), [])
+        self.assertEqual(M.key_bindings(settings)["Ctrl+Shift+S"], "replace")
 
     def test_folder_keys_respect_existing_overrides(self):
         settings = M.clean_settings({"shortcuts": {"replace": ["Ctrl+Shift+F"], "bookmark": ["Ctrl+B"]}})

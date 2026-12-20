@@ -434,7 +434,7 @@ dn = w.new_blank()
 check(dn.editing() and dn.title().startswith("untitled"), "new blank doc opens in edit mode")
 
 # ---- menu: preferences, shortcuts, about, check for updates ----
-check(any(x.text() == "Open from GitHub…" for x in w.menu.actions()) and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+check(any(x.text() == "Open from GitHub…" for x in w.menu.actions()) and {"open_folder", "save", "save_as", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
 buttons = [b for b in w.findbar.findChildren(QPushButton) if b.text() in ("▲", "▼", "✕")]
 buttons += [w.back_btn, w.fwd_btn, w.update_btn]
 buttons += [b for b in w.findChildren(QToolButton) if b.text() == "☰"]
@@ -687,6 +687,9 @@ with M.zipfile.ZipFile(dest) as archive:
 d.save()
 with open(p, "rb") as f:
     check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")
+
+from save_as_checks import save_as_checks
+save_as_checks(w, D, check, lambda d: d.editor.insertPlainText("more"))
 
 # The path becomes writable again before the next poll. Never save the error page.
 bad = os.path.join(D, "unreadable.md")

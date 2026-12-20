@@ -265,7 +265,7 @@ def prefs_test(w):
     buttons += [w.back_btn, w.fwd_btn, w.update_btn, w.menu.get_attach_widget()]
     check(len(buttons) == 7 and all(b.get_accessible().get_name() and b.get_tooltip_text()
                                     for b in buttons), "glyph buttons have accessible names and tooltips")
-    check(any(x.get_label() == "Open from GitHub…" for x in w.menu.get_children()) and {"open_folder", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
+    check(any(x.get_label() == "Open from GitHub…" for x in w.menu.get_children()) and {"open_folder", "save", "save_as", "export", "export_docx", "print", "export_pdf"} <= w.menu_keys.keys(), "menu has its items")
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
@@ -459,6 +459,9 @@ def doc_files_test(w):
     d.save()
     with open(p, "rb") as f:
         check(f.read() == b"caf\xe9\r\nchanged\r\n", "save preserves Windows-1252 and CRLF")
+
+    from save_as_checks import save_as_checks
+    save_as_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"))
 
     # The path becomes writable again before the next poll. Never save the error page.
     bad = os.path.join(D, "unreadable.md")

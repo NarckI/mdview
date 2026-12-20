@@ -57,7 +57,7 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Toggle the heading outline with `Ctrl+Shift+O`. Click a heading to jump in the preview and editor. The panel remembers its visibility.
 - Reopen files from ☰ → Recent (up to 10 paths, with Clear Recent). Desktop and Android remember your reading position for up to 200 files.
-- Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`)
+- Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`, Save As with `Ctrl+Shift+S`)
 - Find and replace (`Ctrl+F`, `Ctrl+H`, `F3` / `Shift+F3`)
 - Safe saves: the file is replaced in one step (a crash mid-save can't leave it half written), and its
   encoding (UTF-8, UTF-16, Windows-1252), byte-order mark and line endings (LF/CRLF) are kept as they were
@@ -301,6 +301,7 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+E` | Toggle edit mode |
 | `Ctrl+Shift+O` | Toggle outline |
 | `Ctrl+S` | Save |
+| `Ctrl+Shift+S` | Save As… |
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo / redo (while the editor has focus) |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
