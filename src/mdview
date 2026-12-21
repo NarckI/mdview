@@ -3571,7 +3571,7 @@ def same_source(src, dest):
         return False
     try:
         return os.path.samefile(src, dest)
-    except FileNotFoundError:
+    except OSError:   # missing or unreadable: compare the resolved paths instead
         return os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(dest))
 
 
@@ -4917,6 +4917,7 @@ class ReadingDoc:
     reading_ready = updating_preview = False
 
     repo = repo_path = None
+    failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
 
     def save_name(self):
         dest = self.win.ask_save_name(self)
@@ -4936,10 +4937,11 @@ class ReadingDoc:
 
     def has_recovery_text(self):
         text = self.text()
-        return bool(text.strip()) and "# Cannot open file" not in text
+        return bool(text.strip()) and text.strip() != self.failed_text.strip()
 
     def save(self, save_as=False):
-        if not self.ready or self.loading:
+        # A large file still in preview mode keeps its text aside (not ready): Save As copies that.
+        if self.loading or not (self.ready or save_as):
             return
         if self.repo:
             return self.save_repo_copy()
@@ -4950,9 +4952,9 @@ class ReadingDoc:
         if not dest:
             return
         # A clean tab can auto-reload while the file chooser is open.
-        if not self.ready or self.loading or (self.load_failed and not self.dirty):
+        if self.loading or not (self.ready or save_as) or (self.load_failed and not self.dirty):
             return
-        text = self.text()
+        text = self.text() if self.ready else self.text_cache
         changed = dest != self.path
         try:
             if not save_doc(self, text, dest):
@@ -6000,6 +6002,7 @@ def run(argv):
             except (OSError, UnicodeDecodeError) as e:
                 self.fmt, self.load_failed = DEFAULT_FMT.copy(), True
                 text, mtime = f"# Cannot open file\n\n{e}", 0
+                self.failed_text = text
             for sid in (self.preview_id, self.hl_id):
                 if sid:
                     GLib.source_remove(sid)
@@ -8624,6 +8627,7 @@ def run_qt(argv):
             except (OSError, UnicodeDecodeError) as e:
                 self.fmt, self.load_failed = DEFAULT_FMT.copy(), True
                 text, mtime = f"# Cannot open file\n\n{e}", 0
+                self.failed_text = text
             self.preview_timer.stop()
             self.hl_timer.stop()
             self.mtime = mtime

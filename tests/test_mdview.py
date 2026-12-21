@@ -165,7 +165,8 @@ class DocFiles(unittest.TestCase):
         doc = self.save_as_doc()
         self.path.write_bytes(b"original")
         doc.load_failed = True
-        for text in ("", "# Cannot open file\n\nerror", "   "):
+        doc.failed_text = "# Cannot open file\n\nerror"
+        for text in ("", "# Cannot open file\n\nerror\n", "   "):
             doc.text.return_value = text
             doc.save(save_as=True)
         doc.win.ask_save_name.assert_not_called()
@@ -206,12 +207,36 @@ class DocFiles(unittest.TestCase):
         self.assertEqual(restored.positions, {old: [10, 0.5], doc.path: [2, 0.1]})
         self.assertEqual(restored.bookmarks, {old: {10: "original"}})
 
+    def test_save_as_recovered_text_with_error_heading(self):
+        doc = self.save_as_doc()
+        self.path.write_bytes(b"original")
+        doc.load_failed = True
+        doc.failed_text = "# Cannot open file\n\nerror"
+        doc.text.return_value = "# Cannot open file\n\nerror\n\nmy recovered notes"
+        doc.save(save_as=True)
+        self.assertEqual(Path(doc.path).read_text(), doc.text.return_value)
+        self.assertEqual(self.path.read_bytes(), b"original")
+
     def test_save_as_not_ready(self):
         doc = self.save_as_doc()
-        for doc.ready, doc.loading in ((False, False), (True, True)):
-            doc.save(save_as=True)
+        doc.ready, doc.loading = True, True
+        doc.save(save_as=True)
+        doc.ready, doc.loading = False, False
+        doc.save()   # Ctrl+S on a large file still in preview mode: nothing to save
         doc.win.ask_save_name.assert_not_called()
         doc.text.assert_not_called()
+
+    def test_save_as_large_preview(self):
+        doc = self.save_as_doc()
+        doc.ready, doc.dirty, doc.text_cache = False, False, "large text"
+        doc.save(save_as=True)
+        doc.text.assert_not_called()
+        self.assertEqual(Path(doc.path).read_text(), "large text")
+
+    def test_same_source_unreadable(self):
+        with mock.patch.object(os.path, "samefile", side_effect=PermissionError()):
+            self.assertFalse(M.same_source(str(self.path), str(self.path.with_name("other.md"))))
+            self.assertTrue(M.same_source(str(self.path), str(self.path)))
 
     def test_save_as_encoding_cancel(self):
         doc = self.save_as_doc()
