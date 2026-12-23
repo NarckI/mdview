@@ -81,7 +81,7 @@ def write(name, text):
 A = write("a.md", "# Title A\n\nSome *para* text with `code`.\n\n[to b](b.md)\n\n```python\nprint('hi')\n```\n")
 B = write("b.md", "# Title B\n\nback page\n")
 
-w = M.run_qt(["mdview", A])
+w = M.run_qt(["mdview", A], True)
 d = w.doc
 check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Title A"), "renders the file")
 check(w.windowTitle() == "a.md - mdview", "window title")
@@ -690,6 +690,8 @@ with open(p, "rb") as f:
 
 from save_as_checks import save_as_checks
 save_as_checks(w, D, check, lambda d: d.editor.insertPlainText("more"))
+from single_window_checks import single_window_checks
+single_window_checks(w, M, SRC, "qt", D, check, until)
 from disk_change_checks import disk_change_checks
 disk_change_checks(w, D, check, lambda d: d.editor.insertPlainText("more"),
                    lambda d: w.tabs.tabText(w.tabs.indexOf(d.splitter)))

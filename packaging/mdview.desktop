@@ -2,7 +2,7 @@
 Type=Application
 Name=MD Viewer
 Comment=Open and read Markdown files
-Exec=mdview %f
+Exec=mdview %F
 Icon=text-markdown
 Terminal=false
 Categories=Utility;TextTools;Viewer;

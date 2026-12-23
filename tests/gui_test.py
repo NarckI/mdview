@@ -462,6 +462,8 @@ def doc_files_test(w):
 
     from save_as_checks import save_as_checks
     save_as_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"))
+    from single_window_checks import single_window_checks
+    single_window_checks(w, M, SRC, "gtk", D, check, until)
     from disk_change_checks import disk_change_checks
     disk_change_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"),
                        lambda d: d.tab_label.get_text())
@@ -938,4 +940,5 @@ if OFFSCREEN:
     _show = Gtk.Window.show_all
     Gtk.Window.show_all = lambda self: None if hasattr(self, "docs") else _show(self)
 Gtk.main = fake_main
-M.run(["mdview"])
+server = M.join_instance(M.instance_path("gtk"), M.launch_message([]))[1]   # as main() does
+M.run(["mdview"], server)

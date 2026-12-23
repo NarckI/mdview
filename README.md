@@ -66,6 +66,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   say) changes the file, the tab shows ⚠ and **Save** asks before replacing the newer version
 - Relative links to other `.md` files open in the same tab, with back / forward (mouse buttons, `Alt+Left` / `Alt+Right`,
   or the header-bar arrows); middle-click or `Ctrl+click` a link to open it in a new tab. Web links open in your browser
+- One window: opening another file (from the file manager or with `mdview file.md`) adds a tab to the window that is
+  already open. `mdview -n file.md` opens a separate window, and so does `--edit`, which returns when you close it
 - Tabs: open several files at once, switch with `Ctrl+Tab` in most-recently-used order (like Alt+Tab)
 - Starts with a blank document when launched without a file. `Ctrl+N` (or **New**) opens another blank tab; the first
   save asks for a name. `mdview notes.md` starts a new file if `notes.md` does not exist yet (created on first save)

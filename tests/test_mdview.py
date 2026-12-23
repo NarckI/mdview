@@ -8,9 +8,12 @@ import posixpath
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -1019,11 +1022,79 @@ class CommandLine(unittest.TestCase):
         self.assertIn("unknown option --bogus", r.stderr)
 
     def test_bad_options(self):
-        self.assertEqual(M.bad_options(["a.md", "--qt", "--smoke-test", "--edit", "-e", "-psn_0_123", "-", "--nope"]), ["--nope"])
+        self.assertEqual(M.bad_options(["a.md", "--qt", "--smoke-test", "--edit", "-e", "--new-window", "-n", "-psn_0_123", "-", "--nope"]), ["--nope"])
 
     def test_usage_lists_every_option(self):
-        for opt in ("--version", "--qt", "--edit", "--convert", "--export-docx", "--set-repo", "--unset-repo", "--smoke-test"):
+        for opt in ("--version", "--qt", "--edit", "--new-window", "--convert", "--export-docx", "--set-repo", "--unset-repo", "--smoke-test"):
             self.assertIn(opt, M.USAGE)
+
+
+@unittest.skipIf(sys.platform == "win32", "Unix sockets")
+class SingleWindow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "w.sock")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def serve(self, server, count, busy=False):
+        jobs = []
+
+        def loop():
+            for _ in range(count):
+                conn, _ = server.accept()
+                with conn:
+                    reply, job = M.answer_launch(conn.recv(65536), busy)
+                    conn.sendall(reply)
+                    jobs.append(job)
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        return t, jobs
+
+    def test_message(self):
+        with unittest.mock.patch.dict(os.environ, {"DESKTOP_STARTUP_ID": "x_TIME5", "XDG_ACTIVATION_TOKEN": ""}):
+            msg = M.launch_message(["a b.md", "/x/é\udcff.md"])
+        self.assertEqual(msg.count(b"\n"), 1)
+        self.assertEqual(M.read_launch(msg), ([os.path.abspath("a b.md"), "/x/é\udcff.md"], "x_TIME5", True))
+        for bad in (b"", b"[]", b"x", b'{"files": ["rel.md"], "token": "", "open": true}',
+                    b'{"files": "/a", "token": "", "open": true}', b'{"files": [], "token": 1, "open": true}'):
+            self.assertIsNone(M.read_launch(bad))
+            self.assertEqual(M.answer_launch(bad, False), (b"error\n", None))
+
+    def test_first_listens_and_later_launches_reach_it(self):
+        reply, server = M.join_instance(self.path, M.launch_message(["/a.md"]))
+        self.assertIsNone(reply)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        t, jobs = self.serve(server, 2)
+        self.assertEqual(M.join_instance(self.path, M.launch_message(["/b.md"])), ("ok", None))
+        self.assertEqual(M.join_instance(self.path, M.launch_message(["/c.md"], False)), ("ok", None))
+        t.join(5)
+        self.assertEqual(jobs[0][0], ["/b.md"])
+        self.assertIsNone(jobs[1])   # only asked if a window is there
+        server.close()
+
+    def test_busy_and_stuck_windows_are_left_alone(self):
+        _, server = M.join_instance(self.path, M.launch_message([]))
+        t, jobs = self.serve(server, 1, busy=True)
+        self.assertEqual(M.join_instance(self.path, M.launch_message(["/b.md"])), ("busy", None))
+        t.join(5)
+        self.assertEqual(jobs, [None])
+        self.assertEqual(M.join_instance(self.path, M.launch_message(["/b.md"]), wait=0.2), ("", None))
+        server.close()
+
+    def test_socket_left_by_a_dead_window(self):
+        M.join_instance(self.path, M.launch_message([]))[1].close()
+        self.assertTrue(os.path.exists(self.path))
+        reply, server = M.join_instance(self.path, M.launch_message([]))
+        self.assertIsNone(reply)
+        server.close()
+
+    def test_name_depends_on_settings_folder_and_display(self):
+        name = M.instance_name("gtk")
+        self.assertNotEqual(name, M.instance_name("qt"))
+        with unittest.mock.patch.dict(os.environ, {"DISPLAY": ":123"}):
+            self.assertNotEqual(name, M.instance_name("gtk"))
 
 
 class SelfUpdate(unittest.TestCase):

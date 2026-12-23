@@ -5489,6 +5489,15 @@ class ReadingWindow:
         else:
             self.open_path(path)
 
+    def open_launch(self, files, token):
+        """Files from another launch of mdview (or none: it only asked for the window)."""
+        self.come_forward(token)
+        blank = self.docs[0] if len(self.docs) == 1 else None
+        for p in files:
+            self.open_argument(p)
+        if blank and len(self.docs) > 1 and not (blank.path or blank.dirty or blank.text()):
+            self.close_doc(blank)   # the untouched tab of a window opened without a file
+
     def printable(self, d):
         if not d or d.load_failed or d not in self.docs:
             return False
@@ -5680,7 +5689,8 @@ class ReadingWindow:
         d.js("mdJump(%d)" % index)
 
 
-def run(argv):
+def run(argv, server=None):
+    """The GTK window. server: the socket from join_instance that later launches send their files to."""
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
@@ -7971,6 +7981,44 @@ def run(argv):
                 self.message("The update could not be installed:\n" + "\n".join(out[-6:]) + hint)
             return False
 
+        def come_forward(self, token):
+            """Raise the window for the user's new launch. Without the launch's time stamp the desktop would
+            only show a "window is ready" notice."""
+            stamp = re.search(r"_TIME(\d+)", token)
+            when = int(stamp.group(1)) if stamp else Gdk.CURRENT_TIME
+            if token:
+                self.set_startup_id(token)
+            elif self.get_window() is not None and "X11" in type(self.get_window()).__name__:
+                try:
+                    gi.require_version("GdkX11", "3.0")
+                    from gi.repository import GdkX11
+                    when = GdkX11.x11_get_server_time(self.get_window())
+                except (ImportError, ValueError):
+                    pass
+            self.deiconify()
+            self.present_with_time(when)
+
+        def on_launch(self, fd, condition):
+            """Another launch connected to our socket: answer at once, then open its files."""
+            try:
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(1)
+                    data = b""
+                    while not data.endswith(b"\n") and len(data) < LAUNCH_MAX:
+                        part = conn.recv(65536)
+                        if not part:
+                            break
+                        data += part
+                    busy = any(t.get_modal() and t.get_visible() for t in Gtk.Window.list_toplevels())
+                    reply, job = answer_launch(data, busy)
+                    conn.sendall(reply)
+            except OSError:
+                return True
+            if job:
+                GLib.idle_add(lambda: self.open_launch(*job) and False)
+            return True
+
         def apply_update(self):
             """Restart on the repo's version, reopening the current tabs (or, with no newer repo code,
             offer the newer GitHub release). Nothing happens automatically."""
@@ -7988,6 +8036,7 @@ def run(argv):
             docs = [self.doc_for(self.notebook.get_nth_page(i)) for i in range(self.notebook.get_n_pages())]
             docs = [d for d in docs if d is not None and d.path]
             os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
+            os.environ["MDVIEW_RESTARTED"] = "1"
             try:
                 py = sys.executable or "python3"
                 os.execv(py, [py, src] + [d.path for d in docs])
@@ -8061,6 +8110,8 @@ def run(argv):
 
     w = Viewer()
     w.show_all()
+    if server is not None:
+        GLib.io_add_watch(server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, w.on_launch)
     if len(argv) > 1:
         for p in argv[1:]:
             w.open_argument(p)
@@ -8081,15 +8132,15 @@ def run(argv):
     Gtk.main()
 
 
-def run_qt(argv):
+def run_qt(argv, single=False):
     """The same app on Qt (PySide6 + QtWebEngine): used on Windows and macOS, where GTK's WebKit is not
     available, and on Linux with --qt. Everything below the window (rendering, scroll-sync tree, find,
-    conversion) is shared with the GTK version above."""
-    from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QUrl, Signal, Slot
+    conversion) is shared with the GTK version above. single: use the window that is already open, if any."""
+    from PySide6.QtCore import QEvent, QLockFile, QObject, QPoint, Qt, QTimer, QUrl, Signal, Slot
     from PySide6.QtGui import (QColor, QDesktopServices, QFontDatabase, QGuiApplication, QIcon, QKeySequence,
                                QPalette, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                                QTextDocument, QTextOption)
-    from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkAccessManager, QNetworkReply, QNetworkRequest
     from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
                                          QWebEngineUrlRequestInterceptor)
     from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -9946,6 +9997,38 @@ def run_qt(argv):
             if not self.mouse_nav(ev.button()):
                 super().mousePressEvent(ev)
 
+        def come_forward(self, token):
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+        def serve(self, server):
+            """Take the files of later launches (join_instance_qt)."""
+            self.server = server
+            server.newConnection.connect(self.on_launch)
+            self.on_launch()   # one may have connected while the window was being made
+
+        def on_launch(self):
+            while self.server.hasPendingConnections():
+                s = self.server.nextPendingConnection()
+                s.disconnected.connect(s.deleteLater)
+                s.readyRead.connect(functools.partial(self.on_launch_data, s))
+                self.on_launch_data(s)
+
+        def on_launch_data(self, s):
+            if not s.canReadLine():
+                if s.bytesAvailable() > LAUNCH_MAX:
+                    s.abort()
+                return
+            busy = QApplication.activeModalWidget() is not None or getattr(self, "updating", False)
+            reply, job = answer_launch(bytes(s.readLine()), busy)
+            s.write(reply)
+            s.flush()
+            s.disconnectFromServer()
+            if job:
+                RELAY.call.emit(lambda: self.open_launch(*job))
+
         def open_from_os(self, path):
             """A file opened from Finder: replaces the untouched blank tab shown at startup."""
             blank = self.docs[0] if len(self.docs) == 1 else None
@@ -10484,6 +10567,7 @@ def run_qt(argv):
             paths = [d.path for d in docs if d is not None and d.path]
             for d in self.docs:
                 d.editor.document().setModified(False)
+            os.environ["MDVIEW_RESTARTED"] = "1"
             try:
                 py = sys.executable or "python3"
                 os.execv(py, [py, src, "--qt"] + paths)
@@ -10565,6 +10649,35 @@ def run_qt(argv):
                 return True
             return super().event(ev)
 
+    def join_instance_qt(message):
+        """join_instance on Qt's local sockets, which also work on Windows: (reply, None) or (None, server)."""
+        name = instance_name("qt") if sys.platform == "win32" else instance_path("qt")
+        os.makedirs(cache_home(), exist_ok=True)
+        lock = QLockFile(os.path.join(cache_home(), instance_name("qt") + ".lock"))
+        lock.tryLock((LAUNCH_WAIT + 2) * 1000)
+        try:
+            if sys.platform == "win32":   # let the running window take the focus this launch was given
+                import ctypes
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            s = QLocalSocket()
+            s.connectToServer(name)
+            if s.waitForConnected(1000):
+                s.write(message)
+                end, reply = time.monotonic() + LAUNCH_WAIT, b""
+                while not reply.endswith(b"\n") and time.monotonic() < end:
+                    if s.waitForReadyRead(max(1, int((end - time.monotonic()) * 1000))):
+                        reply += bytes(s.readAll())
+                    elif s.state() != QLocalSocket.LocalSocketState.ConnectedState:
+                        break
+                if reply or s.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                    return reply.decode("ascii", "replace").strip(), None
+            QLocalServer.removeServer(name)   # left behind by a window that is gone
+            server = QLocalServer(app)
+            server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+            return None, server if server.listen(name) else None
+        finally:
+            lock.unlock()
+
     def smoke_test(w):
         """--smoke-test: render a sample page in the real window and quit with 0 if it worked, 1 if
         not. The release workflow runs it on every built app, so a bundle missing a library or a
@@ -10641,6 +10754,18 @@ def run_qt(argv):
     if not getattr(app, "share_guard", None):
         app.share_guard = ShareGuard(app)
         QWebEngineProfile.defaultProfile().setUrlRequestInterceptor(app.share_guard)
+    files = [a for a in argv[1:] if not a.startswith("-psn_")]   # macOS adds -psn_... when started from Finder
+    server = None
+    if single:
+        # The Windows installer's restart has its tabs in REOPEN_FILE: they open here too.
+        forward = not restarted() and (bool(files) or not os.path.exists(REOPEN_FILE))
+        try:
+            reply, server = join_instance_qt(launch_message(files, forward))
+        except OSError as e:
+            log_error("Single window: " + type(e).__name__)
+            reply = None
+        if reply == "ok" and forward:
+            return 0
     icon = app_icon_path()
     if icon:
         app.setWindowIcon(QIcon(icon))
@@ -10648,7 +10773,8 @@ def run_qt(argv):
     w = Viewer()
     app.win = w
     w.show()
-    files = [a for a in argv[1:] if not a.startswith("-psn_")]   # macOS adds -psn_... when started from Finder
+    if server is not None:
+        w.serve(server)
     if files:
         for p in files:
             w.open_argument(p)
@@ -10674,19 +10800,113 @@ def run_qt(argv):
     return app.exec()
 
 
+# ---------- one window (a new launch hands its files to the window that is already open) ----------
+# The running window listens on a local socket (a named pipe on Windows). A launch sends one JSON line and waits for
+# "ok" (it can exit) or "busy" (a dialog is open: it opens its own window, as it does when nobody answers in time).
+LAUNCH_WAIT = 8   # seconds; a window that is still starting answers late
+LAUNCH_MAX = 1 << 20
+
+
+def instance_name(ui):
+    """One name per settings folder and display, so tests and other sessions never reach the user's window."""
+    key = [os.path.realpath(config_home()), os.environ.get("DISPLAY", ""), os.environ.get("WAYLAND_DISPLAY", ""), ui]
+    return "mdview-" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+
+
+def instance_path(ui):
+    """Where that socket is (Windows has no file for it: only the name is used)."""
+    folder = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isdir(folder):
+        folder = cache_home()
+        os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, instance_name(ui) + ".sock")
+
+
+def launch_message(files, forward=True):
+    """What a launch sends. forward=False only asks whether a window is there."""
+    token = os.environ.get("XDG_ACTIVATION_TOKEN") or os.environ.get("DESKTOP_STARTUP_ID") or ""
+    return json.dumps({"files": [os.path.abspath(p) for p in files], "token": token, "open": forward}).encode() + b"\n"
+
+
+def read_launch(data):
+    """(files, token, open) from a launch_message, or None if it isn't one."""
+    try:
+        msg = json.loads(data)
+        files, token = msg["files"], msg["token"]
+        if isinstance(token, str) and isinstance(files, list) and all(isinstance(p, str) and os.path.isabs(p) for p in files):
+            return files, token, msg["open"] is True
+    except (ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def answer_launch(data, busy):
+    """The running window's reply to a launch: (reply, (files, token) to open or None)."""
+    msg = read_launch(data)
+    if msg is None:
+        return b"error\n", None
+    files, token, wanted = msg
+    if not wanted:
+        return b"ok\n", None
+    return (b"busy\n", None) if busy else (b"ok\n", (files, token))
+
+
+def send_launch(path, message, wait=LAUNCH_WAIT):
+    """The running window's reply; "" if it doesn't answer in time, None if there is no window."""
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(wait)
+        try:
+            s.connect(path)
+            s.sendall(message)
+            return s.recv(64).decode("ascii", "replace").strip() or None   # closed without a reply: it is exiting
+        except TimeoutError:
+            return ""
+        except OSError:
+            return None
+
+
+def join_instance(path, message, wait=LAUNCH_WAIT):
+    """(reply, None) from the window that is already open, or (None, socket) after becoming that window.
+    The lock keeps launches at the same moment (several files opened at once) from all becoming it."""
+    import fcntl
+    import socket
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reply = send_launch(path, message, wait)
+        if reply is not None:
+            return reply, None
+        try:
+            os.unlink(path)   # left behind by a window that is gone
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(path)
+            os.chmod(path, 0o600)
+            s.listen(32)
+        except OSError:
+            s.close()
+            raise
+        return None, s
+
+
 USAGE = """\
 Usage: mdview [OPTIONS] [FILE...]
 
 A directory opens in the folder sidebar.
-Markdown viewer and editor with GitHub-style rendering. Each FILE opens in its own tab;
-with none, a blank document opens. A FILE that does not exist yet is created on the first
+Markdown viewer and editor with GitHub-style rendering. Each FILE opens in its own tab,
+in the mdview window that is already open if there is one. With no FILE, that window comes
+to the front, or a blank document opens in a new one. A FILE that does not exist yet is created on the first
 save. .docx and .odt files are converted to Markdown first.
 
 Options:
   -h, --help                 show this help and exit
   -V, --version              show the version and exit
   --qt                       use the Qt window instead of GTK (Linux; same as MDVIEW_UI=qt)
-  -e, --edit                 open the files with the editor shown (live preview)
+  -n, --new-window           open a separate window
+  -e, --edit                 open the files with the editor shown (live preview), in a separate
+                             window; returns when it is closed, so EDITOR="mdview --edit" works
   --export-docx IN.md [-o OUT.docx] [--force]
                              export Markdown to Word without opening a window
   -c, --convert IN [-o OUT] [-f]
@@ -10705,7 +10925,7 @@ Environment:
 Settings are kept in %s.
 """
 
-WINDOW_OPTIONS = ("--qt", "--smoke-test", "--edit", "-e")
+WINDOW_OPTIONS = ("--qt", "--smoke-test", "--edit", "-e", "--new-window", "-n")
 
 
 def bad_options(args):
@@ -10734,6 +10954,11 @@ def export_docx_cli(args):
     except Exception as exc:
         print(f"Could not export Word document: {exc}", file=sys.stderr)
         return 1
+
+
+def restarted():
+    """True (once) after an in-app update restarted mdview: its tabs reopen here, not in another window."""
+    return os.environ.pop("MDVIEW_RESTARTED", "") == "1"
 
 
 def main():
@@ -10766,6 +10991,9 @@ def main():
     if any(a in ("--edit", "-e") for a in argv[1:]):
         argv = [argv[0]] + [a for a in argv[1:] if a not in ("--edit", "-e")]
         os.environ["MDVIEW_START_EDIT"] = "1"   # read (and cleared) by run() / run_qt()
+    # --edit waits for its window like any $EDITOR, so it neither joins another window nor takes files for one.
+    separate = os.environ.get("MDVIEW_START_EDIT") == "1" or any(a in ("--new-window", "-n", "--smoke-test") for a in argv[1:])
+    argv = [argv[0]] + [a for a in argv[1:] if a not in ("--new-window", "-n")]
     ui = os.environ.get("MDVIEW_UI", "")
     if "--qt" in argv[1:]:
         argv.remove("--qt")
@@ -10782,10 +11010,19 @@ def main():
             except (ImportError, ValueError):
                 ui = "qt"
         if ui == "qt" or not sys.platform.startswith("linux"):
-            rc = run_qt(argv)
+            rc = run_qt(argv, not separate)
             sys.exit(rc if isinstance(rc, int) else 0)
-        else:
-            run(argv)
+        server = None
+        if not separate:
+            forward = not restarted()
+            try:
+                reply, server = join_instance(instance_path("gtk"), launch_message(argv[1:], forward))
+            except OSError as e:
+                log_error("Single window: " + type(e).__name__)
+                reply = None
+            if reply == "ok" and forward:
+                return
+        run(argv, server)
     except Exception:
         sys.excepthook(*sys.exc_info())
         sys.exit(1)
