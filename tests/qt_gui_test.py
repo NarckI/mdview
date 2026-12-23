@@ -86,6 +86,35 @@ d = w.doc
 check(until(lambda: js(d, "var h=document.querySelector('h1');return h&&h.textContent") == "Title A"), "renders the file")
 check(w.windowTitle() == "a.md - mdview", "window title")
 
+def new_reading_test(w):
+    from reading_change_checks import change_checks, same_file_link_checks, wiki_checks, folder_watch_checks
+
+    def insert_top(d, text):
+        cursor = QTextCursor(d.editor.document())
+        cursor.insertText(text)
+
+    change_checks(w, M, D, check, until, js, insert_top)
+    same_file_link_checks(w, D, check, until, js, insert_top)
+    wiki_checks(w, D, check, until, js)
+    folder_watch_checks(w, D, check, lambda node: node.setExpanded(False))
+
+
+def finish():
+    print("\n%d failure(s)" % len(fails))
+    for d in w.docs:
+        d.editor.document().setModified(False)
+    w.close()
+    sys.exit(1 if fails else 0)
+
+
+# Without MDVIEW_QT_PART everything runs in one window. run_all.py runs the parts at the same time:
+# 2 = new_reading_test, 1 = the rest.
+PART = os.environ.get("MDVIEW_QT_PART")
+if PART == "2":
+    new_reading_test(w)
+    finish()
+
+
 def keyboard_checks(w):
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QAccessible
@@ -715,18 +744,6 @@ with open(bad, "rb") as f:
 d.load(bad)
 check(not d.load_failed and d.mtime, "successful reload enables saving again")
 
-def new_reading_test(w):
-    from reading_change_checks import change_checks, wiki_checks, folder_watch_checks
-
-    def insert_top(d, text):
-        cursor = QTextCursor(d.editor.document())
-        cursor.insertText(text)
-
-    change_checks(w, M, D, check, until, js, insert_top)
-    wiki_checks(w, D, check, until, js)
-    folder_watch_checks(w, D, check)
-
-
 def folder_test(w):
     root = os.path.join(D, "sidebar")
     sub = os.path.join(root, "Notes")
@@ -830,12 +847,9 @@ cancel = patch.object(QPrintDialog, "exec", return_value=0)
 print_checks(w, D, check, until, js, cancel)
 reading_test(w)
 folder_test(w)
-new_reading_test(w)
+if not PART:
+    new_reading_test(w)
 from github_checks import github_checks
 github_checks(M, w, D, check, until, js)
 
-print("\n%d failure(s)" % len(fails))
-for d in w.docs:
-    d.editor.document().setModified(False)
-w.close()
-sys.exit(1 if fails else 0)
+finish()

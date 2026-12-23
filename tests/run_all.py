@@ -25,16 +25,17 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QT_PYTHON = os.environ.get("MDVIEW_QT_PYTHON") or sys.executable
 TIMEOUT = 300
-GTK_PARTS = "123"   # the parts in SECTIONS of gui_test.py; run at the same time because the whole takes minutes
+GTK_PARTS = "123"   # the parts in SECTIONS of gui_test.py (Qt has two); run at the same time because the whole takes minutes
 SUITES = {
     "unit": [sys.executable, "-u", "-m", "unittest", "discover", "tests"],
     **{"gtk" + part: [sys.executable, "-u", "tests/gui_test.py"] for part in GTK_PARTS},
-    "qt": [QT_PYTHON, "-u", "tests/qt_gui_test.py"],
+    **{"qt" + part: [QT_PYTHON, "-u", "tests/qt_gui_test.py"] for part in "12"},
     "mobile": ["node", "--test", "test/*.test.js"],
 }
-GTK = ["gtk" + part for part in GTK_PARTS]
+GTK, QT = ["gtk" + part for part in GTK_PARTS], ["qt1", "qt2"]
 EXTRA_ENV = {**{"gtk" + part: {"MDVIEW_GTK_PART": part} for part in GTK_PARTS},
-             "qt": {"QT_QPA_PLATFORM": "offscreen", "QTWEBENGINE_CHROMIUM_FLAGS": "--disable-gpu"}}
+             **{"qt" + part: {"MDVIEW_QT_PART": part, "QT_QPA_PLATFORM": "offscreen",
+                              "QTWEBENGINE_CHROMIUM_FLAGS": "--disable-gpu"} for part in "12"}}
 
 
 X_SERVER = next(([path, *args] for path, args in [
@@ -58,7 +59,7 @@ def start_x():
 def cannot_run(name):
     if name in GTK and not X_SERVER and not os.environ.get("DISPLAY"):
         return "needs an X11 display"
-    if name == "qt" and subprocess.run([QT_PYTHON, "-c", "import PySide6"], capture_output=True).returncode:
+    if name in QT and subprocess.run([QT_PYTHON, "-c", "import PySide6"], capture_output=True).returncode:
         return "no PySide6 in " + QT_PYTHON + " (set MDVIEW_QT_PYTHON)"
     if name == "mobile" and not os.path.isdir(os.path.join(ROOT, "mobile", "node_modules")):
         return "run npm ci in mobile/ first"
@@ -89,15 +90,18 @@ def start(name, logs, servers):
 
 
 def summary(name, text):
-    """One line saying how much really ran."""
-    if name in GTK + ["qt"]:
-        return "%d checks passed" % len(re.findall(r"^PASS ", text, re.M))
-    found = re.findall(r"^Ran .*|^\S+ pass \d+", text, re.M)
-    return found[-1] if found else "no summary found"
+    """How many tests ran, and one line about it."""
+    if name in GTK + QT:
+        count, skipped = len(re.findall(r"^PASS ", text, re.M)), 0
+    else:
+        ran = re.findall(r"^Ran (\d+) |^\S+ pass (\d+)$", text, re.M)
+        count = int("".join(ran[-1])) if ran else 0
+        skipped = sum(int(n) for n in re.findall(r"skipped[= ](\d+)", text))
+    return count - skipped * (name == "unit"), "%d tests" % count + (", %d of them SKIPPED" % skipped if skipped else "")
 
 
 def main(names):
-    names = [part for n in names for part in (GTK if n == "gtk" else [n])]
+    names = [part for n in names for part in ({"gtk": GTK, "qt": QT}.get(n, [n]))]
     unknown = [n for n in names if n not in SUITES]
     if unknown:
         sys.exit("Unknown suite: %s (choose from %s)" % (", ".join(unknown), ", ".join(SUITES)))
@@ -138,13 +142,14 @@ def run(names, logs, began, running, bad, servers):
             with open(os.path.join(logs, name + ".log"), errors="replace") as f:
                 text = f.read()
             opened = launchers(os.path.join(logs, name), "--check")
-            ok = not late and proc.returncode == 0 and opened.returncode == 0
-            print("%s %-7s %4.0f s  %s" % ("ok     " if ok else "FAILED ", name, took, summary(name, text)), flush=True)
+            count, line = summary(name, text)
+            ok = not late and proc.returncode == 0 and opened.returncode == 0 and count > 0
+            print("%s %-7s %4.0f s  %s" % ("ok     " if ok else "FAILED ", name, took, line), flush=True)
             if ok:
                 continue
             bad.append(name)
             lines = [ln for ln in text.splitlines() if re.match(r"FAIL|ERROR|not ok|✖|Traceback|\w*Error:", ln)]
-            for line in ["stopped after %d s" % TIMEOUT] * late + lines[:20] + opened.stdout.splitlines() * bool(opened.returncode):
+            for line in ["nothing ran"] * (not count) + ["stopped after %d s" % TIMEOUT] * late + lines[:20] + opened.stdout.splitlines() * bool(opened.returncode):
                 print("    " + line)
 
 

@@ -101,13 +101,13 @@ mark.mdfind.cur { background:#ff7a00 !important; color:#fff !important; box-shad
 .mdnew { background:var(--new-bg); box-shadow:-5px 0 0 var(--bg), -8px 0 0 var(--new); }
 tr.mdnew:nth-child(n) { background:var(--new-bg); box-shadow:none; } tr.mdnew > :first-child { box-shadow:inset 4px 0 0 var(--new); }
 .mdcut { box-shadow:0 -3px 0 var(--cut); } .mdcut-end { box-shadow:0 3px 0 var(--cut); }
-#mdchanges { position:fixed; right:16px; bottom:16px; z-index:8; display:flex; align-items:center; gap:4px;
+.md-changes { position:fixed; right:16px; bottom:16px; z-index:8; display:flex; align-items:center; gap:4px;
              padding:4px 6px 4px 12px; border-radius:8px; background:var(--bg); color:var(--fg);
              border:1px solid var(--new); font:13px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;
              box-shadow:0 2px 8px rgba(0,0,0,.25); -webkit-user-select:none; user-select:none; }
-#mdchanges button { font:inherit; min-width:28px; padding:2px 6px; border:0; border-radius:6px; cursor:pointer;
+.md-changes button { font:inherit; min-width:28px; padding:2px 6px; border:0; border-radius:6px; cursor:pointer;
                     background:none; color:var(--fg); }
-#mdchanges button:hover, #mdchanges button:focus { background:var(--code); }
+.md-changes button:hover, .md-changes button:focus { background:var(--code); }
 blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25em solid var(--border); }
 article blockquote.markdown-alert { color:var(--fg); border-left-color:var(--alert-color); padding:.5em 1em; }
 .markdown-alert-note { --alert-color:var(--link); }
@@ -141,7 +141,7 @@ img { max-width:100%; } hr { border:0; border-top:1px solid var(--border); margi
   :root, :root[data-theme="dark"], :root:not([data-theme="light"]) {""" + LIGHT_COLORS + """ }
   body { padding:0; }
   article { max-width:none !important; }
-  .btn-copy, #mdchanges { display:none; }
+  .btn-copy, .md-changes { display:none; }
   .mdnew, .mdcut, .mdcut-end, tr.mdnew > :first-child { background:none; box-shadow:none; }
   tr.mdnew:nth-child(n) { background:none; } tr.mdnew:nth-child(2n) { background:var(--code); }
   mark.mdfind, mark.mdfind.cur { background:transparent !important; color:inherit !important; box-shadow:none; }
@@ -417,9 +417,10 @@ function mdSplices(ops, starts, total, msg) {
   mdFindRefresh();
 }
 /* What changed since the file was last read. Python sends r = [[first line, line after the last], ...]
-   (see change_ranges): a, a = something was removed just before line a; -1, -1 = removed at the end.
+   (see change_ranges): a, a = something was removed just before line a; -1, -1 = removed at the end;
+   -2, label = a footnote changed.
    A block is marked if one of its lines changed, a table by row. groups: the elements of each change. */
-var MDC = {r: [], groups: [], cur: -1};
+var MDC = {r: [], groups: [], cur: -1, bar: null};
 function mdChanges(r) { MDC.r = r; MDC.cur = -1; mdMarkChanges(); }
 function mdMarkChanges() {
   var old = document.querySelectorAll('.mdnew, .mdcut, .mdcut-end'), i, k;
@@ -431,7 +432,8 @@ function mdMarkChanges() {
       if (!(an[i + 1] && an[i + 1][0] === an[i][0] && an[i][1].contains(an[i + 1][1]))) bl.push(an[i]);
     for (k = 0, i = 0; k < MDC.r.length && bl.length; k++) {
       var a = MDC.r[k][0], b = MDC.r[k][1], els = [], cls = 'mdnew';
-      if (a < 0) { els = [bl[bl.length - 1][1]]; cls = 'mdcut-end'; }
+      if (a === -2) { var fn = document.getElementById('fn:' + b); if (fn) els = [fn]; }
+      else if (a < 0) { els = [bl[bl.length - 1][1]]; cls = 'mdcut-end'; }
       else {
         while (i + 1 < bl.length && bl[i + 1][0] <= a) i++;   /* the block line a is in */
         if (a === b && bl[i][0] === a) { els = [bl[i][1]]; cls = 'mdcut'; }
@@ -459,10 +461,10 @@ function mdRows(block, a, b) {
   return out.length ? out : [el];
 }
 function mdChangeBar() {
-  var bar = document.getElementById('mdchanges'), n = MDC.groups.length;
-  if (!n) { if (bar) bar.remove(); return; }
+  var bar = MDC.bar, n = MDC.groups.length;   /* not by id: a heading can have any id */
+  if (!n) { if (bar) bar.remove(); MDC.bar = null; return; }
   if (!bar) {
-    bar = document.createElement('div'); bar.id = 'mdchanges';
+    bar = MDC.bar = document.createElement('div'); bar.className = 'md-changes';
     bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Changes since you last read this file');
     bar.title = 'Changed since you last read this file';
     var text = document.createElement('span'); text.setAttribute('role', 'status'); bar.appendChild(text);
@@ -916,7 +918,27 @@ def wikilinks_to_anchors(text):
 # [[1]][ref], x[[i]] or shell tests ([[ -f x ]]).
 WIKI_RE = r"(?<![!\[\w\\])\[\[(?![\s#])([^\[\]|\n\\]+)(?:\\?\|([^\[\]\n]*))?\]\](?![(\[\]])"
 WIKI_FILE_RE = re.compile(r"\.(md|markdown|txt|html?|pdf|png|jpe?g|gif|svg|webp)$", re.I)
-WIKI_EXPORT_RE = re.compile(r'(<a href="[^"]*)\?wiki(?=[#"])')
+WIKI_EXPORT_RE = re.compile(r'(<a href="(?!//)[^":?]*)\?wiki(?=[#"])')
+
+
+def inside_markup(text, start, end):
+    """True inside an HTML tag, such as an alt text, or inside the label, address or title of a link."""
+    cut = max(0, start - 1000)   # far enough for real markup; a paragraph can hold hundreds of links
+    text, start, end = text[cut:end + 1000], start - cut, end - cut
+    if re.search(r"\]\([^)\n]*$", text[:start]) or any(m.start() < start < m.end() for m in re.finditer(r"<[A-Za-z/!][^<>]*>", text)):
+        return True
+    depth, left = 0, start - 1
+    while left >= 0 and depth >= 0:
+        depth += (text[left] == "]") - (text[left] == "[")
+        left -= 1
+    if depth >= 0:
+        return False
+    depth = 0
+    for k in range(end, len(text)):
+        depth += (text[k] == "[") - (text[k] == "]")
+        if depth < 0:
+            return text[k + 1:k + 2] in ("(", "[")
+    return False
 
 
 def wiki_href(target, label=None):
@@ -924,8 +946,8 @@ def wiki_href(target, label=None):
     "?wiki" tells the click that the note may be in another folder (see ReadingDoc.follow_note)."""
     name, _, heading = target.partition("#")
     name = name.strip().lstrip("/")
-    if not name or name.isdigit():   # [[1]] is far more often a citation than a note
-        return None, None
+    if not name or name[0] in "^:" or (re.fullmatch(r"[\d\s,;–-]+", name) and not re.fullmatch(r"\d{4}-\d\d-\d\d", name)):
+        return None, None   # [[^1]] is a footnote, [[1]] and [[1, 3-5]] citations; [[2026-12-24]] is a daily note
     if not WIKI_FILE_RE.search(name):
         name += ".md"
     href = urllib.parse.quote(name) + ("?wiki" if name.lower().endswith((".md", ".markdown")) else "")
@@ -1069,7 +1091,7 @@ def gfm_extension():
 
         def handleMatch(self, m, data):
             href, label = wiki_href(m.group(1), m.group(2))
-            if not href or m.group(1).lower() in self.md.references:   # [[1]] with "[1]: url" below
+            if not href or m.group(1).lower() in self.md.references or inside_markup(data, m.start(0), m.end(0)):
                 return None, None, None
             a = ET_.Element("a", {"href": href})
             a.text = AtomicString(label)
@@ -3446,7 +3468,7 @@ def text_change(old, new):
 # made while the file was closed are marked too.
 SEEN_FILES = 500         # files remembered; the ones not read for longest go first
 SEEN_LINES = 100000      # longer files aren't remembered
-DIFF_WORK = 3000000      # pairs of equal lines; a differing stretch with more counts as one change (it would take seconds)
+DIFF_AREA = 20000        # old lines x new lines that difflib compares at once
 
 
 class Changes(NamedTuple):
@@ -3458,22 +3480,61 @@ class Changes(NamedTuple):
 
 
 def line_steps(old, new):
-    """difflib opcodes that turn one list of line hashes into the other, in bounded time."""
-    n = min(len(old), len(new))
-    a = next((i for i in range(n) if old[i] != new[i]), n)
-    b = next((i for i in range(n - a) if old[-1 - i] != new[-1 - i]), n - a)
-    x, y = old[a:len(old) - b], new[a:len(new) - b]
-    steps = [("equal", 0, a, 0, a)] if a else []
-    many, more = collections.Counter(x), collections.Counter(y)
-    if sum(count * more[key] for key, count in many.items()) > DIFF_WORK:
-        steps.append(("replace", a, a + len(x), a, a + len(y)))
-    elif x or y:
-        # autojunk skips very common lines ("}", "|"), which would make long texts slow to compare
-        found = difflib.SequenceMatcher(None, x, y, autojunk=max(len(x), len(y)) > 400).get_opcodes()
-        steps += [(tag, i + a, j + a, k + a, m + a) for tag, i, j, k, m in found]
-    if b:
-        steps.append(("equal", len(old) - b, len(old), len(new) - b, len(new)))
+    """Steps like difflib's opcodes that turn one list of line hashes into the other, in bounded time. difflib alone
+    takes minutes when every other line of a long file changed, so lines that occur once in both versions are paired
+    first and difflib only compares the short stretches between them."""
+    steps = []
+
+    def compare(a, b, c, d, depth):
+        start = 0
+        while a + start < b and c + start < d and old[a + start] == new[c + start]:
+            start += 1
+        if start:
+            steps.append(("equal", a, a + start, c, c + start))
+        a, c, end = a + start, c + start, 0
+        while a < b - end and c < d - end and old[b - 1 - end] == new[d - 1 - end]:
+            end += 1
+        b, d = b - end, d - end
+        if a == b or c == d:
+            if a < b or c < d:
+                steps.append(("delete" if a < b else "insert", a, b, c, d))
+        elif (b - a) * (d - c) <= DIFF_AREA:
+            found = difflib.SequenceMatcher(None, old[a:b], new[c:d], autojunk=False).get_opcodes()
+            steps.extend((tag, i + a, j + a, k + c, m + c) for tag, i, j, k, m in found)
+        else:
+            pairs = unique_pairs(old, a, b, new, c, d) if depth < 10 else []
+            if not pairs:
+                steps.append(("replace", a, b, c, d))
+            else:
+                for i, k in pairs:
+                    compare(a, i, c, k, depth + 1)
+                    steps.append(("equal", i, i + 1, k, k + 1))
+                    a, c = i + 1, k + 1
+                compare(a, b, c, d, depth + 1)
+        if end:
+            steps.append(("equal", b, b + end, d, d + end))
+
+    compare(0, len(old), 0, len(new), 0)
     return steps
+
+
+def unique_pairs(old, a, b, new, c, d):
+    """Positions of lines that occur once in old[a:b] and once in new[c:d]: the longest run in the same order."""
+    many, more = collections.Counter(old[a:b]), collections.Counter(new[c:d])
+    where = {new[k]: k for k in range(c, d) if more[new[k]] == 1}
+    tops, ends, before = [], [], {}   # longest increasing subsequence
+    for i in range(a, b):
+        k = where.get(old[i]) if many[old[i]] == 1 else None
+        if k is None:
+            continue
+        at = bisect.bisect_left(tops, k)
+        before[i, k] = ends[at - 1] if at else None
+        tops[at:at + 1], ends[at:at + 1] = [k], [(i, k)]
+    out, pair = [], ends[-1] if ends else None
+    while pair:
+        out.append(pair)
+        pair = before[pair]
+    return out[::-1]
 
 
 def track_changes(before, text, mark=True):
@@ -3501,23 +3562,56 @@ def track_changes(before, text, mark=True):
     return Changes(keys, lines, frozenset(new), frozenset(cut))
 
 
-def change_ranges(changes):
+DEFINITION_RE = re.compile(r"^ {0,3}\[(\^?)([^\]\n]+)\]:", re.M)
+
+
+def definition_lines(text):
+    """{line: footnote label, or "" for a link definition}: lines that aren't drawn where they are written."""
+    if not DEFINITION_RE.search(text):
+        return {}
+    out, label, fence, blank = {}, None, None, True
+    for n, line in enumerate(text.split("\n")):
+        m = FENCE_RE.match(line)
+        if m:
+            label = None
+            fence = m.group(1) if fence is None else None if line.rstrip(" ") == fence else fence
+        if fence is not None or m:
+            continue
+        d = DEFINITION_RE.match(line)
+        if d:
+            label = d.group(2) if d.group(1) else ""
+        elif line.strip() and not (label and (line[:1] == "\t" or line[:4] == "    " or not blank)):
+            label = None   # not a further line of a footnote
+        if label is not None and line.strip():
+            out[n] = label
+        blank = not line.strip()
+    return out
+
+
+def change_ranges(changes, text=""):
     """[[first line, line after the last], ...] for mdChanges in the page: neighbouring new lines as one range,
-    [n, n] where something was removed before line n and [-1, -1] if that was at the end."""
-    if not changes:
+    [n, n] where something was removed before line n, [-1, -1] if that was at the end and [-2, label] for a changed
+    footnote."""
+    if not changes or not (changes.new or changes.cut):
         return []
-    out, last = [], None
+    out, last, notes = [], None, []
+    elsewhere = definition_lines(text)
     for k in sorted(changes.new):
+        line = changes.lines[k]
+        if line in elsewhere:
+            if elsewhere[line] and [-2, elsewhere[line]] not in notes:
+                notes.append([-2, elsewhere[line]])
+            continue
         if last is not None and k == last + 1:
-            out[-1][1] = changes.lines[k] + 1
+            out[-1][1] = line + 1
         else:
-            out.append([changes.lines[k], changes.lines[k] + 1])
+            out.append([line, line + 1])
         last = k
     # A removal right next to a new line is part of the same rewrite.
     cuts = [k for k in changes.cut if k not in changes.new and k - 1 not in changes.new]
-    out += [[changes.lines[k]] * 2 for k in cuts if k < len(changes.keys)]
+    out += [[changes.lines[k]] * 2 for k in cuts if k < len(changes.keys) and changes.lines[k] not in elsewhere]
     out.sort()
-    return out + [[-1, -1]] * (len(changes.keys) in cuts and bool(changes.keys))
+    return out + [[-1, -1]] * (len(changes.keys) in cuts and bool(changes.keys)) + notes
 
 
 def seen_file(path):
@@ -5201,7 +5295,9 @@ class ReadingDoc:
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
     disk_newer = False   # another program changed the file while this tab has unsaved edits (tab shows a warning)
 
-    changes = None       # Changes: what is marked in this tab, or None if this file isn't tracked
+    changes = None       # Changes: what is marked in this tab, for the text on screen
+    disk = None          # Changes without marks: the version of the file last loaded or saved (None: not tracked)
+    held = None          # marks put aside while the file is empty or unreadable
     seen_keys = None     # the version last written with save_seen
 
     def current_text(self):
@@ -5209,36 +5305,48 @@ class ReadingDoc:
 
     def open_changes(self, text):
         """Another file was loaded: mark what changed since it was last read."""
-        self.changes = self.seen_keys = None
+        self.changes = self.disk = self.held = self.seen_keys = None
         if self.path and not self.load_failed and self.win.settings["mark_changes"]:
             self.changes = track_changes(load_seen(self.path), text)
+            self.disk = track_changes(None, text)
             self.mark_seen()
 
     def reload_changes(self, text):
-        """The file changed on disk. Called while the tab still has the old text."""
-        if self.load_failed:
-            self.changes = None
-        elif self.changes:
-            self.changes = track_changes(track_changes(self.changes, self.current_text(), False), text)
-        else:
-            self.open_changes(text)
+        """The file changed on disk, or the user asked to load it again."""
+        if self.disk is None and not self.load_failed:
+            return self.open_changes(text)
+        if self.load_failed or (self.disk.keys and not text.strip()):
+            # Often a file that is just being written: compare the next version with the last good one.
+            self.held, self.changes = self.changes or self.held, None
+            return
+        # Only what differs from the last version on disk is news. Unsaved edits that go away aren't.
+        news = track_changes(self.disk, text)
+        kept = track_changes(self.changes or self.held, text, False)
+        self.changes = news._replace(new=news.new | kept.new, cut=news.cut | kept.cut)
+        self.disk, self.held = track_changes(None, text), None
+
+    def saved_changes(self, text):
+        if self.win.settings["mark_changes"]:
+            self.changes = track_changes(self.changes, text, False)
+            self.disk, self.held = track_changes(None, text), None
+            self.mark_seen()
 
     def mark_seen(self):
-        """This version counts as read: what changes from here on is news the next time the file is opened."""
-        if self.changes and self.path and not self.dirty and self.changes.keys is not self.seen_keys:
-            self.seen_keys = self.changes.keys
-            save_seen(self.path, self.changes)
+        """The version on disk counts as read: what changes from here on is news the next time the file is opened.
+        Not called for a reload, so changes nobody looked at stay news if mdview is killed."""
+        if self.disk and self.path and self.disk.keys is not self.seen_keys:
+            self.seen_keys = self.disk.keys
+            save_seen(self.path, self.disk)
 
     def change_script(self, text):
         """Script that gives the page the marks for `text`, for the render that follows it."""
         if self.changes and (self.changes.new or self.changes.cut):
             self.changes = track_changes(self.changes, text, False)
-        return "MDC.r=%s;" % json.dumps(change_ranges(self.changes))
+        return "MDC.r=%s;" % json.dumps(change_ranges(self.changes, text))
 
     def hide_changes(self):
-        if self.changes:
-            self.changes = track_changes(None, self.current_text())
-            self.mark_seen()
+        self.changes = self.held = None
+        self.mark_seen()
         self.js("mdChanges([])")
 
     def disk_changed(self):
@@ -5325,9 +5433,7 @@ class ReadingDoc:
         self.win.history_store.opened(dest)
         self.win.schedule_history()
         self.after_save(text, changed)
-        if self.win.settings["mark_changes"]:
-            self.changes = track_changes(self.changes, text, False)
-            self.mark_seen()
+        self.saved_changes(text)
 
     def save_repo_copy(self):
         dest = self.save_name()
@@ -5391,6 +5497,10 @@ class ReadingDoc:
 
     def navigate(self, path, anchor=""):
         """Follow a link inside this tab, remembering where we came from."""
+        if self.path and same_source(path, self.path):   # stay: loading it again would drop edits or the undo history
+            if anchor:
+                self.go_to_place(anchor)
+            return
         if not self.win.confirm_discard(self):
             return
         if self.path:
@@ -5428,7 +5538,7 @@ class ReadingDoc:
             self.repo_body = None
         self.reading_ready = True
         if not self.repo:
-            self.js("mdChanges(%s)" % json.dumps(change_ranges(self.changes)))
+            self.js("mdChanges(%s)" % json.dumps(change_ranges(self.changes, self.current_text())))
         if self.pending_place:
             self.go_to_place(self.pending_place)
 
@@ -5805,7 +5915,7 @@ class ReadingWindow:
         else:
             self.folder_dialog()
 
-    def refresh_folder(self, query=""):
+    def refresh_folder(self, query="", mark=True):
         self.folder_query = query.casefold()
         self.folder_nodes = {}
         self.folder_stamps = {}
@@ -5813,7 +5923,8 @@ class ReadingWindow:
         self.loaded_dirs = set()
         self.clear_tree()
         self.load_branch(self.folder_root())
-        self.mark_file()
+        if mark:
+            self.mark_file()
 
     def load_branch(self, path):
         if path in self.loaded_dirs:
@@ -5854,7 +5965,7 @@ class ReadingWindow:
     def rebuild_folder(self):
         """Fill the tree again with the same branches open, the same row selected and the same scroll position."""
         opened, selected, scroll = self.tree_state()
-        self.refresh_folder(self.folder_query)
+        self.refresh_folder(self.folder_query, mark=False)   # marking the active file would open its branch
         for path in sorted(opened, key=len):
             if path in self.folder_nodes:
                 self.expand_branch(self.folder_nodes[path])
@@ -6063,10 +6174,9 @@ class ReadingWindow:
         if not on:   # forget what was read, too
             shutil.rmtree(os.path.join(cache_home(), "seen"), ignore_errors=True)
         for d in self.docs:
-            d.changes = d.seen_keys = None
-            if on and d.path and not d.load_failed:
-                d.changes = track_changes(None, d.current_text())
-                d.mark_seen()
+            d.changes = d.disk = d.held = d.seen_keys = None
+            if on and d.path and not d.load_failed and not d.dirty:   # with edits: from the next save or reload on
+                d.saved_changes(d.current_text())
             d.js("mdChanges([])")
 
     def save_session(self):
@@ -6482,10 +6592,10 @@ def run(argv, server=None):
             self.preview_id = self.hl_id = 0
             self.mtime, self.disk_newer = mtime, False
             if path == self.path and self.shown == path:
+                self.reload(text)
                 if anchor:
                     self.go_to_place(anchor)
-                    return
-                return self.reload(text)
+                return
             self.begin_reading(path, anchor)
             self.path = path
             if self is self.win.doc:
@@ -9165,10 +9275,10 @@ def run_qt(argv, single=False):
             self.hl_timer.stop()
             self.mtime, self.disk_newer = mtime, False
             if path == self.path and self.shown == path:
+                self.reload(text)
                 if anchor:
                     self.go_to_place(anchor)
-                    return
-                return self.reload(text)
+                return
             self.begin_reading(path, anchor)
             self.path = path
             if self is self.win.doc:
@@ -9981,6 +10091,7 @@ def run_qt(argv, single=False):
             if d is None or not self.confirm_discard(d):
                 return
             if len(self.docs) == 1:
+                d.mark_seen()
                 self.docs.remove(d)   # already confirmed: closeEvent must not ask again
                 self.close()
                 return

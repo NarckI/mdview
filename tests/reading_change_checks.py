@@ -7,7 +7,7 @@ PLAN = "# Plan\n\nIntro.\n\n- one\n- two\n\n| step | state |\n|---|---|\n| a | t
        + "".join("Paragraph %d.\n\n" % i for i in range(60)) + "Last one.\n"
 MARKED = "return [...document.querySelectorAll('.mdnew')].map(e => e.textContent.trim().replace(/\\s+/g, ' '))"
 CUT = "return [...document.querySelectorAll('.mdcut,.mdcut-end')].map(e => e.textContent.trim())"
-BAR = "var b = document.getElementById('mdchanges'); return b ? b.firstChild.textContent : ''"
+BAR = "var b = document.querySelector('.md-changes'); return b ? b.firstChild.textContent : ''"
 
 
 def change_checks(w, M, folder, check, until, js, insert_top):
@@ -54,9 +54,29 @@ def change_checks(w, M, folder, check, until, js, insert_top):
     w.poll()
     check(shows(["TWO", "b done", "Paragraph fifty.", "The end."]), "a second rewrite adds to the marks")
 
-    js(d, "document.querySelector('#mdchanges button:last-child').click(); return 1")
+    d.js("document.querySelector('article h1').id = 'mdchanges'")
+    js(d, "document.querySelector('.md-changes button:last-child').click(); return 1")
     check(shows([]) and shows([], CUT) and until(lambda: js(d, BAR) == ""), "the bar's button hides the marks")
 
+    insert_top(d, "Not saved.\n\n")
+    w.actions["reload"]()
+    check(until(lambda: "Not saved." not in js(d, "return document.querySelector('article').textContent")) and shows([]),
+          "edits dropped by Reload aren't news")
+    path.write_text("")
+    os.utime(path, (stamp[0] + 5,) * 2)
+    w.poll()
+    stamp[0] += 5
+    rewrite(third.replace("Paragraph 7.", "Paragraph seven."))
+    w.poll()
+    check(shows(["Paragraph seven."]), "a file caught while it is being written doesn't mark everything")
+
+    insert_top(d, "Not saved either.\n\n")
+    with patch.object(w, "confirm_discard", return_value=True):
+        w.close_doc(d)
+    third = path.read_text()
+    w.open_path(str(path))
+    d = w.doc
+    check(until(lambda: d.reading_ready) and shows([]), "changes seen before a close without saving aren't news again")
     w.close_doc(d)
     rewrite(third.replace("Intro.", "New intro."))
     w.open_path(str(path))
@@ -87,6 +107,41 @@ def change_checks(w, M, folder, check, until, js, insert_top):
     check(until(lambda: len(js(d, MARKED) or []) == 1, 20) and js(d, MARKED)[0].startswith("Text 9000 was"),
           "a change in a large file is marked")
     w.close_doc(d)
+    w.select(before)
+
+
+def same_file_link_checks(w, folder, check, until, js, insert_top):
+    """[[This file#Heading]]: once emptied the editor (Qt) or hid that the file on disk was newer."""
+    before = w.doc
+    path = Path(folder, "self.md")
+    path.write_text("# Self\n\n[[self#Part]]\n\n" + "text\n\n" * 80 + "## Part\n\nend\n")
+    stamp = path.stat().st_mtime
+    w.open_path(str(path))
+    d = w.doc
+    until(lambda: d.reading_ready)
+
+    def rewrite(add, n):
+        path.write_text(path.read_text() + add)
+        os.utime(path, (stamp + n, stamp + n))
+
+    def follow():
+        js(d, "scrollTo(0, 0); document.querySelector('article a').click(); return 1")
+        return until(lambda: js(d, "return document.getElementById('part').getBoundingClientRect().top < innerHeight") is True)
+
+    rewrite("\nby the agent\n", 5)
+    w.poll()   # the reload is an undo step
+    until(lambda: "by the agent" in js(d, "return document.querySelector('article').textContent"))
+    check(follow() and d.text() == path.read_text() and w.doc is d, "a link into the same file only scrolls")
+    insert_top(d, "mine\n\n")
+    until(lambda: not d.preview_busy())
+    rewrite("\nagain\n", 10)
+    w.poll()
+    disk = path.read_text()
+    with patch.object(w, "confirm_discard", return_value=True), patch.object(w, "ask", return_value=False) as ask:
+        check(follow() and d.text().startswith("mine") and d.disk_newer, "with unsaved edits, too")
+        w.actions["save"]()
+        check(ask.called and path.read_text() == disk, "and Save still asks before replacing the newer file")
+        w.close_doc(d)
     w.select(before)
 
 
@@ -126,7 +181,7 @@ def wiki_checks(w, folder, check, until, js):
     w.select(before)
 
 
-def folder_watch_checks(w, folder, check):
+def folder_watch_checks(w, folder, check, fold):
     def look():
         w.folder_check = 0
         w.poll()
@@ -153,6 +208,14 @@ def folder_watch_checks(w, folder, check):
     (root / "notes" / "a.md").unlink()
     look()
     check(str(root / "notes" / "a.md") not in w.folder_nodes, "a deleted file disappears from the sidebar")
+    previous = w.doc
+    d = w.open_path(str(root / "notes" / "b.md"))
+    fold(w.folder_nodes[str(root / "notes")])
+    (root / "new.md").write_text("new")
+    look()
+    check(str(root / "new.md") in w.folder_nodes and w.tree_state()[0] == [], "a branch the user closed stays closed")
+    w.close_doc(d)
+    w.select(previous)
     nodes = w.folder_nodes
     (root / "x.tmp").write_text("")
     look()

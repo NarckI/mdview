@@ -825,14 +825,22 @@ class WikiLinks(unittest.TestCase):
 
     def test_things_that_are_not_links(self):
         for text in ("`[[Note]]`", "```\n[[bin]]\n```", "if [[ -f x ]]; then", "[[1]]", "x[[i]]", "![[pic.png]]",
-                     "\\[[Note]]", "[[]]", "[[a\nb]]"):
+                     "\\[[Note]]", "[[]]", "[[a\nb]]", "[[1, 2]]", "[[1-3]]", "[[:space:]]",
+                     'x <img alt="[[x]]" src="a.png"> y'):
             self.assertEqual(self.links(text), [], text)
         self.assertEqual(self.links("[[1]](https://x.y)"), [("https://x.y", "[1]")])
+        self.assertEqual(self.links("[see [[Note]] now](https://x.y)"), [("https://x.y", "see [[Note]] now")])
+        self.assertIn('href="[[u]]" title="[[t]]"', M.render_body('[x](<[[u]]> "[[t]]")'))
+        self.assertEqual(len(self.links("(see [[Note]]) " * 3)), 3)
+        self.assertEqual(self.links("[a] [[Note]] [b](u)"), [("Note.md?wiki", "Note"), ("u", "b")])
+        self.assertEqual(self.links("[[2026-12-24]]"), [("2026-12-24.md?wiki", "2026-12-24")])
+        self.assertIn('class="footnote-ref"', M.render_body("a [[^1]]\n\n[^1]: note"))
         self.assertEqual(self.links("see [[ref]]\n\n[ref]: https://x.y"), [])   # not Ref.md: the name is taken
 
     def test_exports_have_plain_links(self):
         self.assertIn('<a href="N.md#part">', M.export_html("[[N#Part]] and `?wiki`"))
         self.assertIn('<a href="N.md">', M.export_html("[[N]]"))
+        self.assertIn('"https://x.y/p?wiki#a"', M.export_html("[p](https://x.y/p?wiki#a)"))
 
     def test_scroll_sync_key(self):
         self.assertEqual(M.block_key("See [[folder/Note#Part|the note]] now"), "see the note")
@@ -871,9 +879,35 @@ class ChangeMarks(unittest.TestCase):
     def test_long_texts_take_bounded_time(self):
         old = "\n".join("w%d" % (i * i % 97) for i in range(60000))
         new = "\n".join("w%d" % (i * 7 % 97) for i in range(60000))
-        began = time.monotonic()
-        self.ranges(new, old)
-        self.assertLess(time.monotonic() - began, 5)
+        sections = ["\n".join("## S %d\n\n%s %d" % (i, word, i) for i in range(20000)) for word in ("old", "new")]
+        lists = ["\n".join("- [ ] x\n%s %d" % (word, i) for i in range(20000)) for word in ("old", "new")]
+        for a, b in ((old, new), sections, lists):
+            began = time.monotonic()
+            self.assertTrue(self.ranges(b, a))
+            self.assertLess(time.monotonic() - began, 4)
+        self.assertEqual(self.ranges(sections[1], sections[0])[:2], [[2, 3], [5, 6]])   # not the headings
+
+    def test_line_steps_rebuild_the_new_text(self):
+        rnd = random.Random(4)
+        for size, words in ((8, 4), (300, 30), (900, 2000), (900, 5)):
+            for _ in range(12):
+                old = [str(rnd.randrange(words)) for _ in range(rnd.randrange(size))]
+                new = list(old)
+                for _ in range(rnd.randrange(12)):
+                    at = rnd.randrange(len(new) + 1)
+                    new[at:at + rnd.randrange(size // 4 + 1)] = [str(rnd.randrange(words)) for _ in range(rnd.randrange(4))]
+                a = c = 0
+                for tag, i, j, k, m in M.line_steps(old, new):
+                    self.assertEqual((i, k), (a, c))   # no gaps
+                    self.assertEqual(old[i:j] == new[k:m] and i < j, tag == "equal", (tag, old[i:j], new[k:m]))
+                    a, c = j, m
+                self.assertEqual((a, c), (len(old), len(new)))
+
+    def test_footnotes_and_link_definitions(self):
+        old = "Text[^n] [l].\n\n[^n]: old\n    more\n\n[l]: https://a.b\n\n```\n[x]: y\n```\n"
+        for a, b, want in (("old", "new", [[-2, "n"]]), ("more", "MORE", [[-2, "n"]]), ("a.b", "a.c", []), ("y", "z", [[8, 9]])):
+            new = old.replace(a, b)
+            self.assertEqual(M.change_ranges(M.track_changes(M.track_changes(None, old), new), new), want, b)
 
     def test_store_keeps_hashes_only_and_drops_old_files(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(M, "cache_home", return_value=tmp), \

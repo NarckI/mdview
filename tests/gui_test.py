@@ -623,10 +623,12 @@ def mermaid_test(w):
     d.dirty = False
 
 def new_reading_test(w):
-    from reading_change_checks import change_checks, wiki_checks, folder_watch_checks
-    change_checks(w, M, D, check, until, js, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text))
+    from reading_change_checks import change_checks, same_file_link_checks, wiki_checks, folder_watch_checks
+    insert_top = lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text)
+    change_checks(w, M, D, check, until, js, insert_top)
+    same_file_link_checks(w, D, check, until, js, insert_top)
     wiki_checks(w, D, check, until, js)
-    folder_watch_checks(w, D, check)
+    folder_watch_checks(w, D, check, lambda node: w.folder_tree.collapse_row(w.folder_tree.get_model().get_path(node)))
 
 
 def folder_test(w):
