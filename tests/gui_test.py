@@ -462,6 +462,9 @@ def doc_files_test(w):
 
     from save_as_checks import save_as_checks
     save_as_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"))
+    from disk_change_checks import disk_change_checks
+    disk_change_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"),
+                       lambda d: d.tab_label.get_text())
 
     # The path becomes writable again before the next poll. Never save the error page.
     bad = os.path.join(D, "unreadable.md")

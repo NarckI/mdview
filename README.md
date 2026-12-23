@@ -62,7 +62,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Safe saves: the file is replaced in one step (a crash mid-save can't leave it half written), and its
   encoding (UTF-8, UTF-16, Windows-1252), byte-order mark and line endings (LF/CRLF) are kept as they were
 - Reloads automatically when the file changes on disk (never over unsaved edits), in place and as one undo step:
-  `Ctrl+Z` brings back the text from before the reload
+  `Ctrl+Z` brings back the text from before the reload. If you have unsaved edits when another program (an AI agent,
+  say) changes the file, the tab shows ⚠ and **Save** asks before replacing the newer version
 - Relative links to other `.md` files open in the same tab, with back / forward (mouse buttons, `Alt+Left` / `Alt+Right`,
   or the header-bar arrows); middle-click or `Ctrl+click` a link to open it in a new tab. Web links open in your browser
 - Tabs: open several files at once, switch with `Ctrl+Tab` in most-recently-used order (like Alt+Tab)
