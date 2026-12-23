@@ -38,6 +38,7 @@ LIGHT_COLORS = """
   --bg:#ffffff; --fg:#1f2328; --muted:#59636e; --border:#d1d9e0; --code:#f6f8fa; --link:#0969da;
   --alert-tip:#1a7f37; --alert-important:#8250df; --alert-warning:#9a6700; --alert-caution:#cf222e;
   --new:#1f883d; --new-bg:rgba(31,136,61,.10); --cut:#cf222e;
+  --note:#8250df; --note-bg:rgba(130,80,223,.16); --note-on:rgba(130,80,223,.34);
   --t-comment:#59636e; --t-keyword:#cf222e; --t-string:#0a3069; --t-const:#0550ae;
   --t-entity:#8250df; --t-var:#953800; --t-tag:#116329;"""
 
@@ -48,6 +49,7 @@ CSS = """
   --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
   --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
   --new:#3fb950; --new-bg:rgba(63,185,80,.13); --cut:#f85149;
+  --note:#ab7df8; --note-bg:rgba(171,125,248,.24); --note-on:rgba(171,125,248,.46);
   --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
   --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787; }
 @media (prefers-color-scheme: dark) {
@@ -56,6 +58,7 @@ CSS = """
     --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
   --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
   --new:#3fb950; --new-bg:rgba(63,185,80,.13); --cut:#f85149;
+  --note:#ab7df8; --note-bg:rgba(171,125,248,.24); --note-on:rgba(171,125,248,.46);
     --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
     --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787; } }
 body { background:var(--bg); color:var(--fg); margin:0; padding:32px 16px;
@@ -108,6 +111,48 @@ tr.mdnew:nth-child(n) { background:var(--new-bg); box-shadow:none; } tr.mdnew > 
 .md-changes button { font:inherit; min-width:28px; padding:2px 6px; border:0; border-radius:6px; cursor:pointer;
                     background:none; color:var(--fg); }
 .md-changes button:hover, .md-changes button:focus { background:var(--code); }
+/* comments on passages (see mdMarkComments). mdnote: a block whose exact passage can't be coloured; an outline, so
+   it goes together with .mdnew. Our boxes are in body > .md-notes, outside <article> and without a size of its own;
+   "body >" keeps a document that uses the same class names from looking like them. */
+::highlight(mdnote) { background-color:var(--note-bg); }
+::highlight(mddraft) { background-color:var(--note-on); }
+.mdnote { outline:2px dashed var(--note); outline-offset:2px; }
+body > .md-notes { position:fixed; left:0; top:0; width:0; height:0; z-index:9; color:var(--fg); text-align:left;
+                   font:13px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif; -webkit-user-select:none; user-select:none; }
+body > .md-notes > * { position:fixed; box-sizing:border-box; border-radius:8px; background:var(--bg);
+                   border:1px solid var(--note); box-shadow:0 2px 8px rgba(0,0,0,.25); }
+body > .md-notes button { font:inherit; color:var(--fg); background:none; border:0; border-radius:6px; padding:2px 8px;
+                          cursor:pointer; }
+body > .md-notes button:hover { background:var(--code); }
+body > .md-notes button:focus-visible, body > .md-notes textarea:focus-visible { outline:2px solid var(--link); outline-offset:0; }
+body > .md-notes > .md-note-new { background:var(--bg); border:1px solid var(--note); padding:3px 10px; }
+body > .md-notes > .md-note-new:hover { background:var(--code); }
+body > .md-notes .md-note-bar { left:16px; bottom:16px; display:flex; align-items:center; gap:4px; padding:4px 6px;
+                                white-space:nowrap; }
+body > .md-notes .md-note-list { left:16px; bottom:60px; width:min(420px, calc(100vw - 32px)); padding:4px;
+                                 max-height:min(420px, 60vh); overflow-y:auto; overscroll-behavior:contain; }
+body > .md-notes .md-note-row { display:block; width:100%; padding:6px 8px; text-align:left; }
+body > .md-notes .md-note-row > * { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+body > .md-notes .md-note-row > .md-note-says { white-space:pre-line; overflow-wrap:anywhere; display:-webkit-box;
+                                                -webkit-box-orient:vertical; -webkit-line-clamp:3; }
+body > .md-notes .md-note-where, body > .md-notes .md-note-quote { color:var(--muted); font-size:12px; }
+body > .md-notes .md-note-where b { color:var(--alert-warning); font-weight:600; }
+body > .md-notes .md-note-card { width:min(380px, calc(100vw - 16px)); max-height:calc(100vh - 16px); padding:10px 12px;
+                                 overflow:auto; }
+body > .md-notes .md-note-card .md-note-quote { margin:4px 0 8px; padding-left:8px; border-left:3px solid var(--note);
+  max-height:5.6em; overflow:auto; overscroll-behavior:contain; white-space:pre-wrap; overflow-wrap:anywhere; }
+body > .md-notes textarea { display:block; box-sizing:border-box; width:100%; min-height:84px; max-height:50vh; margin:0 0 8px;
+  padding:6px 8px; resize:vertical; overscroll-behavior:contain; color:var(--fg); background:var(--bg);
+  border:1px solid var(--border); border-radius:6px; font:14px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif; }
+body > .md-notes .md-note-keys { display:flex; gap:6px; }
+body > .md-notes .md-note-keys button { border:1px solid var(--border); padding:3px 12px; }
+body > .md-notes .md-note-keys .md-note-save { color:var(--bg); background:var(--link); border-color:var(--link); font-weight:600; }
+body > .md-notes .md-note-keys button:disabled { opacity:.5; cursor:default; }
+body > .md-notes .md-note-keys .md-note-delete { margin-left:auto; color:var(--cut); }
+body > .md-notes .md-note-say { left:50%; bottom:64px; transform:translateX(-50%); padding:6px 14px; }
+body > .md-notes .md-note-say:empty { padding:0; border:0; box-shadow:none; }
+@media (max-width:560px) {   /* above the change bar */
+  body > .md-notes .md-note-bar { bottom:62px; } body > .md-notes .md-note-list { bottom:106px; } }
 blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25em solid var(--border); }
 article blockquote.markdown-alert { color:var(--fg); border-left-color:var(--alert-color); padding:.5em 1em; }
 .markdown-alert-note { --alert-color:var(--link); }
@@ -141,7 +186,10 @@ img { max-width:100%; } hr { border:0; border-top:1px solid var(--border); margi
   :root, :root[data-theme="dark"], :root:not([data-theme="light"]) {""" + LIGHT_COLORS + """ }
   body { padding:0; }
   article { max-width:none !important; }
-  .btn-copy, .md-changes { display:none; }
+  .btn-copy, .md-changes, body > .md-notes { display:none; }
+  .mdnote { outline:none; }
+  ::highlight(mdnote) { background-color:transparent; }
+  ::highlight(mddraft) { background-color:transparent; }
   .mdnew, .mdcut, .mdcut-end, tr.mdnew > :first-child { background:none; box-shadow:none; }
   tr.mdnew:nth-child(n) { background:none; } tr.mdnew:nth-child(2n) { background:var(--code); }
   mark.mdfind, mark.mdfind.cur { background:transparent !important; color:inherit !important; box-shadow:none; }
@@ -327,7 +375,7 @@ function mdAlign(els, bs, off, out) {
       }
     }
     var el = els[i], b = bs[j];
-    out.push([b[0] + off, el]);
+    out.push([b[0] + off, el, b[1]]);
     if (b[2] && b[2].length && el.children.length) mdAlign(el.children, b[2], off, out);
     i++; j++;
   }
@@ -349,6 +397,7 @@ function mdTag(tree, total) {
   MD.tree = tree; MD.chunked = false; MD.total = total || 0; MD.anchors = null; MD.pts = null;
   mdDecorate();
   mdMarkChanges();
+  mdMarkComments();
   mdFindRefresh();
 }
 function mdPoints() {
@@ -413,13 +462,22 @@ function mdSplices(ops, starts, total, msg) {
   MD.chunked = true; MD.tree = null; MD.total = total; MD.anchors = null; MD.pts = null;
   mdDecorate();
   mdStatus(msg || '');
-  if (!msg) mdMarkChanges();   /* once a large file is complete, not for every piece */
+  if (!msg) { mdMarkChanges(); mdMarkComments(); }   /* once a large file is complete, not for every piece */
   mdFindRefresh();
 }
 /* What changed since the file was last read. Python sends r = [[first line, line after the last], ...]
    (see change_ranges): a, a = something was removed just before line a; -1, -1 = removed at the end;
    -2, label = a footnote changed.
    A block is marked if one of its lines changed, a table by row. groups: the elements of each change. */
+/* The anchors in line order. A quote or list starts on its first child's line: only the child is kept. */
+function mdBlocks() {
+  var an = mdAnchors();
+  if (MD.blocks && MD.blocks.an === an) return MD.blocks;
+  var all = an.slice().sort(function (x, y) { return x[0] - y[0]; });
+  MD.blocks = all.filter(function (x, i) { return !(all[i + 1] && all[i + 1][0] === x[0] && x[1].contains(all[i + 1][1])); });
+  MD.blocks.an = an;
+  return MD.blocks;
+}
 var MDC = {r: [], groups: [], cur: -1, bar: null};
 function mdChanges(r) { MDC.r = r; MDC.cur = -1; mdMarkChanges(); }
 function mdMarkChanges() {
@@ -427,9 +485,7 @@ function mdMarkChanges() {
   for (i = 0; i < old.length; i++) old[i].classList.remove('mdnew', 'mdcut', 'mdcut-end');
   MDC.groups = [];
   if (MDC.r.length) {
-    var an = mdAnchors().slice().sort(function (x, y) { return x[0] - y[0]; }), bl = [];
-    for (i = 0; i < an.length; i++)   /* a quote or list starts on its first child's line: keep the child */
-      if (!(an[i + 1] && an[i + 1][0] === an[i][0] && an[i][1].contains(an[i + 1][1]))) bl.push(an[i]);
+    var bl = mdBlocks();
     for (k = 0, i = 0; k < MDC.r.length && bl.length; k++) {
       var a = MDC.r[k][0], b = MDC.r[k][1], els = [], cls = 'mdnew';
       if (a === -2) { var fn = document.getElementById('fn:' + b); if (fn) els = [fn]; }
@@ -498,6 +554,534 @@ function mdChangeStep(d) {
   g[MDC.cur][0].scrollIntoView({block: box(MDC.cur).height > h * 0.8 ? 'start' : 'center'});
   mdChangeBar();
 }
+/* Comments on passages. Python keeps them and sends MDN.list and MDN.draft (a comment being written, or null) before each
+   render or with mdComments(); the page posts what the user does to the "comment" handler and never changes the list.
+   c = {id, line, end, quote, note, stale}: quote is the passage as rendered, line/end the source lines of its blocks.
+   Optional, sent only when needed: nth = which one, if the quote occurs more than once in those blocks (0 = first);
+   fn = the label of the footnote it is in (footnotes are drawn away from their lines).
+   Passages are coloured with the CSS Custom Highlight API, so the DOM that find and scroll sync use stays as it is. */
+var MDN = {list: [], draft: null, marks: [], els: [], card: null, closed: null, ui: null, btn: null, bar: null, rows: null,
+           toast: null, watch: null, ends: null, down: false, timer: 0, open: 0};
+var MDN_SKIP = /^(style|script|template|title|textarea|select|button)$/i;   /* no text of the document */
+function mdNoteHandler() { var w = window.webkit, h = w && w.messageHandlers; return (h && h.comment) || null; }
+function mdNotePost(m) { var h = mdNoteHandler(); if (h) h.postMessage(JSON.stringify(m)); }
+function mdNoteOwn(n) { return !!(MDN.ui && n instanceof Node && MDN.ui.contains(n)); }
+function mdNoteGet(id) { return MDN.list.filter(function (c) { return c.id === id; })[0] || null; }
+function mdNoteBare(s) { return s.replace(/\\s+/g, ''); }
+function mdNoteKey(c) { return c.id + ' ' + mdNoteBare(c.quote); }
+function mdNoteArticle() { return document.querySelector('article'); }
+
+/* ---- text of the document. A formula or a diagram is one piece, with its source as the text. */
+function mdNoteAtom(n) {
+  n = n.nodeType === 1 ? n : n.parentNode;
+  return n && n.closest ? n.closest('.math-inline, .math-display, .math-block, .mermaid-block') : null;
+}
+function mdNoteSource(el) {
+  if (mdHas(el, 'mermaid-block')) return el.mdSrc != null ? el.mdSrc : el.textContent;
+  var tex = mdHas(el, 'math-done') && el.title ? el.title : el.textContent, d = mdHas(el, 'math-inline') ? '$' : '$$';
+  return d + tex + d;
+}
+/* The pieces {n: node, a: offset, t: text, atom} from node n (offset a) through node `last` (up to offset b, or all of it)
+   or up to node `halt`; not much more than `room` characters. */
+function mdNotePieces(n, a, last, b, halt, room) {
+  var art = mdNoteArticle(), out = [], size = 0, first = n, el, p, t;
+  if ((el = mdNoteAtom(n))) first = n = el;
+  if ((el = mdNoteAtom(last))) last = el;
+  if (!last.contains(n) && (n.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_PRECEDING)) return out;
+  while (n && n !== halt && size < room) {
+    var deep = false;
+    p = null;
+    if (n.nodeType === 3) {
+      var from = n === first ? a : 0;
+      t = n.nodeValue.slice(from, n === last && b != null ? b : undefined);
+      if (t) p = {n: n, a: from, t: t, atom: false};
+    } else if (n.nodeType === 1) {
+      if (mdNoteAtom(n) === n) p = {n: n, a: 0, t: mdNoteSource(n), atom: true};
+      else if (n.tagName === 'BR') p = {n: n, a: 0, t: '\\n', atom: true};
+      else deep = !MDN_SKIP.test(n.tagName);
+    }
+    if (p) { out.push(p); size += p.t.length; }
+    if (deep && n.firstChild) { n = n.firstChild; continue; }
+    if (n !== last && n.contains(last)) break;
+    while (n && n !== last && n !== art && !n.nextSibling) n = n.parentNode;
+    n = !n || n === last || n === art ? null : n.nextSibling;
+  }
+  return out;
+}
+function mdNoteJoin(ps) {
+  var s = '', was = null;
+  ps.forEach(function (p) {
+    var el = p.n.nodeType === 1 ? p.n : p.n.parentNode, t = p.t;
+    while (el.parentNode && !MDF_BLOCK.test(el.tagName)) el = el.parentNode;
+    if (p.n.tagName === 'BR') { s += '\\n'; return; }
+    if (el !== was) {
+      if (!/\\S/.test(t)) return;   /* the line breaks between two blocks */
+      if (was) s = s.replace(/\\s+$/, '') + (/^T[DH]$/.test(el.tagName) && el.parentNode === was.parentNode ? '\\t' : '\\n');
+      was = el;
+    }
+    if (!p.atom && !el.closest('pre')) { t = t.replace(/\\s+/g, ' '); if (!s || /\\s$/.test(s)) t = t.replace(/^ /, ''); }
+    s += t;
+  });
+  return s.trim();
+}
+
+/* ---- source lines <-> elements */
+function mdNoteLines(n) {   /* [first line, line after the last] of the block node n is in */
+  var an = mdAnchors(), m = MDN.at, el, row = null, line = -1, i;
+  if (!m || m.an !== an) {
+    m = MDN.at = {an: an, by: new Map(), lines: an.map(function (x) { return x[0]; }).sort(function (x, y) { return x - y; })};
+    for (i = 0; i < an.length; i++) m.by.set(an[i][1], an[i]);
+  }
+  for (el = n; el && !m.by.has(el); el = el.parentNode) if (el.tagName === 'TR') row = el;
+  if (el) {
+    var x = m.by.get(el);
+    line = x[0];
+    if (row && x[2] === 'table' && !mdHas(el, 'front-matter')) {   /* as in mdRows */
+      i = Array.prototype.indexOf.call(el.querySelectorAll('tr'), row);
+      return [line + (i ? i + 1 : 0), line + (i ? i + 1 : 0) + 1];
+    }
+  } else {   /* in no block the scan knows (raw HTML): the one before it */
+    for (i = an.length - 1; i >= 0; i--) if (an[i][1].compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING) { line = an[i][0]; break; }
+  }
+  var lo = 0, hi = m.lines.length;
+  while (lo < hi) { i = (lo + hi) >> 1; if (m.lines[i] > line) hi = i; else lo = i + 1; }
+  return [Math.max(line, 0), lo < m.lines.length ? m.lines[lo] : Math.max(MD.total, line + 1)];
+}
+function mdNoteFoot(n) {   /* the label of the footnote node n is in */
+  var el = n.nodeType === 1 ? n : n.parentNode;
+  el = el.closest('.footnote li[id^="fn:"]');
+  return el ? el.id.slice(3) : '';
+}
+/* The elements lines c.line to c.end are drawn in. open: elements up to .next that mdAlign couldn't pair belong to them. */
+function mdNoteBlocks(c) {
+  var bl = mdBlocks(), out = [], lo = 0, hi = bl.length, i, el;
+  if (c.fn) { el = document.getElementById('fn:' + c.fn); return el && mdNoteArticle().contains(el) ? [el] : []; }
+  while (lo < hi) { i = (lo + hi) >> 1; if (bl[i][0] <= c.line) lo = i + 1; else hi = i; }
+  for (i = Math.max(lo - 1, 0); i < bl.length && bl[i][0] < c.end; i++)
+    out.push.apply(out, bl[i][2] === 'table' ? mdRows(bl[i], c.line, c.end) : [bl[i][1]]);
+  if (out.length && bl[i - 1][2] !== 'table') { out.open = true; out.next = bl[i] ? bl[i][1] : null; }
+  return out;
+}
+/* The text of these blocks without white space, and where each piece starts in it; enough of it to find `bare`. */
+function mdNoteText(els, bare) {
+  var t = {s: '', at: [], ps: []};
+  if (els.length) t.ps = mdNotePieces(els[0], 0, els.open ? mdNoteArticle() : els[els.length - 1], null, els.next || null,
+                                      els[0].textContent.length + 4 * bare.length + 2000);
+  t.ps.forEach(function (p) { t.at.push(t.s.length); t.s += mdNoteBare(p.t); });
+  return t;
+}
+function mdNoteRange(t, i, j) {   /* characters i to j of mdNoteText() as a DOM range */
+  var r = document.createRange();
+  function spot(i, end) {
+    var k = t.at.length - 1, p, o = 0;
+    while (t.at[k] > i) k--;
+    p = t.ps[k];
+    if (p.atom) { if (end) r.setEndAfter(p.n); else r.setStartBefore(p.n); return; }
+    for (i -= t.at[k]; i > 0 || /\\s/.test(p.t.charAt(o)); o++) if (/\\S/.test(p.t.charAt(o))) i--;
+    if (end) r.setEnd(p.n, p.a + o + 1); else r.setStart(p.n, p.a + o);
+  }
+  spot(i, false); spot(j - 1, true);
+  return r;
+}
+function mdNoteFind(c) {   /* {c, range or null, els: blocks to outline}, or null if it is drawn nowhere */
+  var els = mdNoteBlocks(c), q = mdNoteBare(c.quote), t = mdNoteText(els, q), i = -1, j, n = c.nth || 0;
+  if (q) while ((j = t.s.indexOf(q, i + 1)) >= 0) { i = j; if (n-- <= 0) break; }
+  if (i < 0 && !c.fn && q) {   /* a footnote whose label Python didn't keep */
+    var notes = mdNoteArticle().querySelectorAll('.footnote li[id^="fn:"]');
+    for (j = 0; j < notes.length && i < 0; j++) {
+      var u = mdNoteText([notes[j]], q);
+      if ((i = u.s.indexOf(q)) >= 0) { t = u; els = [notes[j]]; }
+    }
+  }
+  if (!els.length) return null;
+  if (i < 0) return {c: c, range: null, els: els};
+  var r = mdNoteRange(t, i, i + q.length);
+  return {c: c, range: r, els: mdNoteCan() ? t.ps.filter(function (p) {
+    return r.intersectsNode(p.n) && (p.atom ? mdHas(p.n, 'mermaid-block') : mdNoteUnpainted(p));
+  }).map(function (p) { return p.atom ? p.n : p.n.parentNode; }) : els};
+}
+/* WebKitGTK (2.52) doesn't draw ::highlight in text directly next to a block, as in a list item with a list in it. */
+function mdNoteUnpainted(p) {
+  var el = p.n.parentNode;
+  return !/Chrome\\//.test(navigator.userAgent) && /\\S/.test(p.t) && !/^(ARTICLE|SECTION)$/.test(el.tagName) &&
+         Array.prototype.some.call(el.children, function (x) { return x.tagName !== 'BR' && MDF_BLOCK.test(x.tagName); });
+}
+function mdNoteCan() { return !!(window.CSS && CSS.highlights && typeof Highlight === 'function'); }
+
+/* ---- drawing */
+function mdComments(list, draft) { MDN.list = list || []; MDN.draft = draft || null; mdMarkComments(); }
+function mdMarkComments() {
+  if (!mdNoteHandler()) return;
+  var k = MDN.card, d = MDN.draft, c;
+  if (k && k.sent && (k.c.id || MDN.list.some(function (x) { return k.sent.indexOf(x.id) < 0; }))) { mdNoteClose(false); k = null; }
+  if (k) {   /* the card stays as it is; only the place of its passage can have changed */
+    c = k.c.id ? mdNoteGet(k.c.id) : null;
+    if (k.c.id && !c) { k.c.id = 0; k.note = ''; k.del.remove(); }   /* removed elsewhere: Save adds it again */
+    if (!c && d && mdNoteKey(d) === mdNoteKey(k.c)) c = d;
+    if (c) { k.c.line = c.line; k.c.end = c.end; k.c.stale = c.stale; }
+    mdNoteWhere(k.where, k.c);
+    mdNoteBusy(k, false);
+  } else if (d && mdNoteKey(d) !== MDN.closed) mdNoteOpen(d, d.note, null, false);
+  if (!d) MDN.closed = null;
+  mdNotePaint();
+  mdNoteBar();
+}
+function mdNotePaint() {
+  var k = MDN.card, art = mdNoteArticle(), all = [], on = [];
+  if (MDN.watch) MDN.watch.disconnect();
+  MDN.els.forEach(function (el) { el.classList.remove('mdnote'); });
+  MDN.els = []; MDN.marks = [];
+  if (!art) return;
+  function outline(el) { if (!el.classList.contains('mdnote')) { el.classList.add('mdnote'); MDN.els.push(el); } }
+  MDN.list.forEach(function (c) {
+    var m = c.stale ? null : mdNoteFind(c);
+    if (!m) return;
+    MDN.marks.push(m);
+    if (m.range) (k && k.c.id === c.id ? on : all).push(m.range);
+    m.els.forEach(outline);
+  });
+  var d = k && !k.c.id ? mdNoteFind(k.c) : null;
+  if (d && d.range) { on.push(d.range); d.els.forEach(outline); }
+  if (mdNoteCan()) [['mdnote', all], ['mddraft', on]].forEach(function (x) {
+    if (!x[1].length) { CSS.highlights.delete(x[0]); return; }
+    var h = new Highlight();
+    x[1].forEach(function (r) { h.add(r); });
+    CSS.highlights.set(x[0], h);
+  });
+  if (!MDN.marks.length && !k) return;
+  /* find, math and diagrams replace text nodes, which moves the ranges */
+  if (!MDN.watch) MDN.watch = new MutationObserver(mdNotePaint);
+  MDN.watch.observe(art, {childList: true, subtree: true});
+}
+function mdNoteEl(parent, tag, cls, text) {
+  var el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text) el.textContent = text;
+  if (tag === 'button') el.type = 'button';
+  if (parent) parent.appendChild(el);
+  return el;
+}
+function mdNoteUI() {
+  if (MDN.ui) return MDN.ui;
+  var ui = MDN.ui = mdNoteEl(document.body, 'div', 'md-notes');
+  MDN.toast = mdNoteEl(ui, 'div', 'md-note-say'); MDN.toast.setAttribute('role', 'status');
+  return ui;
+}
+function mdNoteSay(text) {
+  mdNoteUI();
+  MDN.toast.textContent = text;
+  clearTimeout(MDN.toast._t);
+  MDN.toast._t = setTimeout(function () { MDN.toast.textContent = ''; }, 2500);
+}
+function mdNoteWhere(el, c) {
+  el.textContent = c.fn ? 'Footnote ' + c.fn : 'Line ' + (c.line + 1);
+  if (c.stale) { el.appendChild(document.createTextNode(' \\u00b7 ')); mdNoteEl(el, 'b', '', 'passage changed'); }
+}
+function mdNoteShort(s, n) { return s.length > n ? s.slice(0, n).replace(/[\\ud800-\\udbff]$/, '') + '\\u2026' : s; }
+
+/* ---- the bar and the list */
+function mdNoteBar() {
+  var n = MDN.list.length, bar = MDN.bar;
+  if (!n) { if (bar) bar.remove(); MDN.bar = null; mdNoteList(false); return; }
+  if (!bar) {
+    bar = MDN.bar = mdNoteEl(mdNoteUI(), 'div', 'md-note-bar');
+    bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Comments');
+    bar.count = mdNoteEl(bar, 'button'); bar.count.title = 'Show or hide the list of comments';
+    bar.count.setAttribute('aria-expanded', 'false');
+    bar.count.addEventListener('click', function () { mdNoteList(!MDN.rows); });
+    var copy = mdNoteEl(bar, 'button', '', 'Copy as prompt'), clear = mdNoteEl(bar, 'button', '', '\\u2715');
+    copy.title = 'Copy all comments as one prompt';
+    copy.addEventListener('click', function () {
+      mdNotePost({op: 'copy'});
+      copy.style.minWidth = copy.offsetWidth + 'px'; copy.textContent = 'Copied \\u2713'; clearTimeout(copy._t);
+      copy._t = setTimeout(function () { copy.textContent = 'Copy as prompt'; }, 1500);
+    });
+    clear.title = 'Remove all comments'; clear.setAttribute('aria-label', 'Remove all comments');
+    clear.addEventListener('click', function () { mdNotePost({op: 'clear'}); });
+    bar.addEventListener('keydown', mdNoteListKey);
+  }
+  bar.count.textContent = n + (n > 1 ? ' comments' : ' comment');
+  if (MDN.rows) mdNoteList(true);
+}
+function mdNoteListKey(e) {
+  if (e.key !== 'Escape' || !MDN.rows) return;
+  e.preventDefault(); e.stopPropagation();
+  MDN.bar.count.focus({preventScroll: true});
+  mdNoteList(false);
+}
+function mdNoteList(show) {
+  var box = MDN.rows, top = box ? box.scrollTop : 0, at = box && box.contains(document.activeElement) ? document.activeElement._id : 0;
+  if (MDN.bar) MDN.bar.count.setAttribute('aria-expanded', show ? 'true' : 'false');
+  if (!show) { if (box) box.remove(); MDN.rows = null; return; }
+  if (!box) {
+    box = MDN.rows = mdNoteEl(null, 'div', 'md-note-list');
+    box.setAttribute('role', 'list'); box.setAttribute('aria-label', 'All comments');
+    box.addEventListener('keydown', mdNoteListKey);
+    MDN.ui.insertBefore(box, MDN.bar.nextSibling);   /* so Tab goes from the bar into the list */
+  }
+  box.textContent = '';
+  MDN.list.slice().sort(function (x, y) { return x.line - y.line || x.id - y.id; }).forEach(function (c) {
+    var item = mdNoteEl(box, 'div'), row = mdNoteEl(item, 'button', 'md-note-row');
+    item.setAttribute('role', 'listitem');
+    row._id = c.id;
+    mdNoteWhere(mdNoteEl(row, 'span', 'md-note-where'), c);
+    mdNoteEl(row, 'span', 'md-note-quote', mdNoteShort(c.quote, 160).replace(/\\s+/g, ' '));
+    mdNoteEl(row, 'span', 'md-note-says', mdNoteShort(c.note, 300));
+    row.addEventListener('click', function () { mdNoteShow(c.id, true); });
+    if (c.id === at) row.focus({preventScroll: true});
+  });
+  box.scrollTop = top;
+}
+/* Open a comment's card; go: scroll to its passage first. */
+function mdNoteShow(id, go) {
+  var c = mdNoteGet(id), k = MDN.card, r = null, el, m;
+  if (!c) return;
+  if (k && k.c.id !== id && mdNoteDirty(k)) {
+    mdNoteSay('Save or cancel the open comment first');
+    k.text.focus({preventScroll: true});
+    return;
+  }
+  m = MDN.marks.filter(function (x) { return x.c.id === id; })[0];
+  if (go) {
+    MD.restore = null;
+    if (m) {
+      el = m.range ? m.range.startContainer : m.els[0];
+      if (el.nodeType !== 1) el = el.parentNode;
+      for (var d = el; d; d = d.parentElement) if (d.tagName === 'DETAILS') d.open = true;
+      el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+      r = (m.range || m.els[0]).getBoundingClientRect();
+      if (r.top < 40 || r.bottom > window.innerHeight * 0.6)
+        window.scrollBy({top: r.top - window.innerHeight * 0.25, behavior: 'instant'});
+    } else {   /* stale: the last known place */
+      mdScroll(c.line, 0);
+      window.scrollBy({top: -window.innerHeight * 0.25, behavior: 'instant'});
+    }
+  }
+  if (m) r = (m.range || m.els[0]).getBoundingClientRect();
+  mdNoteList(false);
+  if (k && k.c.id === id) k.text.focus({preventScroll: true});
+  else {
+    mdNoteOpen(c, c.note, r, go);
+    mdNoteDraft();
+  }
+}
+
+/* ---- the card. sent: the ids there were when Save was pressed; the card closes when Python's answer has a new one, so
+   nothing is lost if Python refuses the comment. */
+function mdNoteDirty(k) { return k.text.value !== k.note; }
+function mdNoteOpen(c, note, rect, listed) {
+  var was = c.id ? mdNoteGet(c.id) : null, k, el;
+  if (MDN.card) mdNoteClose(false, true);
+  MDN.closed = null;
+  mdNoteHide();
+  k = MDN.card = {c: {id: was ? c.id : 0, line: c.line, end: c.end, quote: c.quote, nth: c.nth, fn: c.fn, stale: c.stale},
+                  note: was ? was.note : '', listed: listed, sent: null};
+  el = k.el = mdNoteEl(mdNoteUI(), 'div', 'md-note-card');
+  el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', was ? 'Edit comment' : 'New comment');
+  k.where = mdNoteEl(el, 'div', 'md-note-where'); mdNoteWhere(k.where, k.c);
+  mdNoteEl(el, 'div', 'md-note-quote', mdNoteShort(c.quote, 400));
+  k.text = mdNoteEl(el, 'textarea'); k.text.maxLength = 10000; k.text.placeholder = 'Write a comment';
+  k.text.setAttribute('aria-label', 'Comment on: ' + mdNoteShort(c.quote, 160).replace(/\\s+/g, ' '));
+  k.text.value = note;
+  var keys = mdNoteEl(el, 'div', 'md-note-keys');
+  k.save = mdNoteEl(keys, 'button', 'md-note-save', 'Save'); k.save.title = 'Save (Ctrl+Enter)';
+  k.save.addEventListener('click', mdNoteSave);
+  mdNoteEl(keys, 'button', '', 'Cancel').addEventListener('click', function () { mdNoteClose(true); });
+  k.del = mdNoteEl(was ? keys : null, 'button', 'md-note-delete', 'Delete');
+  k.del.addEventListener('click', function () { mdNotePost({op: 'delete', id: k.c.id}); mdNoteClose(false); });
+  k.text.addEventListener('input', function () {
+    k.sent = null; mdNoteBusy(k, false);
+    clearTimeout(k.timer); k.timer = setTimeout(mdNoteDraft, 300);
+  });
+  el.addEventListener('keydown', function (e) {
+    e.stopPropagation();
+    if (e.isComposing) return;
+    if (e.key === 'Escape') { e.preventDefault(); mdNoteClose(true); }
+    else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); mdNoteSave(); }
+  });
+  mdNoteBusy(k, false);
+  mdNotePlace(k, rect);
+  k.text.focus({preventScroll: true});
+  k.text.setSelectionRange(note.length, note.length);
+  mdNotePaint();
+}
+function mdNoteBusy(k, on) {
+  clearTimeout(k.wait);
+  k.text.readOnly = on; k.save.disabled = on || !k.text.value.trim();
+}
+function mdNotePlace(k, r) {   /* below the passage, else above it; at the bottom if it is out of view */
+  var el = k.el, w = el.offsetWidth, h = el.offsetHeight, W = document.documentElement.clientWidth, H = window.innerHeight,
+      x = (W - w) / 2, y = H - h - 64;
+  if (r && r.bottom > 0 && r.top < H) {
+    x = r.left; y = r.bottom + 10;
+    if (y + h > H - 8) y = r.top - h - 10 >= 8 ? r.top - h - 10 : H - h - 8;
+  }
+  mdNoteMove(el, x, y);
+}
+function mdNoteMove(el, x, y) {
+  el.style.left = Math.max(8, Math.min(x, document.documentElement.clientWidth - el.offsetWidth - 8)) + 'px';
+  el.style.top = Math.max(8, Math.min(y, window.innerHeight - el.offsetHeight - 8)) + 'px';
+}
+function mdNoteData(c, note) {
+  var m = {line: c.line, end: c.end, quote: c.quote, note: note};
+  if (c.nth) m.nth = c.nth;
+  if (c.fn) m.fn = c.fn;
+  return m;
+}
+function mdNoteDraft() {
+  var k = MDN.card; if (!k) return;
+  var m = mdNoteData(k.c, k.text.value); m.id = k.c.id;
+  mdNotePost({op: 'draft', draft: m});
+}
+function mdNoteSave() {
+  var k = MDN.card, note = k.text.value.trim(), m;
+  if (!note || k.save.disabled) return;
+  clearTimeout(k.timer);
+  k.sent = MDN.list.map(function (c) { return c.id; });
+  mdNoteBusy(k, true);
+  k.wait = setTimeout(function () { mdNoteBusy(k, false); }, 3000);
+  if (k.c.id) m = {op: 'edit', id: k.c.id, note: note};
+  else { m = mdNoteData(k.c, note); m.op = 'add'; }
+  mdNotePost(m);
+}
+/* tell: the user gave the draft up. quiet: another card opens, so leave the focus and the marks to that one. */
+function mdNoteClose(tell, quiet) {
+  var k = MDN.card, had = k.el.contains(document.activeElement), m;
+  clearTimeout(k.timer); clearTimeout(k.wait);
+  MDN.card = null; MDN.closed = mdNoteKey(k.c);
+  k.el.remove();
+  if (tell) mdNotePost({op: 'draft', draft: null});
+  if (quiet) return;
+  if (had && k.listed && MDN.bar) MDN.bar.count.focus({preventScroll: true});
+  else if (had && (m = mdNoteFind(k.c)) && m.range)   /* Tab goes on from there */
+    window.getSelection().collapse(m.range.endContainer, m.range.endOffset);
+  mdNotePaint();
+}
+
+/* ---- selecting */
+function mdNoteSelected() {   /* the selected part of the document as a range, or null */
+  var s = window.getSelection(), art = mdNoteArticle(), r;
+  if (!s || !s.rangeCount || s.isCollapsed || !art) return null;
+  r = s.getRangeAt(0);
+  if (!r.intersectsNode(art)) return null;
+  r = r.cloneRange();
+  if (!art.contains(r.startContainer)) r.setStart(art, 0);
+  if (!art.contains(r.endContainer)) r.setEnd(art, art.childNodes.length);
+  return r.collapsed ? null : r;
+}
+/* Its first or last character that isn't blank, as a range, or null. */
+function mdNoteEdge(r, end) {
+  var w = document.createTreeWalker(mdNoteArticle(), NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
+    return MDN_SKIP.test(n.parentNode.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+  }}), n = end ? r.endContainer : r.startContainer, o = end ? r.endOffset : r.startOffset, a, t, c;
+  if (n.nodeType !== 3) {
+    if (n.childNodes[o]) n = n.childNodes[o];
+    else while (n.lastChild) n = n.lastChild;
+  }
+  w.currentNode = n;
+  if (n.nodeType !== 3) n = end ? w.previousNode() : w.nextNode();
+  for (; n; n = end ? w.previousNode() : w.nextNode()) {
+    if (end ? r.comparePoint(n, n.length) < 0 : r.comparePoint(n, 0) > 0) return null;
+    if (!r.intersectsNode(n)) continue;
+    a = n === r.startContainer ? r.startOffset : 0;
+    t = n.nodeValue.slice(a, n === r.endContainer ? r.endOffset : undefined);
+    if (!/\\S/.test(t)) continue;
+    a += end ? t.replace(/\\s+$/, '').length - 1 : t.search(/\\S/);
+    c = document.createRange(); c.setStart(n, a); c.setEnd(n, a + 1);
+    return c;
+  }
+  return null;
+}
+function mdNotePick(r) {   /* a new comment for this range, or null if it has no text */
+  var s = mdNoteEdge(r, false), e = s && mdNoteEdge(r, true), ps, first, c, B, t, q, i, at;
+  if (!e) return null;
+  ps = mdNotePieces(s.startContainer, s.startOffset, e.endContainer, e.endOffset, null, 40000);
+  first = ps[0];
+  c = {id: 0, quote: mdNoteJoin(ps).slice(0, 20000).replace(/[\\ud800-\\udbff]$/, ''), note: ''};
+  c.fn = mdNoteFoot(first.n);
+  t = c.fn && document.getElementById('fnref:' + c.fn);   /* until Python looks the definition up: where it is referred to */
+  B = mdNoteLines(t || first.n);
+  c.line = B[0]; c.end = B[1];
+  if (!c.fn) c.end = Math.max(c.end, mdNoteFoot(e.endContainer) ? MD.total : mdNoteLines(e.endContainer)[1]);
+  q = mdNoteBare(c.quote); t = mdNoteText(mdNoteBlocks(c), q);
+  for (i = 0; i < t.ps.length && t.ps[i].n !== first.n; i++);
+  if (i < t.ps.length) {
+    at = t.at[i] + mdNoteBare(t.ps[i].t.slice(0, first.a)).length; c.nth = 0;
+    for (i = t.s.indexOf(q); i >= 0 && i < at; i = t.s.indexOf(q, i + 1)) c.nth++;
+  }
+  return c;
+}
+/* The keyboard shortcut and the button: comment on the selection. */
+function mdCommentNew() {
+  if (!mdNoteHandler()) return;
+  var k = MDN.card, r = mdNoteSelected(), c = r && !(k && mdNoteDirty(k)) ? mdNotePick(r) : null;
+  if (c) { mdNoteOpen(c, '', r.getBoundingClientRect(), false); mdNoteDraft(); }
+  else if (k) k.text.focus({preventScroll: true});
+  else mdNoteSay('Select some text in the preview first');
+}
+function mdNoteHide() { clearTimeout(MDN.timer); if (MDN.btn) MDN.btn.remove(); MDN.btn = MDN.ends = null; }
+function mdNoteOffer() {   /* show the "Comment" button if text is selected */
+  var r = MDN.card || MDN.down || !mdNoteHandler() ? null : mdNoteSelected(), a = r && mdNoteEdge(r, false);
+  if (!a) { mdNoteHide(); return; }
+  MDN.ends = [a, mdNoteEdge(r, true)];
+  mdNoteMoveButton();
+}
+function mdNoteMoveButton() {   /* to the end of the selection, but on the screen while any of it is */
+  var a = MDN.ends[0].getBoundingClientRect(), z = MDN.ends[1].getBoundingClientRect(), b = MDN.btn;
+  if (!b) {
+    b = MDN.btn = mdNoteEl(mdNoteUI(), 'button', 'md-note-new', 'Comment');
+    b.title = 'Comment on the selected text';
+    b.addEventListener('mousedown', function (e) { e.preventDefault(); });   /* keeps the selection */
+    b.addEventListener('click', mdCommentNew);
+  }
+  b.style.visibility = z.bottom < 0 || a.top > window.innerHeight ? 'hidden' : '';
+  mdNoteMove(b, z.right + 4, z.bottom + 8);
+}
+document.addEventListener('selectionchange', function () {
+  clearTimeout(MDN.timer);
+  if (!mdNoteHandler()) return;
+  if (!mdNoteSelected()) mdNoteHide();
+  else MDN.timer = setTimeout(mdNoteOffer, 150);
+});
+document.addEventListener('pointerdown', function (e) {
+  clearTimeout(MDN.open);
+  if (e.button || mdNoteOwn(e.target) || e.clientX >= document.documentElement.clientWidth) return;   /* the scroll bar */
+  MDN.down = true;
+  mdNoteHide();
+  if (MDN.card && !MDN.card.sent && !mdNoteDirty(MDN.card)) mdNoteClose(true);   /* only looked at */
+}, true);
+['pointerup', 'pointercancel', 'blur'].forEach(function (name) {
+  window.addEventListener(name, function (e) {
+    if (!MDN.down || (name === 'blur' && e.target !== window)) return;
+    MDN.down = false;
+    clearTimeout(MDN.timer); MDN.timer = setTimeout(mdNoteOffer, 50);
+  }, true);
+});
+/* A click on a marked passage opens its card, unless it turns out to be a double click or the start of a selection. */
+document.addEventListener('click', function (e) {
+  var art = mdNoteArticle(), best = null;
+  if (e.button || e.defaultPrevented || !MDN.marks.length || !art || !art.contains(e.target) ||
+      e.target.closest('a, button, input, select, textarea, summary, label, audio, video')) return;
+  function over(b) { return e.clientX >= b.left - 1 && e.clientX <= b.right + 1 && e.clientY >= b.top - 1 && e.clientY <= b.bottom + 1; }
+  MDN.marks.forEach(function (m) {
+    var hit = m.els.some(function (el) { return el.contains(e.target); }) ||
+              (m.range && over(m.range.getBoundingClientRect()) && Array.prototype.some.call(m.range.getClientRects(), over));
+    if (hit && (!best || m.c.quote.length < best.quote.length)) best = m.c;
+  });
+  clearTimeout(MDN.open);
+  if (best) MDN.open = setTimeout(function () { if (!mdNoteSelected()) mdNoteShow(best.id, false); }, 200);
+});
+var mdNoteFrame = 0;
+['scroll', 'resize'].forEach(function (name) {
+  window.addEventListener(name, function () {
+    if (mdNoteFrame || !(MDN.btn || MDN.card)) return;
+    mdNoteFrame = requestAnimationFrame(function () {
+      mdNoteFrame = 0;
+      if (MDN.btn) mdNoteMoveButton();
+      if (MDN.card) mdNoteMove(MDN.card.el, parseFloat(MDN.card.el.style.left), parseFloat(MDN.card.el.style.top));
+    });
+  });
+});
 /* Search in the preview (plain text is sent as an escaped regex).
    Matches are wrapped in <mark class="mdfind">; results go back through the "find" handler. */
 var MDF = {q: null, marks: [], cur: -1, more: false};
@@ -619,7 +1203,7 @@ function mdRestore(place) {
   requestAnimationFrame(check);
 }
 ['wheel','touchstart','keydown','pointerdown'].forEach(function(name) {
-  window.addEventListener(name, function() { MD.restore = null; }, true);
+  window.addEventListener(name, function(e) { if (!mdNoteOwn(e.target)) MD.restore = null; }, true);
 });
 var ticking = false;
 window.addEventListener('scroll', function () {
