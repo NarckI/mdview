@@ -3,6 +3,8 @@
 import base64
 import bisect
 import codecs
+import collections
+import difflib
 import functools
 import hashlib
 import html as htmlmod
@@ -13,6 +15,7 @@ import platform
 import posixpath
 import re
 import secrets
+import shutil
 import struct
 import subprocess
 import sys
@@ -34,6 +37,7 @@ LIGHT_COLORS = """
   color-scheme: light;
   --bg:#ffffff; --fg:#1f2328; --muted:#59636e; --border:#d1d9e0; --code:#f6f8fa; --link:#0969da;
   --alert-tip:#1a7f37; --alert-important:#8250df; --alert-warning:#9a6700; --alert-caution:#cf222e;
+  --new:#1f883d; --new-bg:rgba(31,136,61,.10); --cut:#cf222e;
   --t-comment:#59636e; --t-keyword:#cf222e; --t-string:#0a3069; --t-const:#0550ae;
   --t-entity:#8250df; --t-var:#953800; --t-tag:#116329;"""
 
@@ -43,6 +47,7 @@ CSS = """
   color-scheme: dark;
   --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
   --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
+  --new:#3fb950; --new-bg:rgba(63,185,80,.13); --cut:#f85149;
   --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
   --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787; }
 @media (prefers-color-scheme: dark) {
@@ -50,6 +55,7 @@ CSS = """
     color-scheme: dark;
     --bg:#0d1117; --fg:#e6edf3; --muted:#9198a1; --border:#3d444d; --code:#151b23; --link:#4493f8;
   --alert-tip:#3fb950; --alert-important:#ab7df8; --alert-warning:#d29922; --alert-caution:#f85149;
+  --new:#3fb950; --new-bg:rgba(63,185,80,.13); --cut:#f85149;
     --t-comment:#9198a1; --t-keyword:#ff7b72; --t-string:#a5d6ff; --t-const:#79c0ff;
     --t-entity:#d2a8ff; --t-var:#ffa657; --t-tag:#7ee787; } }
 body { background:var(--bg); color:var(--fg); margin:0; padding:32px 16px;
@@ -91,6 +97,17 @@ section.mdchunk { display:contents; }   /* large files: render pieces, invisible
 mark.mdfind { background:#ffe14d !important; color:#000 !important; border-radius:2px;
               box-shadow:0 0 0 1px #c9a400; }
 mark.mdfind.cur { background:#ff7a00 !important; color:#fff !important; box-shadow:0 0 0 2px #c24e00; }
+/* what changed since the file was last read (see mdMarkChanges); shadows, so the layout doesn't move */
+.mdnew { background:var(--new-bg); box-shadow:-5px 0 0 var(--bg), -8px 0 0 var(--new); }
+tr.mdnew:nth-child(n) { background:var(--new-bg); box-shadow:none; } tr.mdnew > :first-child { box-shadow:inset 4px 0 0 var(--new); }
+.mdcut { box-shadow:0 -3px 0 var(--cut); } .mdcut-end { box-shadow:0 3px 0 var(--cut); }
+#mdchanges { position:fixed; right:16px; bottom:16px; z-index:8; display:flex; align-items:center; gap:4px;
+             padding:4px 6px 4px 12px; border-radius:8px; background:var(--bg); color:var(--fg);
+             border:1px solid var(--new); font:13px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;
+             box-shadow:0 2px 8px rgba(0,0,0,.25); -webkit-user-select:none; user-select:none; }
+#mdchanges button { font:inherit; min-width:28px; padding:2px 6px; border:0; border-radius:6px; cursor:pointer;
+                    background:none; color:var(--fg); }
+#mdchanges button:hover, #mdchanges button:focus { background:var(--code); }
 blockquote { margin:0 0 16px; padding:0 1em; color:var(--muted); border-left:.25em solid var(--border); }
 article blockquote.markdown-alert { color:var(--fg); border-left-color:var(--alert-color); padding:.5em 1em; }
 .markdown-alert-note { --alert-color:var(--link); }
@@ -124,7 +141,9 @@ img { max-width:100%; } hr { border:0; border-top:1px solid var(--border); margi
   :root, :root[data-theme="dark"], :root:not([data-theme="light"]) {""" + LIGHT_COLORS + """ }
   body { padding:0; }
   article { max-width:none !important; }
-  .btn-copy { display:none; }
+  .btn-copy, #mdchanges { display:none; }
+  .mdnew, .mdcut, .mdcut-end, tr.mdnew > :first-child { background:none; box-shadow:none; }
+  tr.mdnew:nth-child(n) { background:none; } tr.mdnew:nth-child(2n) { background:var(--code); }
   mark.mdfind, mark.mdfind.cur { background:transparent !important; color:inherit !important; box-shadow:none; }
   pre, code, .codehilite, tr, img, .math-block, .math-display, .mermaid-block { break-inside: avoid; }
   h1,h2,h3,h4,h5,h6 { break-after: avoid; }
@@ -329,6 +348,7 @@ function mdAnchors() {
 function mdTag(tree, total) {
   MD.tree = tree; MD.chunked = false; MD.total = total || 0; MD.anchors = null; MD.pts = null;
   mdDecorate();
+  mdMarkChanges();
   mdFindRefresh();
 }
 function mdPoints() {
@@ -393,7 +413,88 @@ function mdSplices(ops, starts, total, msg) {
   MD.chunked = true; MD.tree = null; MD.total = total; MD.anchors = null; MD.pts = null;
   mdDecorate();
   mdStatus(msg || '');
+  if (!msg) mdMarkChanges();   /* once a large file is complete, not for every piece */
   mdFindRefresh();
+}
+/* What changed since the file was last read. Python sends r = [[first line, line after the last], ...]
+   (see change_ranges): a, a = something was removed just before line a; -1, -1 = removed at the end.
+   A block is marked if one of its lines changed, a table by row. groups: the elements of each change. */
+var MDC = {r: [], groups: [], cur: -1};
+function mdChanges(r) { MDC.r = r; MDC.cur = -1; mdMarkChanges(); }
+function mdMarkChanges() {
+  var old = document.querySelectorAll('.mdnew, .mdcut, .mdcut-end'), i, k;
+  for (i = 0; i < old.length; i++) old[i].classList.remove('mdnew', 'mdcut', 'mdcut-end');
+  MDC.groups = [];
+  if (MDC.r.length) {
+    var an = mdAnchors().slice().sort(function (x, y) { return x[0] - y[0]; }), bl = [];
+    for (i = 0; i < an.length; i++)   /* a quote or list starts on its first child's line: keep the child */
+      if (!(an[i + 1] && an[i + 1][0] === an[i][0] && an[i][1].contains(an[i + 1][1]))) bl.push(an[i]);
+    for (k = 0, i = 0; k < MDC.r.length && bl.length; k++) {
+      var a = MDC.r[k][0], b = MDC.r[k][1], els = [], cls = 'mdnew';
+      if (a < 0) { els = [bl[bl.length - 1][1]]; cls = 'mdcut-end'; }
+      else {
+        while (i + 1 < bl.length && bl[i + 1][0] <= a) i++;   /* the block line a is in */
+        if (a === b && bl[i][0] === a) { els = [bl[i][1]]; cls = 'mdcut'; }
+        else for (var j = i; j < bl.length && (bl[j][0] < b || (a === b && j === i && bl[j][0] <= a)); j++) els = els.concat(mdRows(bl[j], a, b));
+      }
+      if (!els.length) continue;   /* drawn nowhere: hidden front matter */
+      for (j = 0; j < els.length; j++) els[j].classList.add(cls);
+      var last = MDC.groups[MDC.groups.length - 1];
+      if (last && last[last.length - 1] === els[0]) last.push.apply(last, els);   /* two changes in one block */
+      else MDC.groups.push(els);
+    }
+  }
+  if (MDC.cur >= MDC.groups.length) MDC.cur = -1;
+  mdChangeBar();
+}
+/* The rows of a table that lines a to b touch (row 0 is the heading, the line below it draws nothing). */
+function mdRows(block, a, b) {
+  var el = block[1], out = [];
+  if (el.tagName !== 'TABLE' || mdHas(el, 'front-matter')) return [el];
+  var rows = el.querySelectorAll('tr');
+  for (var r = 0; r < rows.length; r++) {
+    var line = block[0] + (r ? r + 1 : 0);
+    if (line >= a && line < b) out.push(rows[r]);
+  }
+  return out.length ? out : [el];
+}
+function mdChangeBar() {
+  var bar = document.getElementById('mdchanges'), n = MDC.groups.length;
+  if (!n) { if (bar) bar.remove(); return; }
+  if (!bar) {
+    bar = document.createElement('div'); bar.id = 'mdchanges';
+    bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Changes since you last read this file');
+    bar.title = 'Changed since you last read this file';
+    var text = document.createElement('span'); text.setAttribute('role', 'status'); bar.appendChild(text);
+    [['\u2191', 'Previous change', function () { mdChangeStep(-1); }],
+     ['\u2193', 'Next change', function () { mdChangeStep(1); }],
+     ['\u2715', 'Hide change marks', function () { window.webkit.messageHandlers.changes.postMessage('hide'); }]
+    ].forEach(function (x) {
+      var b = document.createElement('button'); b.type = 'button'; b.textContent = x[0]; b.title = x[1];
+      b.setAttribute('aria-label', x[1]); b.addEventListener('click', x[2]); bar.appendChild(b);
+    });
+    document.body.appendChild(bar);
+  }
+  bar.firstChild.textContent = MDC.cur >= 0 ? (MDC.cur + 1) + ' of ' + n + (n > 1 ? ' changes' : ' change')
+                                            : n + (n > 1 ? ' changes' : ' change');
+}
+/* Go to the next (1) or previous (-1) change: from the current one while it is in view, else from the view. */
+function mdChangeStep(d) {
+  var g = MDC.groups, n = g.length, h = window.innerHeight, i;
+  if (!n) {
+    mdStatus('No changes marked');
+    setTimeout(function () { var s = document.getElementById('mdstatus'); if (s && s.textContent === 'No changes marked') s.remove(); }, 1500);
+    return;
+  }
+  function box(i) { return g[i][0].getBoundingClientRect(); }
+  var on = MDC.cur >= 0 && box(MDC.cur).bottom > 0 && box(MDC.cur).top < h;
+  if (on) i = MDC.cur + d;
+  else if (d > 0) { for (i = 0; i < n && box(i).bottom <= 0; i++); }
+  else { for (i = n - 1; i >= 0 && box(i).top >= h; i--); }
+  MDC.cur = ((i % n) + n) % n;
+  MD.restore = null;
+  g[MDC.cur][0].scrollIntoView({block: box(MDC.cur).height > h * 0.8 ? 'start' : 'center'});
+  mdChangeBar();
 }
 /* Search in the preview (plain text is sent as an escaped regex).
    Matches are wrapped in <mark class="mdfind">; results go back through the "find" handler. */
@@ -619,7 +720,6 @@ def update_kind():
     if sys.platform == "win32":
         return "exe" if getattr(sys, "frozen", False) else None
     if sys.platform.startswith("linux") and not getattr(sys, "frozen", False):
-        import shutil
         if os.path.realpath(os.path.abspath(__file__)) == DEB_PATH and shutil.which("pkexec") and shutil.which("apt-get"):
             return "deb"
     return None
@@ -812,6 +912,57 @@ def wikilinks_to_anchors(text):
     return re.sub(r"\[\[#([^\]|]+)(?:\|([^\]]*))?\]\]", repl, text)
 
 
+# [[Note]], [[folder/Note#Heading]], [[Note|label]] (in a table: [[Note\|label]]). Not ![[embeds]], [[1]](url),
+# [[1]][ref], x[[i]] or shell tests ([[ -f x ]]).
+WIKI_RE = r"(?<![!\[\w\\])\[\[(?![\s#])([^\[\]|\n\\]+)(?:\\?\|([^\[\]\n]*))?\]\](?![(\[\]])"
+WIKI_FILE_RE = re.compile(r"\.(md|markdown|txt|html?|pdf|png|jpe?g|gif|svg|webp)$", re.I)
+WIKI_EXPORT_RE = re.compile(r'(<a href="[^"]*)\?wiki(?=[#"])')
+
+
+def wiki_href(target, label=None):
+    """(href, label) of an Obsidian [[target|label]] link to another file, or (None, None) if it isn't one.
+    "?wiki" tells the click that the note may be in another folder (see ReadingDoc.follow_note)."""
+    name, _, heading = target.partition("#")
+    name = name.strip().lstrip("/")
+    if not name or name.isdigit():   # [[1]] is far more often a citation than a note
+        return None, None
+    if not WIKI_FILE_RE.search(name):
+        name += ".md"
+    href = urllib.parse.quote(name) + ("?wiki" if name.lower().endswith((".md", ".markdown")) else "")
+    if heading.strip():
+        href += "#" + gh_slug(heading.split("#")[-1])
+    return href, (label or "").strip() or target.strip().replace("#", " > ")
+
+
+def find_note(name, folder, limit=20000):
+    """The file a [[link]] means when it isn't where the link points: the nearest one below `folder` with that
+    name (and parent folders, if the link gives any), ignoring case. None if there is none."""
+    parts = [p.casefold() for p in name.replace("\\", "/").split("/") if p not in ("", ".", "..")]
+    level = [folder]
+    while level and parts:
+        found, below = [], []
+        for path in level:
+            try:
+                with os.scandir(path) as stream:
+                    for entry in stream:
+                        limit -= 1
+                        if limit < 0:
+                            return min(found) if found else None
+                        if entry.name.startswith(".") or entry.name == "node_modules" or entry.is_symlink():
+                            continue
+                        if entry.is_dir():
+                            below.append(entry.path)
+                        elif entry.name.casefold() == parts[-1]:
+                            if [p.casefold() for p in entry.path.split(os.sep)][-len(parts):] == parts:
+                                found.append(entry.path)
+            except OSError:
+                continue
+        if found:
+            return min(found)
+        level = below
+    return None
+
+
 FRONT_KEY_RE = re.compile(r"[\w\"'][^:\n]*:(?:[ \t]|$)")
 
 
@@ -913,8 +1064,21 @@ def gfm_extension():
             title.text = ALERT_ICONS[kind] + " " + kind.title()
             quote.insert(0, title)
 
+    class WikiLink(InlineProcessor):
+        ANCESTOR_EXCLUDES = ("a",)
+
+        def handleMatch(self, m, data):
+            href, label = wiki_href(m.group(1), m.group(2))
+            if not href or m.group(1).lower() in self.md.references:   # [[1]] with "[1]: url" below
+                return None, None, None
+            a = ET_.Element("a", {"href": href})
+            a.text = AtomicString(label)
+            return a, m.start(0), m.end(0)
+
     class GFM(Extension):
         def extendMarkdown(self, md):
+            # after code spans (190), so `[[x]]` stays code; before escapes (180), which would take the "\|" of a table
+            md.inlinePatterns.register(WikiLink(WIKI_RE, md), "wiki", 185)
             md.parser.blockprocessors.register(AlertQuote(md.parser), "quote", 20)
             md.inlinePatterns.register(SimpleTagInlineProcessor(r"(?<!~)(~~)(?!~)(.+?)(?<!~)~~(?!~)", "del"), "gfm_del", 65)
             # after raw HTML (90), so URLs in tags are already stashed; before emphasis (60), so _ stays
@@ -1214,7 +1378,8 @@ def export_html(text, title="Markdown", theme="auto", width="normal", show_front
     """Standalone, script-free page. Keep raw document HTML subject to a restrictive CSP."""
     csp = "script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-src 'none'"
     head = document_head(title, page_attrs(theme, width), csp)
-    return f"{head}<body><article>{render_body(text, show_front=show_front)}</article></body></html>"
+    body = WIKI_EXPORT_RE.sub(r"\1", render_body(text, show_front=show_front))
+    return f"{head}<body><article>{body}</article></body></html>"
 
 
 # ---- Word export ----
@@ -2389,6 +2554,7 @@ DEFAULT_SETTINGS = {
     "wrap": True,             # wrap long lines in the editor
     "open_in_edit": False,    # open files with the editor shown
     "show_front": True,
+    "mark_changes": True,     # mark what changed since a file was last read
     "restore_tabs": False,
     "last_folder": "",
     "recent_folders": [],
@@ -2610,6 +2776,9 @@ SHORTCUTS = [
         ("open_folder", ["Ctrl+Shift+F"], None, "Open Folder…"),
         ("sidebar", ["Ctrl+B"], None, "Toggle folder sidebar"),
         ("bookmark", ["Ctrl+Shift+D"], None, "Toggle bookmark"),
+        ("next_change", ["F8"], None, "Next change since you last read the file"),
+        ("prev_change", ["Shift+F8"], None, "Previous change"),
+        ("hide_changes", ["Ctrl+F8"], None, "Hide change marks"),
         ("theme", ["Ctrl+D"], None, "Cycle theme (Auto, Light, Dark)"),
         ("zoom_in", ["Ctrl+=", "Ctrl++"], None, "Zoom in (also Ctrl+scroll)"),
         ("zoom_out", ["Ctrl+-"], None, "Zoom out"),
@@ -2705,7 +2874,7 @@ def action_keys(settings, aid, mac=False):
     if aid in custom:
         return list(custom[aid])
     keys = default_keys(aid, mac)
-    if aid in ("open_folder", "sidebar", "save_as"):  # older profiles may already use these keys
+    if aid in ("open_folder", "sidebar", "save_as", "next_change", "prev_change", "hide_changes"):  # older profiles may already use these keys
         return [k for k in keys if not any(k in overrides for overrides in custom.values())]
     return keys
 
@@ -2850,7 +3019,7 @@ BLOCK_TAGS = frozenset(
 VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 QUOTE_PREFIX_RE = re.compile(r"^ {0,3}> ?")
 KEY_STRIP_RE = re.compile(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])?|\](?:\([^)]*\)|\[[^\]]*\])"
-                          r"|<(?!https?:|mailto:|[^>\s]+@)/?[A-Za-z!][^>]*(?:>|$)|&#?\w+;|\[\[#[^\]|]*\|")
+                          r"|<(?!https?:|mailto:|[^>\s]+@)/?[A-Za-z!][^>]*(?:>|$)|&#?\w+;|\[\[[^\[\]|]*\|")
 CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 KEY_WORD_RE = re.compile(r"[^\W_]+")
 
@@ -3270,6 +3439,118 @@ def text_change(old, new):
     p = common_prefix_len(old, new)
     s = common_prefix_len(old[p:][::-1], new[p:][::-1])
     return p, old[p:len(old) - s], new[p:len(new) - s]
+
+
+# ---------- what changed since a file was last read ----------
+# Only a short hash per line is kept (never the text): in memory for open tabs, and in the cache folder so changes
+# made while the file was closed are marked too.
+SEEN_FILES = 500         # files remembered; the ones not read for longest go first
+SEEN_LINES = 100000      # longer files aren't remembered
+DIFF_WORK = 3000000      # pairs of equal lines; a differing stretch with more counts as one change (it would take seconds)
+
+
+class Changes(NamedTuple):
+    """One version of a file (its non-blank lines) and which of them are marked."""
+    keys: list            # a hash per line
+    lines: list           # the line numbers
+    new: frozenset        # positions in keys of new or rewritten lines
+    cut: frozenset        # positions something was removed before; len(keys) = at the end
+
+
+def line_steps(old, new):
+    """difflib opcodes that turn one list of line hashes into the other, in bounded time."""
+    n = min(len(old), len(new))
+    a = next((i for i in range(n) if old[i] != new[i]), n)
+    b = next((i for i in range(n - a) if old[-1 - i] != new[-1 - i]), n - a)
+    x, y = old[a:len(old) - b], new[a:len(new) - b]
+    steps = [("equal", 0, a, 0, a)] if a else []
+    many, more = collections.Counter(x), collections.Counter(y)
+    if sum(count * more[key] for key, count in many.items()) > DIFF_WORK:
+        steps.append(("replace", a, a + len(x), a, a + len(y)))
+    elif x or y:
+        # autojunk skips very common lines ("}", "|"), which would make long texts slow to compare
+        found = difflib.SequenceMatcher(None, x, y, autojunk=max(len(x), len(y)) > 400).get_opcodes()
+        steps += [(tag, i + a, j + a, k + a, m + a) for tag, i, j, k, m in found]
+    if b:
+        steps.append(("equal", len(old) - b, len(old), len(new) - b, len(new)))
+    return steps
+
+
+def track_changes(before, text, mark=True):
+    """Changes for `text`, the version after `before` (None: the first one seen). Marks already there move
+    with their lines. mark=False: an edit made in mdview, which isn't news, so it only moves the marks."""
+    keys, lines = [], []
+    for n, line in enumerate(text.split("\n")):
+        line = line.rstrip()
+        if line:
+            lines.append(n)
+            keys.append(hashlib.blake2b(line.encode("utf-8", "surrogatepass"), digest_size=4).hexdigest())
+    new, cut = set(), set()
+    if before is not None:
+        for tag, a, b, c, d in line_steps(before.keys, keys):
+            if tag == "equal":
+                if before.new or before.cut:
+                    new.update(k - a + c for k in range(a, b) if k in before.new)
+                    cut.update(k - a + c for k in range(a, b) if k in before.cut)
+                    if b == len(before.keys) in before.cut:
+                        cut.add(len(keys))
+            elif mark and tag == "delete":
+                cut.add(c)
+            elif mark:
+                new.update(range(c, d))
+    return Changes(keys, lines, frozenset(new), frozenset(cut))
+
+
+def change_ranges(changes):
+    """[[first line, line after the last], ...] for mdChanges in the page: neighbouring new lines as one range,
+    [n, n] where something was removed before line n and [-1, -1] if that was at the end."""
+    if not changes:
+        return []
+    out, last = [], None
+    for k in sorted(changes.new):
+        if last is not None and k == last + 1:
+            out[-1][1] = changes.lines[k] + 1
+        else:
+            out.append([changes.lines[k], changes.lines[k] + 1])
+        last = k
+    # A removal right next to a new line is part of the same rewrite.
+    cuts = [k for k in changes.cut if k not in changes.new and k - 1 not in changes.new]
+    out += [[changes.lines[k]] * 2 for k in cuts if k < len(changes.keys)]
+    out.sort()
+    return out + [[-1, -1]] * (len(changes.keys) in cuts and bool(changes.keys))
+
+
+def seen_file(path):
+    return os.path.join(cache_home(), "seen", hashlib.sha1(path.encode("utf-8", "surrogatepass")).hexdigest())
+
+
+def load_seen(path):
+    """The version of a file that was last read, or None."""
+    try:
+        with open(seen_file(path), encoding="ascii") as f:
+            keys = f.read().split()
+    except (OSError, ValueError):
+        return None
+    return Changes(keys, [0] * len(keys), frozenset(), frozenset())
+
+
+def save_seen(path, changes):
+    dest = seen_file(path)
+    folder = os.path.dirname(dest)
+    try:
+        if len(changes.keys) > SEEN_LINES:
+            if os.path.exists(dest):
+                os.remove(dest)
+            return
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fresh = not os.path.exists(dest)
+        write_atomic(dest, " ".join(changes.keys).encode("ascii"))
+        if fresh:
+            files = sorted((e.stat().st_mtime, e.path) for e in os.scandir(folder))
+            for _, old in files[:-SEEN_FILES]:
+                os.remove(old)
+    except OSError:
+        pass
 
 
 # ---------- undo / redo ----------
@@ -4920,6 +5201,46 @@ class ReadingDoc:
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
     disk_newer = False   # another program changed the file while this tab has unsaved edits (tab shows a warning)
 
+    changes = None       # Changes: what is marked in this tab, or None if this file isn't tracked
+    seen_keys = None     # the version last written with save_seen
+
+    def current_text(self):
+        return self.text() if self.ready else self.text_cache
+
+    def open_changes(self, text):
+        """Another file was loaded: mark what changed since it was last read."""
+        self.changes = self.seen_keys = None
+        if self.path and not self.load_failed and self.win.settings["mark_changes"]:
+            self.changes = track_changes(load_seen(self.path), text)
+            self.mark_seen()
+
+    def reload_changes(self, text):
+        """The file changed on disk. Called while the tab still has the old text."""
+        if self.load_failed:
+            self.changes = None
+        elif self.changes:
+            self.changes = track_changes(track_changes(self.changes, self.current_text(), False), text)
+        else:
+            self.open_changes(text)
+
+    def mark_seen(self):
+        """This version counts as read: what changes from here on is news the next time the file is opened."""
+        if self.changes and self.path and not self.dirty and self.changes.keys is not self.seen_keys:
+            self.seen_keys = self.changes.keys
+            save_seen(self.path, self.changes)
+
+    def change_script(self, text):
+        """Script that gives the page the marks for `text`, for the render that follows it."""
+        if self.changes and (self.changes.new or self.changes.cut):
+            self.changes = track_changes(self.changes, text, False)
+        return "MDC.r=%s;" % json.dumps(change_ranges(self.changes))
+
+    def hide_changes(self):
+        if self.changes:
+            self.changes = track_changes(None, self.current_text())
+            self.mark_seen()
+        self.js("mdChanges([])")
+
     def disk_changed(self):
         """True if the file on disk isn't the one this tab loaded or last saved (missing: False)."""
         try:
@@ -5004,6 +5325,9 @@ class ReadingDoc:
         self.win.history_store.opened(dest)
         self.win.schedule_history()
         self.after_save(text, changed)
+        if self.win.settings["mark_changes"]:
+            self.changes = track_changes(self.changes, text, False)
+            self.mark_seen()
 
     def save_repo_copy(self):
         dest = self.save_name()
@@ -5020,6 +5344,12 @@ class ReadingDoc:
         if uri.startswith("https://mdview.invalid/?"):
             href = urllib.parse.unquote(uri.partition("?")[2])
             path = github_relative(self.repo_path, href)
+            if path not in self.repo.markdown and href.partition("#")[0].endswith("?wiki"):
+                name = "/" + urllib.parse.unquote(href.partition("?")[0]).casefold()
+                path = min((p for p in self.repo.markdown if ("/" + p.casefold()).endswith(name)),
+                           key=lambda p: (p.count("/"), p), default=None)
+                if not path:
+                    self.win.message("No note called %s in this repository." % name[1:])
             if path in self.repo.markdown:
                 anchor = urllib.parse.unquote(href.partition("#")[2])
                 self.win.open_repo_file(self.repo, path, anchor, None if newtab else self)
@@ -5030,6 +5360,34 @@ class ReadingDoc:
         # Inject the body only after the empty, nonce-protected shell loads. This
         # also avoids Qt's setHtml size limit and keeps untrusted head tags inert.
         return render("", self.title(), theme, self.win.settings["preview_width"], self)
+
+    def follow_note(self, path, anchor, newtab):
+        """Follow a [[Note]] link. Like Obsidian, find the note by name if it isn't next to this file: in the
+        open folder, else in the vault or repository this file is in, else below this file's folder."""
+        if not self.path or self not in self.win.docs:
+            return
+        if not os.path.isfile(path):
+            here = os.path.dirname(self.path)
+            name = os.path.relpath(path, here)
+            path = find_note(name, self.note_root(here))
+            if not path:
+                self.win.message("No note called %s was found." % name)
+                return
+        if newtab:
+            self.win.open_path(path, anchor)
+        else:
+            self.navigate(path, anchor)
+
+    def note_root(self, here):
+        opened = self.win.settings["last_folder"]
+        if self.win.folder_visible and opened and (here + os.sep).startswith(os.path.join(opened, "")):
+            return opened
+        folder = here
+        while folder != os.path.dirname(folder):
+            if any(os.path.exists(os.path.join(folder, mark)) for mark in (".obsidian", ".git")):
+                return folder
+            folder = os.path.dirname(folder)
+        return here
 
     def navigate(self, path, anchor=""):
         """Follow a link inside this tab, remembering where we came from."""
@@ -5069,6 +5427,8 @@ class ReadingDoc:
             self.live_html(self.text(), self.repo_body)
             self.repo_body = None
         self.reading_ready = True
+        if not self.repo:
+            self.js("mdChanges(%s)" % json.dumps(change_ranges(self.changes)))
         if self.pending_place:
             self.go_to_place(self.pending_place)
 
@@ -5116,7 +5476,8 @@ class ReadingDoc:
     def apply_large(self, gen, ops, starts, total, final, refs):
         if gen == self.render_gen:
             self.updating_preview = False
-            self.js("mdSplices(%s,%s,%d,'')" % (json.dumps(ops), json.dumps(starts), total))
+            text = "\n".join(final)
+            self.js("%smdSplices(%s,%s,%d,'')" % (self.change_script(text), json.dumps(ops), json.dumps(starts), total))
             self.chunks, self.refs = final, refs
             for at, count, items in ops:
                 self.heading_parts[at:at + count] = [heading_rows(*item[:2]) for item in items]
@@ -5131,7 +5492,7 @@ class ReadingDoc:
     def live_html(self, text, body=None):
         if body is None:
             body = render_body(text, show_front=self.win.settings["show_front"])
-        tag = tag_call(text, body, self)
+        tag = self.change_script(text) + tag_call(text, body, self)
         if self.repo:
             tag += """
             const images = new Map(%s);
@@ -5206,9 +5567,18 @@ def bookmark_label(text, headings, line):
 FOLDER_EXTS = (".md", ".markdown", ".txt")
 
 
-def scan_folder(root, query="", limit=5000):
+def folder_stamp(path):
+    """Changes when something is added to, removed from or renamed in a folder. None: it's gone."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def scan_folder(root, query="", limit=5000, stamps=None):
     """One level, probing descendants only until the first match in each branch.
     Share a work budget across probes so even an empty tree has bounded cost.
+    stamps: a dict that gets the folder_stamp of every folder looked into.
     """
     query = query.casefold()
     remaining = limit
@@ -5216,6 +5586,10 @@ def scan_folder(root, query="", limit=5000):
 
     def entries(path):
         nonlocal remaining, capped
+        if stamps is not None:
+            stamp = folder_stamp(path)   # before reading: a file added meanwhile then shows as a change
+            # Times are coarse (2 s on FAT), so a change right after this one might not move the stamp: look again.
+            stamps[path] = -1 if stamp and abs(time.time_ns() - stamp) < 2e9 else stamp
         try:
             with os.scandir(path) as stream:
                 for entry in stream:
@@ -5262,6 +5636,7 @@ class ReadingWindow:
     print_job = None
     folder_visible = False
     folder_query = ""
+    folder_check = 0      # when to look for changes in the open folder again
     width_changed = False
 
     github = repo_tree = None
@@ -5433,6 +5808,8 @@ class ReadingWindow:
     def refresh_folder(self, query=""):
         self.folder_query = query.casefold()
         self.folder_nodes = {}
+        self.folder_stamps = {}
+        self.folder_rows = {}   # {loaded folder: what scan_folder returned}
         self.loaded_dirs = set()
         self.clear_tree()
         self.load_branch(self.folder_root())
@@ -5442,17 +5819,48 @@ class ReadingWindow:
         if path in self.loaded_dirs:
             return
         self.loaded_dirs.add(path)
-        root = self.folder_root()
-        query = self.folder_query
-        if not self.repo_tree and path != root and any(query in part.casefold() for part in os.path.relpath(path, root).split(os.sep)):
-            query = ""
-        rows, capped = (self.repo_tree.rows(path, query), False) if self.repo_tree else scan_folder(path, query)
+        if self.repo_tree:
+            rows, capped = self.repo_tree.rows(path, self.folder_query), False
+        else:
+            rows, capped = self.folder_rows[path] = scan_folder(path, self.branch_query(path), stamps=self.folder_stamps)
         parent = self.folder_nodes.get(path)
         for name, directory in rows:
             child = (posixpath if self.repo_tree else os.path).join(path, name)
             self.folder_nodes[child] = self.add_tree_row(parent, name, child, directory)
         if capped or not rows:
             self.add_tree_row(parent, "Scan stopped at 5,000 entries" if capped else "No matching files", "", False)
+
+    def branch_query(self, path):
+        """The filter for one branch: everything below a folder whose own name matches is shown."""
+        root, query = self.folder_root(), self.folder_query
+        if path != root and any(query in part.casefold() for part in os.path.relpath(path, root).split(os.sep)):
+            return ""
+        return query
+
+    def watch_folder(self):
+        """Regular check: show files another program added to or removed from the open folder."""
+        now = time.monotonic()
+        if not self.folder_visible or self.repo_tree or now < self.folder_check:
+            return
+        if any(folder_stamp(p) != stamp for p, stamp in self.folder_stamps.items()):
+            stamps = {}
+            rows = {p: scan_folder(p, self.branch_query(p), stamps=stamps) for p in self.loaded_dirs}
+            self.folder_stamps = stamps
+            if rows != self.folder_rows:   # else only temporary files or other types came and went
+                self.rebuild_folder()
+        # A slow (network) folder is looked at less often.
+        self.folder_check = time.monotonic() + max(3, 100 * (time.monotonic() - now))
+
+    def rebuild_folder(self):
+        """Fill the tree again with the same branches open, the same row selected and the same scroll position."""
+        opened, selected, scroll = self.tree_state()
+        self.refresh_folder(self.folder_query)
+        for path in sorted(opened, key=len):
+            if path in self.folder_nodes:
+                self.expand_branch(self.folder_nodes[path])
+        if selected in self.folder_nodes:
+            self.select_tree_row(self.folder_nodes[selected])
+        self.scroll_tree(scroll)
 
     def tab_folder(self, d):
         if d.repo and self.folder_visible and d.repo is not self.repo_tree:
@@ -5641,8 +6049,30 @@ class ReadingWindow:
             self.set_editing(True)
         return d
 
+    def step_change(self, d):
+        if self.doc:
+            self.doc.js("mdChangeStep(%d)" % d)
+
+    def hide_changes(self):
+        if self.doc:
+            self.doc.hide_changes()
+
+    def refresh_changes(self):
+        """The "mark what changed" preference was switched."""
+        on = self.settings["mark_changes"]
+        if not on:   # forget what was read, too
+            shutil.rmtree(os.path.join(cache_home(), "seen"), ignore_errors=True)
+        for d in self.docs:
+            d.changes = d.seen_keys = None
+            if on and d.path and not d.load_failed:
+                d.changes = track_changes(None, d.current_text())
+                d.mark_seen()
+            d.js("mdChanges([])")
+
     def save_session(self):
         self.github_generation += 1
+        for d in self.docs:
+            d.mark_seen()
         self.save_folder_width()
         h = self.history_store
         h.tabs = []
@@ -5821,6 +6251,8 @@ def run(argv, server=None):
             ucm.connect("script-message-received::find", self.on_find_msg)
             ucm.register_script_message_handler("printReady")
             ucm.connect("script-message-received::printReady", self.on_print_ready)
+            ucm.register_script_message_handler("changes")
+            ucm.connect("script-message-received::changes", lambda *_: self.hide_changes())
             ucm.register_script_message_handler("lib")
             ucm.connect("script-message-received::lib", self.on_lib)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
@@ -6060,6 +6492,7 @@ def run(argv, server=None):
                 self.win.mark_file()
             self.shown = path
             self.large = len(text) > LARGE_CHARS
+            self.open_changes(text)
             self.loading = True
             self.buffer.set_text("")
             self.loading = False
@@ -6096,6 +6529,7 @@ def run(argv, server=None):
             """The file on screen changed on disk (or Ctrl+R): update the editor as one undoable
             step, so Ctrl+Z brings the previous text back, and the preview in place."""
             large = len(text) > LARGE_CHARS
+            self.reload_changes(text)
             if self.ready:
                 self.replace_text(text)
                 self.hist.mark_clean()
@@ -6123,6 +6557,7 @@ def run(argv, server=None):
         def stash(self):
             """Keep this file's undo history while a link takes the tab elsewhere or the tab is
             closed: opening the file again in this window brings it back (see load)."""
+            self.mark_seen()
             saved = self.win.saved
             if self.path and self.ready and not self.large and (self.hist.undo or self.hist.redo):
                 saved.pop(self.path, None)
@@ -6248,7 +6683,9 @@ def run(argv, server=None):
             if what == "md":
                 newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
                 anchor = urllib.parse.unquote(uri.partition("#")[2])
-                if newtab:   # middle-click or Ctrl+click
+                if uri.partition("#")[0].endswith("?wiki"):
+                    GLib.idle_add(lambda: self.follow_note(path, anchor, newtab) and False)
+                elif newtab:   # middle-click or Ctrl+click
                     self.win.open_path(path, anchor)
                 else:
                     self.navigate(path, anchor)
@@ -6438,6 +6875,8 @@ def run(argv, server=None):
                 ag.connect(k, mod, 0, lambda *a, redo=redo: self.history(redo))
             self.actions = {"menu": self.open_menu, "new": self.new_blank, "open": self.open_dialog,
                             "export": self.export_dialog, "bookmark": self.toggle_bookmark,
+                            "next_change": lambda: self.step_change(1), "prev_change": lambda: self.step_change(-1),
+                            "hide_changes": self.hide_changes,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
@@ -6553,6 +6992,8 @@ def run(argv, server=None):
                 self.refresh_outline()
             elif key == "show_front":
                 self.refresh_front()
+            elif key == "mark_changes":
+                self.refresh_changes()
             elif key == "preview_width":
                 for d in self.docs:
                     d.view.run_javascript(width_js(value), None, None, None)
@@ -6659,6 +7100,8 @@ def run(argv, server=None):
                              "Show the editor next to the preview whenever a file is opened"))
             line(None, check("Sync scrolling between editor and preview", "scroll_sync"))
             line(None, check("Show front matter", "show_front"))
+            line(None, check("Mark what changed since I last read a file", "mark_changes",
+                             "Keeps a short code for each line of the files you open, not their text"))
             line(None, check("Restore tabs on startup without files", "restore_tabs"))
 
             section("Updates")
@@ -7144,6 +7587,17 @@ def run(argv, server=None):
                     tree.expand_row(index, False)
             elif path:
                 self.open_tree_file(path)
+
+        def tree_state(self):
+            tree, model = self.folder_tree, self.folder_tree.get_model()
+            opened = [p for p, node in self.folder_nodes.items()
+                      if model[node][2] and tree.row_expanded(model.get_path(node))]
+            node = tree.get_selection().get_selected()[1]
+            return opened, model[node][1] if node else None, tree.get_vadjustment().get_value()
+
+        def scroll_tree(self, value):
+            # The rows get their heights in the next layout; until then the position would be cut off.
+            GLib.timeout_add(50, lambda: self.folder_tree.get_vadjustment().set_value(value) and False)
 
         def expand_branch(self, node):
             tree = self.folder_tree
@@ -8048,6 +8502,7 @@ def run(argv, server=None):
             self.check_update()
             for d in list(self.docs):
                 d.check_disk()
+            self.watch_folder()
             return True
 
         def on_drop(self, widget, context, x, y, data, info, time):
@@ -8161,7 +8616,7 @@ def run_qt(argv, single=False):
     # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady')}};"
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady'), changes: h('changes')}};"
               " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
               " document.addEventListener('click', function(e){"
               "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
@@ -8720,6 +9175,7 @@ def run_qt(argv, single=False):
                 self.win.mark_file()
             self.shown = path
             self.large = len(text) > LARGE_CHARS
+            self.open_changes(text)
             saved = self.win.saved.pop(path, None)
             if self.large:   # keep the text aside; the editor only gets it if Edit is switched on
                 if saved:
@@ -8747,6 +9203,7 @@ def run_qt(argv, single=False):
             """The file on screen changed on disk (or Ctrl+R): update the editor as one undoable
             step, so Ctrl+Z brings the previous text back, and the preview in place."""
             large = len(text) > LARGE_CHARS
+            self.reload_changes(text)
             if self.ready:
                 self.replace_text(text)
                 self.editor.document().setModified(False)
@@ -8772,6 +9229,7 @@ def run_qt(argv, single=False):
         def stash(self):
             """Keep this file's undo history while a link takes the tab elsewhere or the tab is
             closed: opening the file again in this window brings it back (see load)."""
+            self.mark_seen()
             doc, saved = self.editor.document(), self.win.saved
             if self.path and self.ready and not self.large and (doc.isUndoAvailable() or doc.isRedoAvailable()):
                 old = saved.pop(self.path, None)
@@ -8886,7 +9344,9 @@ def run_qt(argv, single=False):
             path = url.toLocalFile() if url.isLocalFile() else ""
             what = link_action(url.scheme(), path, url.host())
             if what == "md":
-                if newtab or not self.path:
+                if url.query() == "wiki":
+                    QTimer.singleShot(0, lambda: self.follow_note(path, url.fragment(), newtab))
+                elif newtab or not self.path:
                     QTimer.singleShot(0, lambda: self.win.open_path(path, url.fragment()))
                 else:
                     QTimer.singleShot(0, lambda: self.navigate(path, url.fragment()))
@@ -8928,6 +9388,8 @@ def run_qt(argv, single=False):
                     pass
             elif name == "scroll":
                 self.on_preview_scroll(data)
+            elif name == "changes":
+                self.hide_changes()
             elif name == "printReady":
                 QTimer.singleShot(0, lambda: self.win.print_ready(self, data))
             elif name == "lib":   # the page has math and asks for KaTeX (see mdNeed)
@@ -9096,6 +9558,8 @@ def run_qt(argv, single=False):
 
             self.actions = {"menu": self.open_menu, "new": self.new_blank, "open": self.open_dialog,
                             "export": self.export_dialog, "bookmark": self.toggle_bookmark,
+                            "next_change": lambda: self.step_change(1), "prev_change": lambda: self.step_change(-1),
+                            "hide_changes": self.hide_changes,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
@@ -9387,6 +9851,15 @@ def run_qt(argv, single=False):
             if item.path and not item.directory:
                 self.open_tree_file(item.path)
 
+        def tree_state(self):
+            item = self.folder_tree.currentItem()
+            opened = [p for p, node in self.folder_nodes.items() if node.isExpanded()]
+            return opened, item.path if item else None, self.folder_tree.verticalScrollBar().value()
+
+        def scroll_tree(self, value):
+            self.folder_tree.doItemsLayout()
+            self.folder_tree.verticalScrollBar().setValue(value)
+
         def expand_branch(self, node):
             node.setExpanded(True)
 
@@ -9649,6 +10122,8 @@ def run_qt(argv, single=False):
                 self.refresh_outline()
             elif key == "show_front":
                 self.refresh_front()
+            elif key == "mark_changes":
+                self.refresh_changes()
             elif key == "preview_width":
                 for d in self.docs:
                     d.js(width_js(value))
@@ -9745,6 +10220,8 @@ def run_qt(argv, single=False):
                               "Show the editor next to the preview whenever a file is opened"))
             form.addRow(check("Sync scrolling between editor and preview", "scroll_sync"))
             form.addRow(check("Show front matter", "show_front"))
+            form.addRow(check("Mark what changed since I last read a file", "mark_changes",
+                              "Keeps a short code for each line of the files you open, not their text"))
             form.addRow(check("Restore tabs on startup without files", "restore_tabs"))
 
             form = section("Updates")
@@ -10579,6 +11056,7 @@ def run_qt(argv, single=False):
             self.save_folder_width()
             for d in list(self.docs):
                 d.check_disk()
+            self.watch_folder()
 
         def dragEnterEvent(self, event):
             if event.mimeData().hasUrls() and event.possibleActions() & Qt.DropAction.CopyAction:

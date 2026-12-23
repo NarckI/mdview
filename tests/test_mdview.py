@@ -6,6 +6,7 @@ import io
 import os
 import posixpath
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -154,7 +155,7 @@ class DocFiles(unittest.TestCase):
 
     def save_as_doc(self):
         doc = M.ReadingDoc()
-        doc.win = mock.Mock(docs=[doc], folder_visible=False)
+        doc.win = mock.Mock(docs=[doc], folder_visible=False, settings={"mark_changes": False})
         doc.path = str(self.path)
         doc.win.ask_save_name.return_value = str(self.path.with_name("copy.md"))
         doc.ready = doc.dirty = True
@@ -194,7 +195,7 @@ class DocFiles(unittest.TestCase):
         w.schedule_history = w.highlight_section = mock.Mock()
         doc.win = w
         w.doc, w.docs = doc, [doc]
-        w.settings = {"restore_tabs": True}
+        w.settings = {"restore_tabs": True, "mark_changes": False}
         w.ordered_docs = lambda: w.docs
         history = w.history_store = M.ReadingHistory(self.path.with_name("reading.json"))
         history.remember(old, 10, 0.5)
@@ -776,6 +777,29 @@ class FolderScan(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertFalse(M.scan_folder(self.root, limit=3)[1])
 
+    def test_stamps_of_every_folder_looked_into(self):
+        self.files("a.md", "empty/deep/no.pdf", ".git/c.md")
+        for folder in (self.root, self.root / "empty", self.root / "empty/deep"):
+            os.utime(folder, (1000, 1000))
+        stamps = {}
+        M.scan_folder(str(self.root), stamps=stamps)
+        self.assertEqual({os.path.relpath(p, self.root) for p in stamps}, {".", "empty", os.path.join("empty", "deep")})
+        self.assertEqual(stamps[str(self.root)], M.folder_stamp(str(self.root)))
+        self.assertIsNone(M.folder_stamp(str(self.root / "gone")))
+        os.utime(self.root)   # changed just now: the next change might get the same time, so never trust this one
+        M.scan_folder(str(self.root), stamps=stamps)
+        self.assertNotEqual(stamps[str(self.root)], M.folder_stamp(str(self.root)))
+
+    def test_find_note(self):
+        self.files("a/Plan.md", "a/b/plan.md", "a/b/Other.md", "x/b/Other.md", ".git/hidden.md", "node_modules/pkg.md")
+        root = str(self.root)
+        self.assertEqual(M.find_note("PLAN.md", root), str(self.root / "a/Plan.md"))   # the nearest one
+        self.assertEqual(M.find_note("../x/b/other.md", root), str(self.root / "x/b/Other.md"))
+        self.assertEqual(M.find_note("b/Other.md", root), str(self.root / "a/b/Other.md"))
+        for missing in ("hidden.md", "pkg.md", "nope.md", "", ".."):
+            self.assertIsNone(M.find_note(missing, root), missing)
+        self.assertIsNone(M.find_note("Other.md", root, limit=2))
+
     def test_symlink_loop(self):
         self.files("sub/no.png", "ok.md")
         try:
@@ -784,6 +808,87 @@ class FolderScan(unittest.TestCase):
         except OSError as exc:
             self.skipTest(str(exc))
         self.assertEqual(M.scan_folder(self.root), ([("ok.md", False)], False))
+
+
+class WikiLinks(unittest.TestCase):
+    def links(self, text):
+        return re.findall(r'<a href="([^"]*)">(.*?)</a>', M.render_body(text))
+
+    def test_links_to_other_files(self):
+        self.assertEqual(self.links("[[Note]], [[a/My Note#Some Heading|see it]]: [[b.md#x]] [[pic.png]]"), [
+            ("Note.md?wiki", "Note"), ("a/My%20Note.md?wiki#some-heading", "see it"),
+            ("b.md?wiki#x", "b.md &gt; x"), ("pic.png", "pic.png")])
+        self.assertEqual(self.links("| a |\n|---|\n| [[N\\|label]] |"), [("N.md?wiki", "label")])
+        self.assertEqual(self.links("[[#Here|x]]"), [("#here", "x")])
+        self.assertEqual(self.links("[[/top/N]] [[javascript:alert(1)]]"),
+                         [("top/N.md?wiki", "/top/N"), ("javascript%3Aalert%281%29.md?wiki", "javascript:alert(1)")])
+
+    def test_things_that_are_not_links(self):
+        for text in ("`[[Note]]`", "```\n[[bin]]\n```", "if [[ -f x ]]; then", "[[1]]", "x[[i]]", "![[pic.png]]",
+                     "\\[[Note]]", "[[]]", "[[a\nb]]"):
+            self.assertEqual(self.links(text), [], text)
+        self.assertEqual(self.links("[[1]](https://x.y)"), [("https://x.y", "[1]")])
+        self.assertEqual(self.links("see [[ref]]\n\n[ref]: https://x.y"), [])   # not Ref.md: the name is taken
+
+    def test_exports_have_plain_links(self):
+        self.assertIn('<a href="N.md#part">', M.export_html("[[N#Part]] and `?wiki`"))
+        self.assertIn('<a href="N.md">', M.export_html("[[N]]"))
+
+    def test_scroll_sync_key(self):
+        self.assertEqual(M.block_key("See [[folder/Note#Part|the note]] now"), "see the note")
+
+
+class ChangeMarks(unittest.TestCase):
+    OLD = "# T\n\none\n\ntwo\n\nthree\n"
+
+    def ranges(self, new, old=OLD, **kw):
+        return M.change_ranges(M.track_changes(M.track_changes(None, old), new, **kw))
+
+    def test_ranges(self):
+        self.assertEqual(M.change_ranges(M.track_changes(None, self.OLD)), [])   # first time: nothing to compare with
+        self.assertEqual(self.ranges(self.OLD), [])
+        self.assertEqual(self.ranges("# T\n\none\n\nTWO\n\nthree\n"), [[4, 5]])
+        self.assertEqual(self.ranges("# T\n\none\n\nnew\n\nnew too\n\ntwo\n\nthree\n"), [[4, 7]])   # one change
+        self.assertEqual(self.ranges("# T\n\none\n\nthree\n"), [[4, 4]])
+        self.assertEqual(self.ranges("# T\n\none\n\ntwo\n"), [[-1, -1]])
+        self.assertEqual(self.ranges(""), [])
+
+    def test_white_space_is_no_change(self):
+        self.assertEqual(self.ranges("# T\n\n\none  \n\ntwo\n\nthree"), [])
+
+    def test_marks_follow_edits(self):
+        first = M.track_changes(M.track_changes(None, self.OLD), "# T\n\none\n\nTWO\n\n")
+        self.assertEqual(M.change_ranges(first), [[4, 5]])
+        own = M.track_changes(first, "mine\n\n# T\n\none\n\nTWO\n", False)
+        self.assertEqual(M.change_ranges(own), [[6, 7]])
+        again = M.track_changes(own, "mine\n\n# T\n\nONE\n\nx\n\nTWO\n")
+        self.assertEqual(M.change_ranges(again), [[4, 9]])
+
+    def test_removed_at_the_end_stays_marked(self):
+        cut = M.track_changes(M.track_changes(None, self.OLD), "# T\n\none\n\ntwo\n")
+        self.assertEqual(M.change_ranges(M.track_changes(cut, "x\n\n# T\n\none\n\ntwo\n", False)), [[-1, -1]])
+
+    def test_long_texts_take_bounded_time(self):
+        old = "\n".join("w%d" % (i * i % 97) for i in range(60000))
+        new = "\n".join("w%d" % (i * 7 % 97) for i in range(60000))
+        began = time.monotonic()
+        self.ranges(new, old)
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_store_keeps_hashes_only_and_drops_old_files(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(M, "cache_home", return_value=tmp), \
+                mock.patch.object(M, "SEEN_FILES", 2):
+            self.assertIsNone(M.load_seen("/x/a.md"))
+            for i, name in enumerate(("/x/a.md", "/x/b.md", "/x/c.md")):
+                M.save_seen(name, M.track_changes(None, "secret words\n\n" + name))
+                os.utime(M.seen_file(name), (i + 1, i + 1)) if i < 2 else None
+            self.assertIsNone(M.load_seen("/x/a.md"))
+            stored = Path(M.seen_file("/x/c.md")).read_text()
+            self.assertNotIn("secret", stored)
+            again = M.track_changes(M.load_seen("/x/c.md"), "secret words\n\nnew\n\n/x/c.md")
+            self.assertEqual(M.change_ranges(again), [[2, 3]])
+            Path(M.seen_file("/x/c.md")).write_bytes(b"\xff\xfe")
+            self.assertIsNone(M.load_seen("/x/c.md"))
 
 
 class Settings(unittest.TestCase):

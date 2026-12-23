@@ -715,6 +715,18 @@ with open(bad, "rb") as f:
 d.load(bad)
 check(not d.load_failed and d.mtime, "successful reload enables saving again")
 
+def new_reading_test(w):
+    from reading_change_checks import change_checks, wiki_checks, folder_watch_checks
+
+    def insert_top(d, text):
+        cursor = QTextCursor(d.editor.document())
+        cursor.insertText(text)
+
+    change_checks(w, M, D, check, until, js, insert_top)
+    wiki_checks(w, D, check, until, js)
+    folder_watch_checks(w, D, check)
+
+
 def folder_test(w):
     root = os.path.join(D, "sidebar")
     sub = os.path.join(root, "Notes")
@@ -818,6 +830,7 @@ cancel = patch.object(QPrintDialog, "exec", return_value=0)
 print_checks(w, D, check, until, js, cancel)
 reading_test(w)
 folder_test(w)
+new_reading_test(w)
 from github_checks import github_checks
 github_checks(M, w, D, check, until, js)
 

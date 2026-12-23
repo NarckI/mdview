@@ -622,6 +622,13 @@ def mermaid_test(w):
     w.set_theme(old)
     d.dirty = False
 
+def new_reading_test(w):
+    from reading_change_checks import change_checks, wiki_checks, folder_watch_checks
+    change_checks(w, M, D, check, until, js, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text))
+    wiki_checks(w, D, check, until, js)
+    folder_watch_checks(w, D, check)
+
+
 def folder_test(w):
     root = os.path.join(D, "sidebar")
     sub = os.path.join(root, "Notes")
@@ -817,7 +824,7 @@ def keyboard_checks(w):
     check(w.get_focus() == w.folder_tree and name(w.folder_tree), "folder shortcut focuses tree")
     w.select_tree_row(w.folder_nodes[target])
     press(w.folder_tree, Gdk.KEY_Return)
-    check(until(lambda: w.doc is other, 1), "Enter selects existing folder file")
+    check(until(lambda: w.doc is other), "Enter selects existing folder file")
     w.select(previous)
     w.close_doc(other)
     w.folder_btn.clicked()
@@ -834,7 +841,7 @@ def keyboard_checks(w):
 
     def menu(label):
         press(w, Gdk.KEY_F10)
-        for _ in w.menu.get_children():
+        for _ in range(2 * len(w.menu.get_children())):   # a key can get lost on a busy machine
             active = w.menu.get_selected_item()
             if active and name(active).startswith(label):
                 break
@@ -892,43 +899,65 @@ def keyboard_checks(w):
     w.close_doc(d)
 
 
+def release_test(w):
+    # a newer GitHub release shows the update button (when the repo itself has no newer code)
+    w.repo_update = False
+    w.on_release({"version": "99.0.0", "notes": "", "page": "https://example.invalid", "download": None})
+    check(w.update_btn.get_visible() and w.update_btn.get_label() == "⬆ Update to 99.0.0", "GitHub release shows the update button")
+    w.release = None
+    w.on_release({"version": M.VERSION, "notes": "", "page": "", "download": None})
+    w.sync_update_btn()
+    check(not w.update_btn.get_visible(), "same version: no update button")
+
+
+def print_test(w):
+    from print_checks import print_checks
+    from unittest.mock import patch
+    from gi.repository import WebKit2
+    cancel = patch.object(WebKit2.PrintOperation, "run_dialog", return_value=WebKit2.PrintOperationResponse.CANCEL)
+    print_checks(w, D, check, until, js, cancel)
+
+
+def github_test(w):
+    from github_checks import github_checks
+    github_checks(M, w, D, check, until, js)
+
+
+# (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
+# parts at the same time, each in its own process. keyboard_checks needs the focus and
+# doc_files_test opens real windows that would take it, so those two stay in one part.
+SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test),
+            (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
+            (3, new_reading_test), (2, github_test)]
+PART = os.environ.get("MDVIEW_GTK_PART")
+
+
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
-    if OFFSCREEN:
+    sections = [test for part, test in SECTIONS if PART in (None, str(part))]
+    if OFFSCREEN and keyboard_checks in sections:   # the only section that needs the window on the screen
         w.set_opacity(0)
         _show(w)
-    keyboard_checks(w)
-    if OFFSCREEN:
-        w.hide()
-        child = w.get_child(); w.remove(child)
-        off = Gtk.OffscreenWindow(); off.set_default_size(1100, 800); off.add(child); off.show_all()
-        w.get_allocated_width = lambda: 1100
-        pump(0.5)
+    if not sections:
+        fails.append("no part " + PART)
+
+    def run(test):
+        began = time.monotonic()
+        test(w)
+        print("TIME %5.1f s %s" % (time.monotonic() - began, test.__name__))
+
     try:
-        main_test(w)
-        # a newer GitHub release shows the update button (when the repo itself has no newer code)
-        w.repo_update = False
-        w.on_release({"version": "99.0.0", "notes": "", "page": "https://example.invalid", "download": None})
-        check(w.update_btn.get_visible() and w.update_btn.get_label() == "⬆ Update to 99.0.0", "GitHub release shows the update button")
-        w.release = None
-        w.on_release({"version": M.VERSION, "notes": "", "page": "", "download": None})
-        w.sync_update_btn()
-        check(not w.update_btn.get_visible(), "same version: no update button")
-        prefs_test(w)
-        update_test(w)
-        safety_test(w)
-        math_test(w)
-        mermaid_test(w)
-        doc_files_test(w)
-        from print_checks import print_checks
-        from unittest.mock import patch
-        from gi.repository import WebKit2
-        cancel = patch.object(WebKit2.PrintOperation, "run_dialog", return_value=WebKit2.PrintOperationResponse.CANCEL)
-        print_checks(w, D, check, until, js, cancel)
-        reading_test(w)
-        folder_test(w)
-        from github_checks import github_checks
-        github_checks(M, w, D, check, until, js)
+        if keyboard_checks in sections:
+            run(keyboard_checks)
+            sections.remove(keyboard_checks)
+        if OFFSCREEN:
+            w.hide()
+            child = w.get_child(); w.remove(child)
+            off = Gtk.OffscreenWindow(); off.set_default_size(1100, 800); off.add(child); off.show_all()
+            w.get_allocated_width = lambda: 1100
+            pump(0.5)
+        for test in sections:
+            run(test)
     except Exception:
         import traceback; traceback.print_exc(); fails.append("exception")
     print("\n%d failure(s)" % len(fails))

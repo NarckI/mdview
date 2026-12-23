@@ -26,7 +26,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   Expand folders with the arrow keys. Click a file or press Enter to open it or select its existing tab.
   The tree highlights the active file. **Folders** (`Ctrl+B`) hides the sidebar or reopens the last folder.
   Drag the divider to resize it. The width and last folder are saved, and **Recent** lists up to ten folders.
-- Filter by file or folder name, or choose **Refresh** to pick up changes on disk. The tree shows
+- The tree follows the disk: files another program adds or removes show up within a few seconds.
+  Filter by file or folder name, or choose **Refresh** to look again at once. The tree shows
   `.md`, `.markdown` and `.txt` files and their folders, skipping dotfiles, hidden dot folders,
   symbolic links and `node_modules`. Each expansion checks at most 5,000 entries including searches
   inside subfolders. A note appears when the list may be incomplete.
@@ -40,7 +41,15 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   Unsupported formulas and Mermaid diagrams stay as source code.
 - Choose **Export HTML…** from the desktop ☰ menu to save the current document with its theme and no app JavaScript.
   Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
-- Obsidian-style `[[#Heading|label]]` links are converted to normal anchors
+- **See what changed.** When another program (an AI agent, a sync tool) rewrites an open file, mdview reloads it and
+  marks the new text in green and places where text was removed in red. Changes made while the file was closed are
+  marked when you open it again. `F8` / `Shift+F8` or the arrows in the corner go from change to change, `Ctrl+F8` or ✕
+  hides the marks. Your own edits aren't marked, and prints and exports leave the marks out. For this mdview keeps a
+  short code (a hash) per line of the last 500 files, never their text. Turn it off in Preferences.
+- A file with unsaved edits is never replaced silently: if another program changed it meanwhile, mdview asks before
+  saving over the newer version (desktop and Android).
+- Obsidian-style links: `[[Note]]`, `[[folder/Note#Heading]]` and `[[Note|label]]` open the note, also when it is in
+  another folder of the vault, repository or open folder (desktop). `[[#Heading|label]]` jumps within the file
 - GitHub extras: task lists, `~~strikethrough~~`, bare `https://` links, footnotes (`[^1]`), and YAML front
   matter shown as a small table. Footnotes share one numbered list even in large files.
 - Turn off **Show front matter** in Preferences or Android settings to hide the table in preview,
@@ -206,11 +215,15 @@ running `python3 src/mdview` from the clone is watched automatically.
 ## Tests
 
 ```bash
+python3 tests/run_all.py               # everything below plus the Android tests, side by side (about a minute)
 python3 -m unittest discover tests     # scanning, chunking, colouring, regex translation, undo
 python3 tests/gui_test.py              # drives the real window off screen (needs an X11 display)
 QT_QPA_PLATFORM=offscreen python3 tests/qt_gui_test.py   # the same for the Qt (Windows/macOS) version
 python3 src/mdview --qt --smoke-test   # renders a sample page in the Qt window, exit code 0 = OK
 ```
+
+`run_all.py` counts a suite that can't run as a failure. Name suites to run only those (`run_all.py unit gtk`), and set
+`MDVIEW_QT_PYTHON` to a Python that has PySide6.
 
 ## Android
 
@@ -310,6 +323,8 @@ it is an F key, so it can't get in the way of typing.
 | `F3` / `Shift+F3` | Next / previous match |
 | `F10` | Open the ☰ menu (arrow keys to navigate, Esc to close) |
 | `Ctrl+Shift+D` | Toggle bookmark |
+| `F8` / `Shift+F8` | Next / previous change since you last read the file |
+| `Ctrl+F8` | Hide change marks |
 | `Ctrl+D` | Cycle theme (Auto, Light, Dark) |
 | `Ctrl+=` (or `Ctrl++`) / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
 | `Ctrl+0` | Reset zoom to 100% |
@@ -325,7 +340,8 @@ types and locations in `~/.cache/mdview/errors.log` (up to 256 KiB). **☰ → C
 versions, config and cache paths, and the last 50 log lines to the clipboard. Review paths before sharing.
 
 Rendered parts of large files are cached in `~/.cache/mdview/chunks` (on Windows `%LOCALAPPDATA%\mdview\cache`,
-on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. It is safe to delete.
+on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. `seen`, next to it, holds the line codes for
+**See what changed**. Both are safe to delete.
 
 ## Known limitations
 
