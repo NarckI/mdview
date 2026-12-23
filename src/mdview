@@ -2691,10 +2691,11 @@ def write_doc(path, text, fmt):
     write_atomic(path, data)
 
 
-def write_atomic(path, data):
+def write_atomic(path, data, mode=None):
+    """mode: permissions of the file; by default the ones it has, or the usual ones for a new file."""
     path = os.path.realpath(path)   # replace the target, preserving the link
     try:
-        mode = os.stat(path).st_mode
+        mode = mode or os.stat(path).st_mode
     except FileNotFoundError:
         mask = os.umask(0)
         os.umask(mask)
@@ -3645,6 +3646,472 @@ def save_seen(path, changes):
                 os.remove(old)
     except OSError:
         pass
+
+
+# ---------- comments on passages ----------
+# Written in the preview, kept in comments.json and copied as one prompt for the AI agent that wrote the file.
+MAX_COMMENTS = 200       # per file; a new one is refused, never an old one dropped
+NOTE_CHARS = 10000
+QUOTE_CHARS = 20000
+SOURCE_CHARS = 20000     # Markdown source kept to find a passage again
+QUOTE_SHOWN = 600        # longer quotes are shortened in the prompt
+AROUND = 3               # non-blank lines remembered on each side of a passage
+CLOSE = 0.45             # how similar an edited passage must be between the lines that were around it...
+CLOSE_ALONE = 0.6        # ...and when nothing but its own words points to it
+SEARCH_CHARS = 200000    # in longer texts a passage is only searched by its words at the moment it gets lost
+LINE_BREAK_RE = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
+CONTROL_RE = re.compile("[\0-\x08\x0e-\x1f\x7f-\x9f]")
+PASSAGE_WORD_RE = re.compile(r"\w+")
+
+
+class Comment(NamedTuple):
+    id: int
+    line: int             # source lines, 0-based; `end` is the line after the last
+    end: int
+    quote: str            # the passage as rendered
+    note: str
+    source: str           # the passage as Markdown when the comment was made (the start of it if it is very long)
+    stale: bool = False   # the passage isn't in the text any more; line and end are its last place
+    more: int = 0         # lines of the passage after the ones in `source`
+    before: tuple = ()    # the start of the lines around it, nearest first: tells equal passages apart and shows
+    after: tuple = ()     # where to look once the passage itself was edited
+    now: str = ""         # the passage in the current text, if it was edited since
+
+
+def clean_passage(text):
+    """Text from the page or a file without control characters: pasted into a terminal, an escape sequence could end
+    the paste and run the rest."""
+    text = CONTROL_RE.sub("", LINE_BREAK_RE.sub("\n", text))
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")   # no lone surrogates
+
+
+def line_number(value):
+    return type(value) is int and 0 <= value < 2**31
+
+
+def comment_message(data):
+    """The checked message ({"op": ...} with only the fields of that op) for the JSON the page sent, or None."""
+    def passage(raw, draft=False):
+        if (not isinstance(raw, dict) or not line_number(raw.get("line")) or not line_number(raw.get("end"))
+                or raw["end"] < raw["line"] or not isinstance(raw.get("quote"), str)):
+            return None
+        note = text_of(raw, draft)
+        if note is None or draft and not line_number(raw.get("id")):
+            return None
+        return dict({"id": raw["id"]} if draft else {}, line=raw["line"], end=raw["end"],
+                    quote=clean_passage(raw["quote"][:QUOTE_CHARS]), note=note)
+
+    def text_of(raw, draft=False):
+        note = raw.get("note")
+        if not isinstance(note, str):
+            return None
+        note = clean_passage(note)
+        if draft:   # still being typed: nothing is stripped and it may be empty
+            return note[:NOTE_CHARS]
+        return note.strip()[:NOTE_CHARS].rstrip() or None
+
+    try:
+        msg = json.loads(data) if isinstance(data, str) else None
+    except (ValueError, RecursionError):
+        return None
+    op = msg.get("op") if isinstance(msg, dict) else None
+    if op in ("copy", "clear"):
+        return {"op": op}
+    if op == "draft" and "draft" in msg:
+        draft = msg["draft"] and passage(msg["draft"], True)
+        return {"op": op, "draft": draft} if draft or msg["draft"] is None else None
+    if op == "add":
+        found = passage(msg)
+        return found and dict(found, op=op)
+    if op in ("edit", "delete") and line_number(msg.get("id")) and msg["id"]:
+        if op == "delete":
+            return {"op": op, "id": msg["id"]}
+        note = text_of(msg)
+        return note and {"op": op, "id": msg["id"], "note": note}
+    return None
+
+
+def line_key(line):
+    return line[:200].rstrip()
+
+
+def lines_around(lines, a, b, count=AROUND):
+    """The non-blank lines before a and from b on, nearest first."""
+    def collect(near):
+        return tuple([key for key in map(line_key, near) if key][:count])
+    return collect(reversed(lines[max(a - 30, 0):a])), collect(lines[b:b + 30])
+
+
+def still_around(c, lines, a, b):
+    """How many of the lines that were around the passage are around a..b."""
+    before, after = lines_around(lines, a, b, AROUND + 1)
+    return sum(key in before for key in c.before) + sum(key in after for key in c.after)
+
+
+def make_comment(comments, msg, text):
+    """A comment for a checked "add" message, or None if the file has MAX_COMMENTS already."""
+    if len(comments) >= MAX_COMMENTS:
+        return None
+    lines = text.split("\n")
+    a = min(msg["line"], len(lines) - 1)
+    b = min(max(msg["end"], a + 1), len(lines))
+    while b - a > 1 and not lines[b - 1].strip():
+        b -= 1
+    while b - a > 1 and not lines[a].strip():
+        a += 1
+    if not lines[a].strip():   # nothing but blank lines: the block above
+        a = next((n for n in range(a, -1, -1) if lines[n].strip()), a)
+        b = a + 1
+    kept, size = a, 0
+    while kept < b and (kept == a or size + len(lines[kept]) < SOURCE_CHARS):
+        size += len(lines[kept]) + 1
+        kept += 1
+    return Comment(max((c.id for c in comments), default=0) + 1, a, b, msg["quote"], msg["note"],
+                   "\n".join(lines[a:kept]), False, b - kept, *lines_around(lines, a, b))
+
+
+def similarity(a, b):
+    """0 to 1 for two lists of words: the most of what they share at both ends (typing), as words (rewriting) and,
+    for short ones, as pairs of letters."""
+    if not a or not b:
+        return 0
+    left, right = " ".join(a), " ".join(b)
+    start = common_prefix_len(left, right)
+    ends = start + common_prefix_len(left[start:][::-1], right[start:][::-1])
+
+    def shared(x, y):
+        return 2 * sum((collections.Counter(x) & collections.Counter(y)).values()) / max(len(x) + len(y), 1)
+
+    best = max(2 * ends / (len(left) + len(right)), shared(a, b))
+    if min(len(a), len(b)) < 8 and len(left) + len(right) < 2000:
+        best = max(best, shared(list(zip(left, left[1:])), list(zip(right, right[1:]))))
+    return best
+
+
+class PassageFinder:
+    """Finds passages that aren't at their old line any more in a new version of the text."""
+    def __init__(self, lines, comments):
+        self.lines = lines
+        self.cached = {}
+        self.where = {}   # {line: its positions} for the lines that matter
+        for c in comments:
+            self.where.update((key, []) for key in (*self.keys(c.source), *self.keys(c.now), *c.before, *c.after))
+        for n, line in enumerate(lines):
+            at = self.where.get(line[:200].rstrip())   # line_key, inline: this loop runs while the user types
+            if at is not None:
+                at.append(n)
+
+    @staticmethod
+    def keys(source):
+        return [key for key in map(line_key, source.split("\n")[:AROUND * 100]) if key]
+
+    @staticmethod
+    def nearest(positions, line, count):
+        at = bisect.bisect_left(positions, line)
+        return positions[max(at - count // 2, 0):at + count // 2]
+
+    def words(self, n):
+        if n not in self.cached:
+            self.cached[n] = PASSAGE_WORD_RE.findall(self.lines[n][:SOURCE_CHARS].casefold())
+        return self.cached[n]
+
+    def exact(self, c, spot, text):
+        """Starts of the lines of `text`, the nearest ones only if there are many, and whether that is all of them."""
+        source = [line.rstrip() for line in text.split("\n")]
+        places = [(self.where[line_key(line)], k) for k, line in enumerate(source[:AROUND * 100]) if line]
+        if not places:
+            return [], True
+        positions, k = min(places, key=lambda place: len(place[0]))   # the line that says most
+        near = self.nearest(positions, c.line + k, 50)
+        if spot:
+            near = {*near, *positions[bisect.bisect_left(positions, spot[0] + k):][:50]}
+        return [n - k for n in near if n >= k and same_lines(self.lines, n - k, source)], len(positions) <= len(near)
+
+    def spot(self, c):
+        """(first line, end, whether none of the lines around it is missing) of the lines between the ones that were
+        before and after the passage, or None."""
+        limit = 3 * (c.source.count("\n") + 1 + c.more) + 60
+        starts = [(i, p) for i, key in enumerate(c.before) for p in self.nearest(self.where[key], c.line, 6)]
+        best = None
+        for i, p in starts if c.before else [(0, -1)]:
+            for j, key in enumerate(c.after or [None]):
+                if key is None:
+                    q = len(self.lines)
+                else:
+                    at = bisect.bisect_right(self.where[key], p)
+                    q = self.where[key][at] if at < len(self.where[key]) else None
+                if q is not None and q - p <= limit:
+                    rank = i + j, abs(p + 1 - c.line), p + 1, q
+                    best = min(best or rank, rank)
+        return best and (*best[2:], not best[0])
+
+    def close(self, c, a, b, least):
+        """(similarity, first line, end) of the lines in a..b most like the passage, or None."""
+        source = c.source.split("\n")
+        known = PASSAGE_WORD_RE.findall(c.source[:SOURCE_CHARS].casefold())
+        filled = [n for n in range(a, b) if self.lines[n].strip()]
+        if not known or not filled:
+            return None
+        ranges = [(filled[0], filled[-1] + 1)]
+        if not c.more:
+            if len(filled) <= 40 and len(self.keys(c.source)) == 1:
+                ranges += [(n, n + 1) for n in filled]
+            have, total, start, top = set(known), 0, filled[0], 0
+            for n in filled:   # the stretch with the most known and the fewest other words
+                if total <= 0:
+                    total, start = 0, n
+                total += sum(1 if word in have else -1 for word in self.words(n))
+                if total > top:
+                    top, stretch = total, (start, n + 1)
+            if top:
+                ranges.append(stretch)
+        others = {*c.before, *c.after} - set(self.keys(c.source))
+        best = None
+        for first, end in dict.fromkeys(ranges):
+            if any(line_key(self.lines[n]) in others for n in range(first, end)):
+                continue   # that line was there before, next to the passage
+            stop = min(end, first + len(source)) if c.more else end
+            alike = similarity(known, [word for n in range(first, stop) for word in self.words(n)])
+            if alike >= least and (not best or alike > best[0]):
+                best = alike, first, end
+        return best
+
+    def by_words(self, wanted):
+        """{comment id: (first line, end)} for passages that were edited and lost the lines around them as well."""
+        seek, rare = {}, {}
+        for c in wanted:
+            words = PASSAGE_WORD_RE.findall(c.source[:SOURCE_CHARS].casefold())
+            if len(words) >= 4 and not c.more:
+                seek[c.id] = sorted(set(words), key=lambda word: (-len(word), word))[:12]
+                rare.update((word, []) for word in seek[c.id])
+        if not seek:
+            return {}
+        for n in range(len(self.lines)):
+            for word in rare.keys() & self.words(n):
+                rare[word].append(n)
+        out = {}
+        for c in wanted:
+            votes = collections.Counter()
+            for word in seek.get(c.id, ()):
+                if len(rare[word]) <= 200:
+                    votes.update({n: 1 / len(rare[word]) for n in rare[word]})
+            size, found = c.source.count("\n") + 6, set()
+            for n, _ in votes.most_common(4):
+                first, end = max(n - size, 0), min(n + size, len(self.lines))
+                if sum(bisect.bisect_left(rare[word], first) < bisect.bisect_left(rare[word], end)
+                       for word in seek[c.id]) * 3 < len(seek[c.id]):
+                    continue   # too few of the words are there, no need to compare
+                hit = self.close(c, first, end, CLOSE_ALONE - 0.1)
+                if hit:   # and the next best ones, before and after it
+                    found |= {hit, self.close(c, first, hit[1], CLOSE_ALONE - 0.1),
+                              self.close(c, hit[2], end, CLOSE_ALONE - 0.1)} - {None}
+            found = sorted(found, reverse=True)
+            if found and found[0][0] >= CLOSE_ALONE:
+                alike, a, b = found[0]
+                if not any(other[0] > alike - 0.1 and (other[1] >= b or other[2] <= a) for other in found[1:]):
+                    out[c.id] = a, b   # nothing else is about as similar
+        return out
+
+    def find(self, c):
+        """(first line, end, whether the lines around it can be trusted), None if the passage is gone or () if only
+        its words could still find it."""
+        def best_of(matches, size):
+            return max(((still_around(c, self.lines, a, a + size), -abs(a - c.line), a) for a in matches), default=None)
+
+        spot = self.spot(c)
+        total = len(c.before) + len(c.after)
+        if c.now:   # edited earlier, and only moved since
+            size = c.now.count("\n") + 1
+            best = best_of(self.exact(c, spot, c.now)[0], size)
+            if best and best[0] * 2 >= total:
+                return best[2], best[2] + size, True
+        matches, complete = self.exact(c, spot, c.source)
+        size = c.source.count("\n") + 1 + c.more
+        best = best_of(matches, size)
+        if spot and not any(spot[0] <= a < spot[1] for a in matches):
+            near = self.close(c, *spot[:2], CLOSE)
+            if near:   # edited where it stood; an equal passage elsewhere is another one
+                score = still_around(c, self.lines, *near[1:])
+                if not best or score > best[0] or score == best[0] and near[1] == c.line:
+                    return near[1], near[2], True
+        if best:
+            words = PASSAGE_WORD_RE.findall(c.source)
+            alone = complete and len(matches) == 1
+            sure = best[0] * 2 >= total or spot and spot[0] <= best[2] < spot[1]
+            # The lines around it are together, but it isn't there: a few equal words elsewhere are something else.
+            gone = spot and spot[2] and not (alone and (len(" ".join(words)) >= 20 or best[2] == c.line))
+            if sure or words and not gone:
+                return best[2], min(best[2] + size, len(self.lines)), sure or alone
+        return None if spot and spot[2] and not any(self.lines[n].strip() for n in range(*spot[:2])) else ()
+
+
+def same_lines(lines, a, source):
+    """Whether lines[a:] starts with `source`, not counting white space at the ends."""
+    return (a + len(source) <= len(lines)
+            and all(lines[a + k].rstrip() == line.rstrip() for k, line in enumerate(source)))
+
+
+def relocate_comments(comments, text):
+    """The comments with their lines in a new version of the text. One whose passage is gone becomes stale, and
+    normal again when the passage comes back. If nothing moved, the result equals `comments`."""
+    lines = text.split("\n")
+
+    def moved(c, a, b, trusted=True):
+        around = lines_around(lines, a, b) if trusted else (c.before, c.after)
+        now = "" if c.more else "\n".join(lines[a:b])
+        same = same_lines(lines, a, c.source.split("\n")) and b - a == c.source.count("\n") + 1
+        return c._replace(line=a, end=b, stale=False, before=around[0], after=around[1], now="" if same else now)
+
+    out, away = {}, []
+    for c in comments:
+        source = (c.now or c.source).split("\n")
+        a, b = c.line, min(c.line + len(source) + c.more, len(lines))
+        if (c.source.strip() and same_lines(lines, a, source)
+                and still_around(c, lines, a, b) * 2 >= len(c.before + c.after)):
+            out[c.id] = moved(c, a, b)
+        else:
+            away.append(c)
+    if away:
+        finder, lost = PassageFinder(lines, away), []
+        for c in away:
+            place = finder.find(c)
+            if place:
+                out[c.id] = moved(c, *place)
+            elif place is not None and (not c.stale or len(text) <= SEARCH_CHARS):
+                lost.append(c)
+        for c, place in finder.by_words(lost).items() if lost else ():
+            out[c] = moved(next(k for k in lost if k.id == c), *place)
+    return [out.get(c.id) or c._replace(stale=True, now="") for c in comments]
+
+
+def comments_prompt(name, comments, dirty=False):
+    """All comments as one Markdown text for an AI agent. Quotes, notes and the file name can't be mistaken for
+    anything else: they stay inside their list item, and a note that starts like a quote is announced."""
+    def shorten(quote):
+        if len(quote) <= QUOTE_SHOWN:
+            return quote
+        head, tail = quote[:QUOTE_SHOWN // 2], quote[-QUOTE_SHOWN // 3:]
+        head = re.sub(r"(?<=\s)\S{1,40}\Z", "", head).rstrip()   # not in the middle of a word
+        tail = re.sub(r"\A\S{1,40}(?=\s)", "", tail).lstrip()
+        return head + " [...] " + tail
+
+    if not comments:
+        return ""
+    name = re.sub("[\0-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]",
+                  lambda m: m.group().encode("unicode_escape").decode("ascii"), name)
+    out = ["Please address these comments on %s:" % code_span(name)]
+    if dirty:
+        out += ["", "(The line numbers include edits that aren't saved to the file yet.)"]
+    for n, c in enumerate(sorted(comments, key=lambda c: (c.line, c.end, c.id)), 1):
+        number = "%d. " % n
+        where = "Lines %d-%d" % (c.line + 1, c.end) if c.end - c.line > 1 else "Line %d" % (c.line + 1)
+        quote = ["> " + line for line in shorten(clean_passage(c.quote).strip("\n")).splitlines()]
+        note = clean_passage(c.note).splitlines()
+        if note and note[0].lstrip().startswith(">"):
+            note.insert(0, "Comment:")
+        body = quote + [""] * bool(quote) + note
+        out += ["", number + where + " (this passage has changed since the comment was written)" * c.stale + ":"]
+        out += [(" " * len(number) + line).rstrip() for line in body]
+    return "\n".join(out) + "\n"
+
+
+def comment_script(comments, draft):
+    """Script that gives the page its comments, for the render that follows it. Safe inside a <script> element."""
+    fields = ("id", "line", "end", "quote", "note", "stale")
+    code = "MDN.list=%s;MDN.draft=%s;" % (json.dumps([{key: getattr(c, key) for key in fields} for c in comments]),
+                                         json.dumps(draft or None))   # json.dumps escapes all but ASCII
+    return code.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+class CommentStore:
+    """The comments of every file, by absolute path."""
+    def __init__(self, path=None):
+        self.path = path or os.path.join(os.path.dirname(SETTINGS_FILE), "comments.json")
+
+    def read(self):
+        """The stored dict, unchecked. OSError: can't be read (none yet: empty); ValueError: broken."""
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except RecursionError as e:
+            raise ValueError(str(e)) from e
+        if not isinstance(data, dict):
+            raise ValueError("not a dict")
+        return data
+
+    @staticmethod
+    def comment(raw):
+        """A stored comment, or None if there is nothing to show. Only the note and its place are essential."""
+        if not isinstance(raw, dict) or not line_number(raw.get("line")) or not line_number(raw.get("end")):
+            return None
+        note = raw.get("note")
+        if not isinstance(note, str) or not clean_passage(note).strip() or raw["end"] <= raw["line"]:
+            return None
+
+        def text(key):
+            return raw[key] if isinstance(raw.get(key), str) else ""
+
+        def around(key):
+            value = raw.get(key)
+            return tuple(k for k in value[:AROUND] if isinstance(k, str)) if isinstance(value, list) else ()
+
+        known = line_number(raw.get("id")) and raw["id"] < 10**9
+        return Comment(raw["id"] if known else 0, raw["line"], raw["end"],
+                       clean_passage(text("quote")), clean_passage(note).strip(), text("source"),
+                       raw.get("stale") is True, raw["more"] if line_number(raw.get("more")) else 0,
+                       around("before"), around("after"), text("now"))
+
+    @staticmethod
+    def entries(data, path):
+        """What is stored for one file, as a list."""
+        rows = data.get(path, [])
+        return rows if isinstance(rows, list) else [rows]
+
+    def load(self, path):
+        try:
+            rows = self.entries(self.read(), path)
+        except (OSError, ValueError):
+            return []
+        found = [c for c in map(self.comment, rows) if c]
+        used, fresh = set(), max((c.id for c in found), default=0)
+        for i, c in enumerate(found):
+            if not c.id or c.id in used:
+                fresh += 1
+                found[i] = c._replace(id=fresh)
+            used.add(found[i].id)
+        return found
+
+    def save(self, path, comments):
+        """Store the comments of one file and leave the others as they are now on disk. False: nothing was saved."""
+        if not path:
+            return False
+        try:
+            try:
+                data = self.read()
+            except ValueError:
+                self.keep_aside()
+                data = {}
+            rows = self.entries(data, path)
+            if len(comments) > max(MAX_COMMENTS, len(rows)):
+                return False
+            if comments:   # entries load() couldn't use stay, in case somebody can repair them
+                data[path] = [c._asdict() for c in comments] + [raw for raw in rows if not self.comment(raw)]
+            elif data.pop(path, None) is None:
+                return True
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            write_atomic(self.path, json.dumps(data).encode("ascii"), 0o600)
+            return True
+        except (OSError, RecursionError):
+            return False
+
+    def keep_aside(self):
+        aside, n = self.path + ".bad", 1
+        while os.path.lexists(aside):
+            n += 1
+            aside = "%s.bad%d" % (self.path, n)
+        os.rename(self.path, aside)
 
 
 # ---------- undo / redo ----------
