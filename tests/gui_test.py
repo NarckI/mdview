@@ -823,6 +823,8 @@ def keyboard_checks(w):
     press(w, Gdk.KEY_b, ctrl)
     check(w.get_focus() == w.folder_tree and name(w.folder_tree), "folder shortcut focuses tree")
     w.select_tree_row(w.folder_nodes[target])
+    w.present()   # a list ignores Enter in an inactive window, and a closed dialog may still have the focus
+    check(until(w.folder_tree.has_focus), "the window is active again")
     press(w.folder_tree, Gdk.KEY_Return)
     check(until(lambda: w.doc is other), "Enter selects existing folder file")
     w.select(previous)
