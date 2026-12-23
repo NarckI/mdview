@@ -735,6 +735,9 @@ def keyboard_checks(w):
     shifted = ctrl | Gdk.ModifierType.SHIFT_MASK
 
     def press(widget, key, mods=0):
+        # GTK drops a key event for a window that isn't on the screen yet, such as a panel that was just opened.
+        # (Real keys go to the main window.) This made the folder check below fail in 13 of 32 CI runs.
+        until(lambda: widget.get_window() and widget.get_window().is_viewable())
         event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
         event.window = widget.get_window()
         event.set_device(Gdk.Display.get_default().get_default_seat().get_keyboard())
