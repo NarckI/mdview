@@ -7,6 +7,7 @@ import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
 import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
+import { editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 
 const VERSION = __VERSION__;
@@ -14,6 +15,7 @@ const REPO = "https://github.com/NarckI/mdview";
 const LATEST = "https://api.github.com/repos/NarckI/mdview/releases/latest";
 const UPDATE_EVERY = 6 * 3600 * 1000;
 const MAX_RECENT = 15;
+const READ_AGAIN_MS = 10000;
 
 const $ = (s) => document.querySelector(s);
 const el = {
@@ -57,7 +59,9 @@ function applySettings() {
 }
 
 // ---------- document state ----------
-const doc = { folder: null, open: false, uri: null, name: "untitled.md", saved: "", writable: false, mode: "view" };
+// id: a new number for every document shown, so async work can tell it was replaced. base: fingerprint of the file
+// version the text started from. warned: fingerprint of a newer version the user was already told about.
+const doc = { id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
 let renderTimer = 0, draftTimer = 0, renderedText = null;
 
 function text() { return el.editor.value; }
@@ -86,7 +90,10 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   doc.open = true;
   doc.uri = file.uri || null;
   doc.name = file.name || "untitled.md";
-  doc.saved = file.text || "";
+  doc.id++;
+  doc.saved = editorText(file.text);
+  doc.base = draft ? draftBase(draft, doc.saved) : textId(doc.saved);
+  doc.warned = "";
   doc.writable = !!file.writable;
   el.editor.value = draft?.text ?? doc.saved;
   renderedText = null;
@@ -106,11 +113,12 @@ function closeDoc() {
   rememberPlace();
   restoring = null;
   clearTimeout(draftTimer);
-  localStorage.removeItem("draft:" + (doc.uri || "new"));
+  if (!doc.uri) localStorage.removeItem("draft:new");   // a file's draft goes when it is saved or discarded
   images.clear();
   historyStack.length = 0;
   doc.folder = null;
   locating = false;
+  doc.id++;
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
   el.article.innerHTML = ""; renderedText = null;
   closeFind();
@@ -832,7 +840,7 @@ function writeDraft() {
   clearTimeout(draftTimer);
   const key = "draft:" + (doc.uri || "new");
   try {
-    if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.saved.length, t: Date.now() }));
+    if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
     else localStorage.removeItem(key);
   } catch { /* storage full: drafts are best effort */ }
 }
@@ -840,12 +848,15 @@ function readDraft(key) {
   try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
 }
 async function offerDraft() {
-  const key = "draft:" + doc.uri;
+  const { id } = doc, key = "draft:" + doc.uri;
   const d = readDraft(key);
   if (!d || typeof d.text !== "string" || d.text === doc.saved) { localStorage.removeItem(key); return; }
-  const ok = await ask("Unsaved changes", `You have changes to ${doc.name} from ${ago(d.t)} that were never saved.`,
+  const base = draftBase(d, doc.saved);
+  const ok = await ask("Unsaved changes", `You have changes to ${doc.name} from ${ago(d.t)} that were never saved.` +
+    (base === doc.base ? "" : " The file has changed since then. If you restore them, Save asks before replacing the newer version."),
     ["Discard", "Restore"]);
-  if (ok === 1) { el.editor.value = d.text; renderedText = null; updateTitle(); if (doc.mode !== "edit") render(); }
+  if (ok < 0 || id !== doc.id) return;   // no answer, or another document is open now: keep the draft
+  if (ok === 1) { doc.base = base; el.editor.value = d.text; renderedText = null; updateTitle(); if (doc.mode !== "edit") render(); }
   else localStorage.removeItem(key);
 }
 
@@ -853,7 +864,7 @@ async function offerDraft() {
 async function confirmLeave() {
   if (!isDirty()) return true;
   const c = await ask("Save changes?", `${doc.name} has unsaved changes.`, ["Cancel", "Discard", "Save"]);
-  if (c === 2) return await save();
+  if (c === 2) return await save() && !isDirty();   // typed while it was saving: stay
   if (c === 1) { if (doc.uri) localStorage.removeItem("draft:" + doc.uri); return true; }
   return false;
 }
@@ -881,37 +892,75 @@ async function openRecent(it) {
 async function newDoc() {
   if (!(await confirmLeave())) return;
   showDoc({ uri: null, name: "untitled.md", text: "" }, { mode: "edit" });
+  const { id } = doc;
   const d = readDraft("draft:new");
   if (d && d.text) {
     const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
+    if (c < 0 || id !== doc.id) return;
     if (c === 1) { el.editor.value = d.text; updateTitle(); } else localStorage.removeItem("draft:new");
   }
   el.editor.focus();
 }
-async function save() {
-  if (!doc.open) return false;
-  const t = text();
-  if (doc.uri && doc.writable !== false) {
+// One save at a time per document: a second tap waits for the first.
+let saving = null;
+function once(work) {
+  if (!doc.open) return Promise.resolve(false);
+  if (saving?.id === doc.id) { toast("Still saving…"); return saving.done; }
+  const mine = saving = { id: doc.id };
+  return mine.done = work().finally(() => { if (saving === mine) saving = null; });
+}
+const save = () => once(saveDoc);
+
+// Reads the open file again just before it is replaced. A storage app that never answers counts as an error.
+async function readAgain(uri) {
+  let slow, late;
+  try {
+    return await Promise.race([MdFile.read({ uri }), new Promise((_, reject) => {
+      slow = setTimeout(() => toast("Checking the file…"), 700);
+      late = setTimeout(() => reject(new Error("no answer")), READ_AGAIN_MS);
+    })]);
+  } finally { clearTimeout(slow); clearTimeout(late); }
+}
+
+async function saveDoc() {
+  const { id, uri } = doc;
+  if (uri && doc.writable !== false) {
+    let question = null;
     try {
-      await MdFile.write({ uri: doc.uri, text: t });
-      doc.saved = t; doc.writable = true;
-      localStorage.removeItem("draft:" + doc.uri);
+      const { text: disk } = await readAgain(uri);
+      if (changedOnDisk(doc.base, disk, text())) question = saveQuestion(doc.name);
+    } catch (e) { question = saveQuestion(doc.name, msg(e)); }
+    if (id !== doc.id) return false;
+    if (question) {
+      const c = await ask(...question, SAVE_CHOICES);
+      if (id !== doc.id || (c !== 0 && c !== 1)) return false;
+      if (c === 1) return await saveAs();
+    }
+    const t = text();
+    try {
+      await MdFile.write({ uri, text: t });
+      if (id !== doc.id) return true;   // t is saved; the document open now has its own state
+      doc.saved = t; doc.base = textId(t); doc.writable = true;
+      writeDraft();   // removes the draft, or keeps what was typed while saving
       updateTitle(); toast("Saved");
       return true;
     } catch (e) {
+      if (id !== doc.id) return false;
       const c = await ask("Can't save here", `${doc.name} can't be changed in place (${msg(e)}). Save a copy instead?`, ["Cancel", "Save a copy"]);
-      if (c !== 1) return false;
+      if (c !== 1 || id !== doc.id) return false;
     }
   }
   return await saveAs();
 }
 async function saveAs() {
   const t = text();
-  const old = doc.uri || "new";
+  const { id } = doc, old = doc.uri || "new";
   try {
     const f = await MdFile.saveAs({ name: doc.name || "untitled.md", text: t });
     if (!f || !f.uri) return false;
+    if (id !== doc.id) return true;   // t is saved; the document open now has its own state
     localStorage.removeItem("draft:" + old);
+    doc.id++; doc.base = textId(t);
     doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
     if (doc.folder?.github) historyStack.length = 0;
     doc.folder = null;
@@ -926,6 +975,49 @@ async function saveAs() {
     if (!/cancel/i.test(String(e && e.message))) toast("Could not save: " + msg(e));
     return false;
   }
+}
+
+// Back in the app: show the newer version of a clean document; with unsaved edits only say so (Save asks).
+let checking = 0;
+async function checkDisk() {
+  const { id, uri, base } = doc;
+  if (!uri || doc.folder?.github || saving?.id === id || checking === id) return;
+  checking = id;
+  try {
+    const { text: disk } = await MdFile.read({ uri });
+    if (id !== doc.id || base !== doc.base || saving?.id === id) return;
+    const action = returnAction({ base, disk, mine: text(), dirty: isDirty(), warned: doc.warned });
+    if (action === "reload") reloadDoc(disk);
+    else if (action === "warn") {
+      doc.warned = textId(disk);
+      toast(`Another app changed ${doc.name}. Your unsaved edits are kept.`);
+    }
+  } catch { /* can't be read now: keep what is shown; Save checks again */ }
+  finally { if (checking === id) checking = 0; }
+}
+
+async function reloadDoc(disk) {
+  const e = el.editor, { scrollTop, selectionStart, selectionEnd } = e, top = el.preview.scrollTop;
+  doc.saved = editorText(disk);
+  doc.base = textId(disk);
+  const same = text() === doc.saved;
+  if (same) writeDraft();   // nothing unsaved any more; a draft not yet restored stays
+  else e.value = doc.saved;
+  updateTitle();
+  if (same) return;
+  if (document.body.dataset.mode !== "edit") render(true);
+  refreshMatches();
+  e.setSelectionRange(selectionStart, selectionEnd);
+  e.scrollTop = scrollTop;
+  if (el.drawer.classList.contains("open")) renderOutline();
+  toast("Reloaded: another app changed this file");
+  if (restoring || document.body.dataset.mode === "edit") return;   // restoring: still going to the remembered place
+  el.preview.scrollTop = top;
+  const place = restoring = { uri: doc.uri };
+  await waitForLayout(() => restoring !== place);   // images and diagrams change the height
+  if (restoring !== place) return;
+  el.preview.scrollTop = top;
+  restoring = null;
 }
 function msg(e) { return (e && (e.message || e.errorMessage)) || String(e); }
 
@@ -1021,6 +1113,13 @@ function runFind(fromStart) {
     c = i >= 0 ? i : 0;
   }
   goFind(c, res.more);
+}
+// The text changed: the old match positions no longer fit.
+function refreshMatches() {
+  if (!findState.open || !findState.q || doc.mode === "view") return;
+  const r = findAll(text(), findState.q, findState);
+  findState.matches = r.matches; findState.cur = -1;
+  el.fcount.textContent = r.matches.length ? `${r.matches.length} found` : "No results";
 }
 function goFind(i, more) {
   const n = doc.mode === "view" ? findState.marks.length : findState.matches.length;
@@ -1284,7 +1383,7 @@ function wire() {
   for (const id of ["#w-new", "#d-new"]) $(id).onclick = () => { closeDrawer(); newDoc(); };
   $("#d-share").onclick = shareDoc;
   $("#d-print").onclick = printDoc;
-  $("#d-saveas").onclick = () => { closeDrawer(); if (doc.open) saveAs(); };
+  $("#d-saveas").onclick = () => { closeDrawer(); once(saveAs); };
   $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
   $("#d-replace").onclick = () => { closeDrawer(); if (doc.open) { if (doc.mode !== "edit") setMode("edit"); openFind(true); } };
   $("#d-privacy").onclick = () => { closeDrawer(); MdFile.openUrl({ url: REPO + "/blob/main/PRIVACY.md" }); };
@@ -1306,7 +1405,7 @@ function wire() {
     if (isDirty() !== sessionDirty) writeDraft(); else saveDraft();
     updateTitle();
     if (document.body.dataset.mode === "split") scheduleRender();
-    if (findState.open && findState.q) { const r = findAll(text(), findState.q, findState); findState.matches = r.matches; el.fcount.textContent = r.matches.length ? `${r.matches.length} found` : "No results"; findState.cur = -1; }
+    refreshMatches();
   });
   el.editor.addEventListener("keydown", onEditorKey);
   el.editor.addEventListener("scroll", () => {
@@ -1362,8 +1461,10 @@ function wire() {
   }
   window.addEventListener("beforeunload", (e) => { if (isDirty()) { writeDraft(); e.preventDefault(); } });
 
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkDisk(); });
   if (isNative) {
     App.addListener("backButton", onBack);
+    App.addListener("resume", checkDisk);   // also after split screen, where the page was never hidden
     App.addListener("pause", () => { if (isDirty()) writeDraft(); });
     MdFile.addListener("fileOpened", async (f) => {
       if (f && (typeof f.text === "string" || f.error) && await confirmLeave()) openIncoming(f);
@@ -1442,6 +1543,7 @@ async function start() {
 window.mdviewTest = {
   shareDoc, snapshotHtml,
   simulateCrashRestart: incoming => launch(true, incoming),
+  MdFile, confirmLeave, checkDisk,
   showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings,
 };
 start();
