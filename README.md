@@ -46,6 +46,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   marked when you open it again. `F8` / `Shift+F8` or the arrows in the corner go from change to change, `Ctrl+F8` or ✕
   hides the marks. Your own edits aren't marked, and prints and exports leave the marks out. For this mdview keeps a
   short code (a hash) per line of the last 500 files, never their text. Turn it off in Preferences.
+- **Comment on passages** (desktop) and hand them to the AI agent that wrote the file. Select text in the preview, click
+  **Comment** (`Ctrl+Shift+M`) and write; `Ctrl+Enter` saves. **Copy as prompt** (`Ctrl+Shift+C`) puts all comments of the
+  file on the clipboard, with line numbers and quotes. See [Comments](#comments)
 - A file with unsaved edits is never replaced silently: if another program changed it meanwhile, mdview asks before
   saving over the newer version (desktop and Android).
 - Obsidian-style links: `[[Note]]`, `[[folder/Note#Heading]]` and `[[Note|label]]` open the note, also when it is in
@@ -127,6 +130,25 @@ mdview caches repository trees in memory for the session and keeps up to 32 MB o
 Restart to fetch fresh copies. The limits are 5 MB per Markdown file and 10 MB per image.
 Repositories whose recursive tree GitHub truncates cannot be browsed.
 If GitHub reports a rate limit, wait for it to reset or supply a token.
+
+## Comments
+
+Select a passage in the preview and click **Comment**, or press `Ctrl+Shift+M`. Commented passages are coloured: click one
+to change or delete its comment. The bar at the bottom left lists all comments of the file, copies them as one prompt
+(`Ctrl+Shift+C`) and removes them (✕, after asking). The ☰ menu has the same actions.
+
+Comments follow their passage when you or another program edit the file. If a passage is gone or rewritten beyond
+recognition, its comment stays in the list as "passage changed", and the prompt says so. A comment you are still writing
+survives a reload, and following a link and coming back, but not closing mdview. The Markdown file itself is never
+changed, and prints and exports leave comments out. A file can have up to 200 comments.
+
+**What is stored:** mdview saves your comments in `comments.json` in the [config folder](#preferences), readable only by
+your user (mode 0600 on Linux and macOS). For each comment it holds the path of the file, your text, the passage it is
+about and the start of the lines around it, so parts of your documents are in there as plain text. It stays when you use
+**Clear Recent** or turn off change marks, and when you delete the document. **Remove All Comments…** removes those of
+the open file; delete `comments.json` to remove them all. If it is ever damaged, mdview starts a new one and keeps the old
+one next to it as `comments.json.bad`. Comments on files opened from GitHub are kept only until you close mdview, those on
+untitled documents until you close their tab; saving the document as a file stores them.
 
 ## Install
 
@@ -325,6 +347,8 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+Shift+D` | Toggle bookmark |
 | `F8` / `Shift+F8` | Next / previous change since you last read the file |
 | `Ctrl+F8` | Hide change marks |
+| `Ctrl+Shift+M` | Comment on the selected text |
+| `Ctrl+Shift+C` | Copy comments as a prompt |
 | `Ctrl+D` | Cycle theme (Auto, Light, Dark) |
 | `Ctrl+=` (or `Ctrl++`) / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
 | `Ctrl+0` | Reset zoom to 100% |

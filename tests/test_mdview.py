@@ -197,6 +197,7 @@ class DocFiles(unittest.TestCase):
         w.doc, w.docs = doc, [doc]
         w.settings = {"restore_tabs": True, "mark_changes": False}
         w.ordered_docs = lambda: w.docs
+        w.comment_store = M.CommentStore(str(self.path.with_name("comments.json")))
         history = w.history_store = M.ReadingHistory(self.path.with_name("reading.json"))
         history.remember(old, 10, 0.5)
         history.toggle(old, 10, "original")

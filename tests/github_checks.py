@@ -23,7 +23,7 @@ class FakeAPI:
         return io.BytesIO(data[request.full_url[len(root):]])
 
 
-def github_checks(M, w, folder, check, until, js):
+def github_checks(M, w, folder, check, until, js, clipboard):
     w.github = M.GitHub(opener=FakeAPI())
     errors = []
     with patch.object(w, "message", errors.append):
@@ -41,8 +41,11 @@ def github_checks(M, w, folder, check, until, js):
         check(until(lambda: d.repo_path == "docs/A B.md" and d.reading_ready), "GitHub follows relative link")
         d.go(True)
         check(until(lambda: d.repo_path == "README.md" and d.reading_ready), "GitHub back")
+        from comment_wiring_checks import comment_repo_checks
+        comment_repo_checks(w, M, d, check, until, js, clipboard)
         dest = os.path.join(folder, "github-copy.md")
         with patch.object(w, "ask_save_name", return_value=dest):
             w.save()
         check(w.doc.path == dest and w.doc.text() == d.text() and not d.path, "GitHub saves local copy")
+        check([c.note for c in w.doc.comments] == ["To whom?"], "and its comments")
         check(not errors and M.load_settings()["recent_repos"][0].endswith("/demo/book"), "GitHub recent and no errors")

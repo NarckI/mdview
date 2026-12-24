@@ -4,6 +4,7 @@ import base64
 import bisect
 import codecs
 import collections
+import contextlib
 import difflib
 import functools
 import hashlib
@@ -465,10 +466,6 @@ function mdSplices(ops, starts, total, msg) {
   if (!msg) { mdMarkChanges(); mdMarkComments(); }   /* once a large file is complete, not for every piece */
   mdFindRefresh();
 }
-/* What changed since the file was last read. Python sends r = [[first line, line after the last], ...]
-   (see change_ranges): a, a = something was removed just before line a; -1, -1 = removed at the end;
-   -2, label = a footnote changed.
-   A block is marked if one of its lines changed, a table by row. groups: the elements of each change. */
 /* The anchors in line order. A quote or list starts on its first child's line: only the child is kept. */
 function mdBlocks() {
   var an = mdAnchors();
@@ -478,6 +475,10 @@ function mdBlocks() {
   MD.blocks.an = an;
   return MD.blocks;
 }
+/* What changed since the file was last read. Python sends r = [[first line, line after the last], ...]
+   (see change_ranges): a, a = something was removed just before line a; -1, -1 = removed at the end;
+   -2, label = a footnote changed.
+   A block is marked if one of its lines changed, a table by row. groups: the elements of each change. */
 var MDC = {r: [], groups: [], cur: -1, bar: null};
 function mdChanges(r) { MDC.r = r; MDC.cur = -1; mdMarkChanges(); }
 function mdMarkChanges() {
@@ -559,12 +560,15 @@ function mdChangeStep(d) {
    c = {id, line, end, quote, note, stale}: quote is the passage as rendered, line/end the source lines of its blocks.
    Optional, sent only when needed: nth = which one, if the quote occurs more than once in those blocks (0 = first);
    fn = the label of the footnote it is in (footnotes are drawn away from their lines).
+   Every message carries MDN.page, Python's number for the text this page shows, so one that is still on its way when the
+   file changes or another one is opened isn't mixed up.
    Passages are coloured with the CSS Custom Highlight API, so the DOM that find and scroll sync use stays as it is. */
 var MDN = {list: [], draft: null, marks: [], els: [], card: null, closed: null, ui: null, btn: null, bar: null, rows: null,
-           toast: null, watch: null, ends: null, down: false, timer: 0, open: 0};
+           toast: null, watch: null, ends: null, down: false, timer: 0, open: 0, page: 0, keys: false,
+           paper: false};
 var MDN_SKIP = /^(style|script|template|title|textarea|select|button)$/i;   /* no text of the document */
 function mdNoteHandler() { var w = window.webkit, h = w && w.messageHandlers; return (h && h.comment) || null; }
-function mdNotePost(m) { var h = mdNoteHandler(); if (h) h.postMessage(JSON.stringify(m)); }
+function mdNotePost(m) { var h = mdNoteHandler(); if (MDN.page) m.page = MDN.page; if (h) h.postMessage(JSON.stringify(m)); }
 function mdNoteOwn(n) { return !!(MDN.ui && n instanceof Node && MDN.ui.contains(n)); }
 function mdNoteGet(id) { return MDN.list.filter(function (c) { return c.id === id; })[0] || null; }
 function mdNoteBare(s) { return s.replace(/\\s+/g, ''); }
@@ -718,7 +722,10 @@ function mdMarkComments() {
     c = k.c.id ? mdNoteGet(k.c.id) : null;
     if (k.c.id && !c) { k.c.id = 0; k.note = ''; k.del.remove(); }   /* removed elsewhere: Save adds it again */
     if (!c && d && mdNoteKey(d) === mdNoteKey(k.c)) c = d;
-    if (c) { k.c.line = c.line; k.c.end = c.end; k.c.stale = c.stale; }
+    if (c) {
+      if (k.c.id && c.note !== k.note && !mdNoteDirty(k)) k.text.value = k.note = c.note;   /* edited in another window */
+      ['line', 'end', 'stale', 'nth', 'fn'].forEach(function (key) { k.c[key] = c[key]; });
+    }
     mdNoteWhere(k.where, k.c);
     mdNoteBusy(k, false);
   } else if (d && mdNoteKey(d) !== MDN.closed) mdNoteOpen(d, d.note, null, false);
@@ -731,7 +738,8 @@ function mdNotePaint() {
   if (MDN.watch) MDN.watch.disconnect();
   MDN.els.forEach(function (el) { el.classList.remove('mdnote'); });
   MDN.els = []; MDN.marks = [];
-  if (!art) return;
+  if (mdNoteCan() && MDN.paper) { CSS.highlights.delete('mdnote'); CSS.highlights.delete('mddraft'); }
+  if (!art || MDN.paper) return;
   function outline(el) { if (!el.classList.contains('mdnote')) { el.classList.add('mdnote'); MDN.els.push(el); } }
   MDN.list.forEach(function (c) {
     var m = c.stale ? null : mdNoteFind(c);
@@ -765,7 +773,13 @@ function mdNoteUI() {
   if (MDN.ui) return MDN.ui;
   var ui = MDN.ui = mdNoteEl(document.body, 'div', 'md-notes');
   MDN.toast = mdNoteEl(ui, 'div', 'md-note-say'); MDN.toast.setAttribute('role', 'status');
+  ui.addEventListener('focusin', mdNoteKeys); ui.addEventListener('focusout', mdNoteKeys);
   return ui;
+}
+/* Tell Python when the keys belong to the card or the list, so Esc doesn't close the find bar instead. */
+function mdNoteKeys(e) {
+  var el = e && e.type === 'focusout' ? e.relatedTarget : document.activeElement, on = !!(MDN.card || MDN.rows) && mdNoteOwn(el);
+  if (on !== MDN.keys) { MDN.keys = on; mdNotePost({op: 'keys', on: on}); }
 }
 function mdNoteSay(text) {
   mdNoteUI();
@@ -812,7 +826,7 @@ function mdNoteListKey(e) {
 function mdNoteList(show) {
   var box = MDN.rows, top = box ? box.scrollTop : 0, at = box && box.contains(document.activeElement) ? document.activeElement._id : 0;
   if (MDN.bar) MDN.bar.count.setAttribute('aria-expanded', show ? 'true' : 'false');
-  if (!show) { if (box) box.remove(); MDN.rows = null; return; }
+  if (!show) { if (box) box.remove(); MDN.rows = null; mdNoteKeys(); return; }
   if (!box) {
     box = MDN.rows = mdNoteEl(null, 'div', 'md-note-list');
     box.setAttribute('role', 'list'); box.setAttribute('aria-label', 'All comments');
@@ -820,7 +834,7 @@ function mdNoteList(show) {
     MDN.ui.insertBefore(box, MDN.bar.nextSibling);   /* so Tab goes from the bar into the list */
   }
   box.textContent = '';
-  MDN.list.slice().sort(function (x, y) { return x.line - y.line || x.id - y.id; }).forEach(function (c) {
+  MDN.list.slice().sort(function (x, y) { return x.line - y.line; }).forEach(function (c) {
     var item = mdNoteEl(box, 'div'), row = mdNoteEl(item, 'button', 'md-note-row');
     item.setAttribute('role', 'listitem');
     row._id = c.id;
@@ -831,6 +845,7 @@ function mdNoteList(show) {
     if (c.id === at) row.focus({preventScroll: true});
   });
   box.scrollTop = top;
+  mdNoteKeys();
 }
 /* Open a comment's card; go: scroll to its passage first. */
 function mdNoteShow(id, go) {
@@ -862,7 +877,7 @@ function mdNoteShow(id, go) {
   if (k && k.c.id === id) k.text.focus({preventScroll: true});
   else {
     mdNoteOpen(c, c.note, r, go);
-    mdNoteDraft();
+    mdNoteDraft(true);
   }
 }
 
@@ -891,7 +906,7 @@ function mdNoteOpen(c, note, rect, listed) {
   k.del.addEventListener('click', function () { mdNotePost({op: 'delete', id: k.c.id}); mdNoteClose(false); });
   k.text.addEventListener('input', function () {
     k.sent = null; mdNoteBusy(k, false);
-    clearTimeout(k.timer); k.timer = setTimeout(mdNoteDraft, 300);
+    clearTimeout(k.timer); k.timer = setTimeout(mdNoteDraft, 300); k.typed = true;
   });
   el.addEventListener('keydown', function (e) {
     e.stopPropagation();
@@ -928,15 +943,15 @@ function mdNoteData(c, note) {
   if (c.fn) m.fn = c.fn;
   return m;
 }
-function mdNoteDraft() {
+function mdNoteDraft(fresh) {   /* fresh: the user opened this card just now; else it is about the one Python knows */
   var k = MDN.card; if (!k) return;
-  var m = mdNoteData(k.c, k.text.value); m.id = k.c.id;
-  mdNotePost({op: 'draft', draft: m});
+  var m = mdNoteData(k.c, k.text.value); m.id = k.c.id; k.typed = false;
+  mdNotePost(fresh === true ? {op: 'draft', draft: m, fresh: true} : {op: 'draft', draft: m});
 }
 function mdNoteSave() {
   var k = MDN.card, note = k.text.value.trim(), m;
   if (!note || k.save.disabled) return;
-  clearTimeout(k.timer);
+  clearTimeout(k.timer); k.typed = false;
   k.sent = MDN.list.map(function (c) { return c.id; });
   mdNoteBusy(k, true);
   k.wait = setTimeout(function () { mdNoteBusy(k, false); }, 3000);
@@ -950,6 +965,7 @@ function mdNoteClose(tell, quiet) {
   clearTimeout(k.timer); clearTimeout(k.wait);
   MDN.card = null; MDN.closed = mdNoteKey(k.c);
   k.el.remove();
+  mdNoteKeys();
   if (tell) mdNotePost({op: 'draft', draft: null});
   if (quiet) return;
   if (had && k.listed && MDN.bar) MDN.bar.count.focus({preventScroll: true});
@@ -1015,8 +1031,8 @@ function mdNotePick(r) {   /* a new comment for this range, or null if it has no
 function mdCommentNew() {
   if (!mdNoteHandler()) return;
   var k = MDN.card, r = mdNoteSelected(), c = r && !(k && mdNoteDirty(k)) ? mdNotePick(r) : null;
-  if (c) { mdNoteOpen(c, '', r.getBoundingClientRect(), false); mdNoteDraft(); }
-  else if (k) k.text.focus({preventScroll: true});
+  if (c) { mdNoteOpen(c, '', r.getBoundingClientRect(), false); mdNoteDraft(true); }
+  else if (k) { k.text.focus({preventScroll: true}); mdNoteDraft(); }
   else mdNoteSay('Select some text in the preview first');
 }
 function mdNoteHide() { clearTimeout(MDN.timer); if (MDN.btn) MDN.btn.remove(); MDN.btn = MDN.ends = null; }
@@ -1071,6 +1087,11 @@ document.addEventListener('click', function (e) {
   clearTimeout(MDN.open);
   if (best) MDN.open = setTimeout(function () { if (!mdNoteSelected()) mdNoteShow(best.id, false); }, 200);
 });
+/* Even a transparent highlight cuts the text of a PDF in pieces. */
+window.addEventListener('beforeprint', function () { MDN.paper = true; mdNotePaint(); });
+window.addEventListener('afterprint', function () { MDN.paper = false; mdNotePaint(); });
+/* another file or a new page: what was typed in the last moment */
+window.addEventListener('pagehide', function () { if (MDN.card && MDN.card.typed) mdNoteDraft(); });
 var mdNoteFrame = 0;
 ['scroll', 'resize'].forEach(function (name) {
   window.addEventListener(name, function () {
@@ -3386,6 +3407,8 @@ SHORTCUTS = [
         ("next_change", ["F8"], None, "Next change since you last read the file"),
         ("prev_change", ["Shift+F8"], None, "Previous change"),
         ("hide_changes", ["Ctrl+F8"], None, "Hide change marks"),
+        ("comment", ["Ctrl+Shift+M"], None, "Comment on the selected text"),
+        ("copy_comments", ["Ctrl+Shift+C"], None, "Copy comments as a prompt"),
         ("theme", ["Ctrl+D"], None, "Cycle theme (Auto, Light, Dark)"),
         ("zoom_in", ["Ctrl+=", "Ctrl++"], None, "Zoom in (also Ctrl+scroll)"),
         ("zoom_out", ["Ctrl+-"], None, "Zoom out"),
@@ -3405,6 +3428,10 @@ RESERVED_KEYS = {"Ctrl+Tab": "switching tabs", "Ctrl+Shift+Tab": "switching tabs
 RESERVED_KEYS_MAC = {"Meta+Tab": "switching tabs", "Meta+Shift+Tab": "switching tabs", "Esc": "closing the find bar",
                      "Ctrl+Z": "undo", "Ctrl+Shift+Z": "redo", "Ctrl+C": "copy", "Ctrl+X": "cut", "Ctrl+V": "paste",
                      "Ctrl+A": "select all", **{"Ctrl+%d" % n: "jumping to a tab" for n in range(1, 10)}}
+# keys for writing: while a comment is being written they go to its card, also if the user gave one to an action
+TYPING_KEYS = {"Ctrl+" + shift + key for shift in ("", "Shift+") for key in (
+    "A", "C", "V", "X", "Y", "Z", "Return", "Enter", "Backspace", "Del", "Left", "Right", "Up", "Down", "Home", "End")
+    } - {"Ctrl+Shift+C"}
 MODIFIERS = ["Ctrl", "Alt", "Shift", "Meta"]
 MOD_ALIASES = {"ctrl": "Ctrl", "control": "Ctrl", "cmd": "Ctrl", "command": "Ctrl", "alt": "Alt", "option": "Alt",
                "shift": "Shift", "meta": "Meta", "super": "Meta", "win": "Meta"}
@@ -3481,7 +3508,8 @@ def action_keys(settings, aid, mac=False):
     if aid in custom:
         return list(custom[aid])
     keys = default_keys(aid, mac)
-    if aid in ("open_folder", "sidebar", "save_as", "next_change", "prev_change", "hide_changes"):  # older profiles may already use these keys
+    if aid in ("open_folder", "sidebar", "save_as", "next_change", "prev_change", "hide_changes",
+               "comment", "copy_comments"):  # older profiles may already use these keys
         return [k for k in keys if not any(k in overrides for overrides in custom.values())]
     return keys
 
@@ -4260,6 +4288,8 @@ class Comment(NamedTuple):
     before: tuple = ()    # the start of the lines around it, nearest first: tells equal passages apart and shows
     after: tuple = ()     # where to look once the passage itself was edited
     now: str = ""         # the passage in the current text, if it was edited since
+    nth: int = 0          # which one, if the quote occurs more than once in the passage (0: the first)
+    fn: str = ""          # label of the footnote it is in; those are drawn away from their lines
 
 
 def clean_passage(text):
@@ -4273,8 +4303,19 @@ def line_number(value):
     return type(value) is int and 0 <= value < 2**31
 
 
+def passage_extras(raw):
+    """The valid ones of the optional fields nth and fn of a message or a stored comment."""
+    out, fn = {}, raw.get("fn")
+    if line_number(raw.get("nth")) and raw["nth"]:
+        out["nth"] = raw["nth"]
+    if isinstance(fn, str) and 0 < len(fn) <= 200 and "\n" not in fn and clean_passage(fn) == fn:
+        out["fn"] = fn
+    return out
+
+
 def comment_message(data):
-    """The checked message ({"op": ...} with only the fields of that op) for the JSON the page sent, or None."""
+    """The checked message ({"op": ...} with only the fields of that op) for the JSON the page sent, or None. `page`,
+    `nth` and `fn` are left out if they are missing or wrong: the comment is worth keeping without them."""
     def passage(raw, draft=False):
         if (not isinstance(raw, dict) or not line_number(raw.get("line")) or not line_number(raw.get("end"))
                 or raw["end"] < raw["line"] or not isinstance(raw.get("quote"), str)):
@@ -4283,7 +4324,7 @@ def comment_message(data):
         if note is None or draft and not line_number(raw.get("id")):
             return None
         return dict({"id": raw["id"]} if draft else {}, line=raw["line"], end=raw["end"],
-                    quote=clean_passage(raw["quote"][:QUOTE_CHARS]), note=note)
+                    quote=clean_passage(raw["quote"][:QUOTE_CHARS]), note=note, **passage_extras(raw))
 
     def text_of(raw, draft=False):
         note = raw.get("note")
@@ -4294,25 +4335,34 @@ def comment_message(data):
             return note[:NOTE_CHARS]
         return note.strip()[:NOTE_CHARS].rstrip() or None
 
+    def checked(msg):
+        op = msg.get("op")
+        if op in ("copy", "clear"):
+            return {"op": op}
+        if op == "keys" and isinstance(msg.get("on"), bool):
+            return {"op": op, "on": msg["on"]}
+        if op == "draft" and "draft" in msg:
+            draft = msg["draft"] and passage(msg["draft"], True)
+            fresh = {"fresh": True} if msg.get("fresh") is True else {}
+            return dict(fresh, op=op, draft=draft) if draft or msg["draft"] is None else None
+        if op == "add":
+            found = passage(msg)
+            return found and dict(found, op=op)
+        if op in ("edit", "delete") and line_number(msg.get("id")) and msg["id"]:
+            if op == "delete":
+                return {"op": op, "id": msg["id"]}
+            note = text_of(msg)
+            return note and {"op": op, "id": msg["id"], "note": note}
+        return None
+
     try:
         msg = json.loads(data) if isinstance(data, str) else None
     except (ValueError, RecursionError):
         return None
-    op = msg.get("op") if isinstance(msg, dict) else None
-    if op in ("copy", "clear"):
-        return {"op": op}
-    if op == "draft" and "draft" in msg:
-        draft = msg["draft"] and passage(msg["draft"], True)
-        return {"op": op, "draft": draft} if draft or msg["draft"] is None else None
-    if op == "add":
-        found = passage(msg)
-        return found and dict(found, op=op)
-    if op in ("edit", "delete") and line_number(msg.get("id")) and msg["id"]:
-        if op == "delete":
-            return {"op": op, "id": msg["id"]}
-        note = text_of(msg)
-        return note and {"op": op, "id": msg["id"], "note": note}
-    return None
+    out = checked(msg) if isinstance(msg, dict) else None
+    if out and line_number(msg.get("page")):
+        out["page"] = msg["page"]
+    return out
 
 
 def line_key(line):
@@ -4332,13 +4382,28 @@ def still_around(c, lines, a, b):
     return sum(key in before for key in c.before) + sum(key in after for key in c.after)
 
 
+def footnote_lines(text, label):
+    """(first line, end) of the definition of a footnote, or None. The page only knows where it is referred to."""
+    if not label:
+        return None
+    lines, first, end = text.split("\n"), None, None
+    for n, name in definition_lines(text).items():
+        m = DEFINITION_RE.match(lines[n])
+        if name == label and m and m.group(1):
+            first = n   # defined twice: the last one is drawn
+        if name == label and first is not None:
+            end = n + 1
+    return first is not None and (first, end) or None
+
+
 def make_comment(comments, msg, text):
     """A comment for a checked "add" message, or None if the file has MAX_COMMENTS already."""
     if len(comments) >= MAX_COMMENTS:
         return None
     lines = text.split("\n")
-    a = min(msg["line"], len(lines) - 1)
-    b = min(max(msg["end"], a + 1), len(lines))
+    first, end = footnote_lines(text, msg.get("fn")) or (msg["line"], msg["end"])
+    a = min(first, len(lines) - 1)
+    b = min(max(end, a + 1), len(lines))
     while b - a > 1 and not lines[b - 1].strip():
         b -= 1
     while b - a > 1 and not lines[a].strip():
@@ -4351,7 +4416,7 @@ def make_comment(comments, msg, text):
         size += len(lines[kept]) + 1
         kept += 1
     return Comment(max((c.id for c in comments), default=0) + 1, a, b, msg["quote"], msg["note"],
-                   "\n".join(lines[a:kept]), False, b - kept, *lines_around(lines, a, b))
+                   "\n".join(lines[a:kept]), False, b - kept, *lines_around(lines, a, b), **passage_extras(msg))
 
 
 def similarity(a, b):
@@ -4539,12 +4604,16 @@ def relocate_comments(comments, text):
     """The comments with their lines in a new version of the text. One whose passage is gone becomes stale, and
     normal again when the passage comes back. If nothing moved, the result equals `comments`."""
     lines = text.split("\n")
+    footnotes = functools.lru_cache(None)(lambda: definition_lines(text))
 
     def moved(c, a, b, trusted=True):
         around = lines_around(lines, a, b) if trusted else (c.before, c.after)
         now = "" if c.more else "\n".join(lines[a:b])
         same = same_lines(lines, a, c.source.split("\n")) and b - a == c.source.count("\n") + 1
-        return c._replace(line=a, end=b, stale=False, before=around[0], after=around[1], now="" if same else now)
+        fn = c.fn
+        if fn and DEFINITION_RE.match(c.source):   # not if its definition couldn't be found: that is where it is used
+            fn = footnotes().get(a, "")   # [^1] became [^2], or ordinary text
+        return c._replace(line=a, end=b, stale=False, before=around[0], after=around[1], now="" if same else now, fn=fn)
 
     out, away = {}, []
     for c in comments:
@@ -4599,10 +4668,65 @@ def comments_prompt(name, comments, dirty=False):
     return "\n".join(out) + "\n"
 
 
+def current_nth(c):
+    """Comment.nth for the text the passage has now. An edit before that occurrence can change the count; if it was
+    edited itself, nobody can tell any more which one was meant."""
+    if not c.nth or not c.now:
+        return c.nth
+    old, new, quote = ("".join(text.split()) for text in (c.source, c.now, c.quote))   # as the page compares them
+
+    def places(text):
+        at, out = text.find(quote), []
+        while at >= 0 and quote:
+            out.append(at)
+            at = text.find(quote, at + 1)
+        return out
+
+    were, start = places(old), common_prefix_len(old, new)
+    if c.nth >= len(were):   # written with markup in between
+        return 0
+    if were[c.nth] + len(quote) <= start:
+        return c.nth
+    if were[c.nth] >= len(old) - common_prefix_len(old[start:][::-1], new[start:][::-1]):
+        return max(c.nth + len(places(new)) - len(were), 0)
+    return 0
+
+
+def comment_fields(c):
+    """What the page gets of a comment."""
+    out = {key: getattr(c, key) for key in ("id", "line", "end", "quote", "note", "stale")}
+    out.update({key: value for key, value in (("nth", current_nth(c)), ("fn", c.fn)) if value})
+    return out
+
+
+def apply_comment(comments, op, most=None):
+    """The list after one change by the user, or None if it would get longer than `most`.
+    ("delete", ids) or ("put", comment): a new one (id 0), or an edited note, which also brings back a comment that was
+    removed in another window meanwhile. Applying a change twice is the same as once."""
+    kind, what = op
+    if kind == "delete":
+        return [c for c in comments if c.id not in what]
+    ids = {c.id: n for n, c in enumerate(comments)}
+    n = ids.get(what.id)
+    if n is not None and same_comment(comments[n], what):
+        return comments[:n] + [comments[n]._replace(note=what.note)] + comments[n + 1:]
+    if most is not None and len(comments) >= most:
+        return None
+    if not what.id or n is not None:
+        # Not the next number: another window, which couldn't store its comment yet or still shows one that is gone by
+        # now, would use the same.
+        new = next(n for n in iter(lambda: 1 + secrets.randbelow(10**9 - 1), None) if n not in ids)
+        what = what._replace(id=new)
+    return comments + [what]
+
+
+def same_comment(a, b):
+    return (a.id, a.quote, a.source) == (b.id, b.quote, b.source)
+
+
 def comment_script(comments, draft):
     """Script that gives the page its comments, for the render that follows it. Safe inside a <script> element."""
-    fields = ("id", "line", "end", "quote", "note", "stale")
-    code = "MDN.list=%s;MDN.draft=%s;" % (json.dumps([{key: getattr(c, key) for key in fields} for c in comments]),
+    code = "MDN.list=%s;MDN.draft=%s;" % (json.dumps([comment_fields(c) for c in comments]),
                                          json.dumps(draft or None))   # json.dumps escapes all but ASCII
     return code.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
@@ -4611,6 +4735,7 @@ class CommentStore:
     """The comments of every file, by absolute path."""
     def __init__(self, path=None):
         self.path = path or os.path.join(os.path.dirname(SETTINGS_FILE), "comments.json")
+        self.seen = None   # stamp() of the version all open tabs know
 
     def read(self):
         """The stored dict, unchecked. OSError: can't be read (none yet: empty); ValueError: broken."""
@@ -4645,7 +4770,7 @@ class CommentStore:
         return Comment(raw["id"] if known else 0, raw["line"], raw["end"],
                        clean_passage(text("quote")), clean_passage(note).strip(), text("source"),
                        raw.get("stale") is True, raw["more"] if line_number(raw.get("more")) else 0,
-                       around("before"), around("after"), text("now"))
+                       around("before"), around("after"), text("now"), **passage_extras(raw))
 
     @staticmethod
     def entries(data, path):
@@ -4655,10 +4780,13 @@ class CommentStore:
 
     def load(self, path):
         try:
-            rows = self.entries(self.read(), path)
+            return self.fetch(path)
         except (OSError, ValueError):
             return []
-        found = [c for c in map(self.comment, rows) if c]
+
+    def fetch(self, path, data=None):
+        """Like load, but a store that can't be read is an error (see read)."""
+        found = [c for c in map(self.comment, self.entries(self.read() if data is None else data, path)) if c]
         used, fresh = set(), max((c.id for c in found), default=0)
         for i, c in enumerate(found):
             if not c.id or c.id in used:
@@ -4667,35 +4795,100 @@ class CommentStore:
             used.add(found[i].id)
         return found
 
+    def stamp(self):
+        """Another value whenever the store changed. None: there is none."""
+        try:
+            s = os.stat(self.path)
+            return s.st_mtime_ns, s.st_size, s.st_ino
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unreadable"
+
     def save(self, path, comments):
         """Store the comments of one file and leave the others as they are now on disk. False: nothing was saved."""
-        if not path:
-            return False
-        try:
+        return bool(path) and self.update(path, lambda old: list(comments) if len(comments) <= max(MAX_COMMENTS, len(old))
+                                          else None)[1]
+
+    def update(self, path, change, known=None, wait=0.5):
+        """Store change(comments) for one file. It starts from what is on disk at this moment, so windows with the same
+        file open don't undo each other's changes; if that can't be read, from known[path] ({path: comments}).
+        Returns (the new comments, whether they are stored). change can return None to refuse: (None, False).
+        wait: how long another window may take to finish writing, in seconds. After that it is written anyway, but with
+        wait=0, for what can be done later as well, nothing is."""
+        known = known or {}
+        with file_lock(os.path.join(cache_home(), "comments.lock"), wait) as taken:
+            if taken and not wait:
+                return change(self.load(path) or list(known.get(path, ()))), False
+            before, broken = self.stamp(), False
             try:
                 data = self.read()
-            except ValueError:
-                self.keep_aside()
-                data = {}
-            rows = self.entries(data, path)
-            if len(comments) > max(MAX_COMMENTS, len(rows)):
-                return False
-            if comments:   # entries load() couldn't use stay, in case somebody can repair them
-                data[path] = [c._asdict() for c in comments] + [raw for raw in rows if not self.comment(raw)]
-            elif data.pop(path, None) is None:
-                return True
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            write_atomic(self.path, json.dumps(data).encode("ascii"), 0o600)
-            return True
-        except (OSError, RecursionError):
-            return False
+            except ValueError:   # what the open tabs know is put in the new one
+                broken, data = True, {p: [c._asdict() for c in cs] for p, cs in known.items()}
+            except OSError:
+                return change(list(known.get(path, ()))), False
+            rows, old = self.entries(data, path), self.fetch(path, data)
+            new = change(old)
+            if new is None or new == old:
+                return new, new is not None and not broken
+            # entries that can't be used stay, in case somebody can repair them
+            data[path] = [c._asdict() for c in new] + [raw for raw in rows if not self.comment(raw)]
+            if not data[path]:
+                del data[path]
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                if broken:
+                    self.keep_aside()
+                write_atomic(self.path, json.dumps(data).encode("ascii"), 0o600)
+            except (OSError, RecursionError):
+                return new, False
+            if before == self.seen:   # else the next look at the store must also find what others did
+                self.seen = self.stamp()
+            return new, True
 
     def keep_aside(self):
+        """Copy a store that can't be parsed: at no moment is there none, which would mean that all are removed."""
         aside, n = self.path + ".bad", 1
         while os.path.lexists(aside):
             n += 1
             aside = "%s.bad%d" % (self.path, n)
-        os.rename(self.path, aside)
+        with open(self.path, "rb") as f:
+            write_atomic(aside, f.read(), 0o600)
+
+
+@contextlib.contextmanager
+def file_lock(path, wait):
+    """Keep other mdview processes out for a moment. Gives True if another one still has it. The system frees the lock
+    when a process ends, however that happens, so the file that stays behind locks nothing. If it can't be had within
+    `wait` seconds, or not at all here, go on without: that can only lose something if two windows save in the same few
+    milliseconds."""
+    f, taken = None, False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "ab")
+        if sys.platform == "win32":
+            import msvcrt
+            def take(): msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            def take(): fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        end = time.monotonic() + wait
+        while True:
+            try:
+                take()
+                break
+            except (BlockingIOError, PermissionError):   # taken
+                taken = time.monotonic() >= end
+                if taken:
+                    break
+                time.sleep(0.01)
+    except (OSError, ImportError):
+        pass
+    try:
+        yield taken
+    finally:
+        if f is not None:
+            f.close()
 
 
 # ---------- undo / redo ----------
@@ -6351,11 +6544,24 @@ class ReadingDoc:
     held = None          # marks put aside while the file is empty or unreadable
     seen_keys = None     # the version last written with save_seen
 
+    comments = ()        # comments on passages, with their places in comment_text
+    draft = None         # Comment: what is being written in the card. id 0: a new one, else the comment being edited
+    comment_key = None   # what they belong to: a file's path, a GitHub file, or an object() for a document without a file
+    comment_text = None
+    comment_views = {}   # {MDN.page: (comment_key, text)} for the last few versions the page was given
+    comment_page = 0
+    card_keys = False    # the card or the list of comments in the page takes the keys
+    card_wanted = False  # opened with the keyboard: move the focus there
+
     def current_text(self):
         return self.text() if self.ready else self.text_cache
 
     def open_changes(self, text):
-        """Another file was loaded: mark what changed since it was last read."""
+        """Another file was loaded: mark what changed since it was last read, and get its comments."""
+        self.open_comments(text, comment_key(self.path))
+        self.first_changes(text)
+
+    def first_changes(self, text):
         self.changes = self.disk = self.held = self.seen_keys = None
         if self.path and not self.load_failed and self.win.settings["mark_changes"]:
             self.changes = track_changes(load_seen(self.path), text)
@@ -6364,8 +6570,12 @@ class ReadingDoc:
 
     def reload_changes(self, text):
         """The file changed on disk, or the user asked to load it again."""
+        self.move_comments(text)
+        if not self.load_failed:
+            self.win.adopt_comments(self)   # a document that had no file until now
+            self.keep_places()
         if self.disk is None and not self.load_failed:
-            return self.open_changes(text)
+            return self.first_changes(text)
         if self.load_failed or (self.disk.keys and not text.strip()):
             # Often a file that is just being written: compare the next version with the last good one.
             self.held, self.changes = self.changes or self.held, None
@@ -6390,15 +6600,199 @@ class ReadingDoc:
             save_seen(self.path, self.disk)
 
     def change_script(self, text):
-        """Script that gives the page the marks for `text`, for the render that follows it."""
+        """Script that gives the page the marks and comments for `text`, for the render that follows it."""
         if self.changes and (self.changes.new or self.changes.cut):
             self.changes = track_changes(self.changes, text, False)
-        return "MDC.r=%s;" % json.dumps(change_ranges(self.changes, text))
+        return "MDC.r=%s;%s" % (json.dumps(change_ranges(self.changes, text)), self.comment_state(text))
 
     def hide_changes(self):
         self.changes = self.held = None
         self.mark_seen()
         self.js("mdChanges([])")
+
+    # Comments on passages. The window keeps what is stored (see ReadingWindow.change_comments); a tab has its own copy,
+    # because its unsaved edits move the passages.
+    def open_comments(self, text, key):
+        """The tab shows another document."""
+        self.leave_comments()
+        self.comment_key = key
+        self.comments = self.win.stored_comments(key)
+        self.draft = self.win.comment_drafts.pop(key, None)
+        self.comment_text = None
+        self.move_comments(text)
+        self.keep_places()
+
+    def leave_comments(self):
+        """Another document comes into this tab, or it closes. The card opens again when this one does."""
+        d, key = self.draft, self.comment_key
+        if d and not untitled_key(key) and d.note.strip() and not any(c.id == d.id and c.note == d.note for c in self.comments):
+            self.win.comment_drafts[key] = d
+        if untitled_key(key):
+            self.win.comment_memory.pop(key, None)
+        self.comments, self.draft, self.comment_key = (), None, None
+
+    def comments_lost(self):
+        """No text to look for passages in: often a file that is just being written. The comments keep their places."""
+        return self.load_failed or not self.comment_text.strip()
+
+    def move_comments(self, text):
+        """Follow the passages into a new version of the text."""
+        if text == self.comment_text:
+            return
+        self.comment_text = text
+        if self.comments_lost() or not (self.comments or self.draft):
+            return
+        new = self.draft and not self.draft.id   # one that is edited moves with its comment
+        moved = relocate_comments([*self.comments, *([self.draft] if new else [])], text)
+        if new:
+            self.draft = moved.pop()
+        self.set_comments(moved)
+
+    def set_comments(self, comments):
+        """Returns whether the page has to know."""
+        was, draft = self.comments, self.draft
+        if draft and draft.id:
+            now = next((c for c in comments if c.id == draft.id), None)
+            if now is None:   # removed in another window: the card stays, as a new comment
+                self.draft = draft._replace(id=0)
+            else:   # a card that was only looked at shows the note as it is now
+                same = any(c.id == draft.id and c.note == draft.note for c in was)
+                self.draft = now if same else now._replace(note=draft.note)
+        self.comments = comments
+        return comments != list(was)
+
+    def take_comments(self, stored):
+        """The comments of this document changed, here or in another window: only their number and notes count, not their
+        places, which can be for another version of the text."""
+        have = {c.id: c for c in self.comments}
+        new = [c for c in stored if c.id not in have or not same_comment(c, have[c.id])]
+        if new and not self.comments_lost():
+            new = relocate_comments(new, self.comment_text)
+        have.update((c.id, c) for c in new)
+        return self.set_comments([have[c.id]._replace(note=c.note) for c in stored])
+
+    def keep_places(self):
+        """What is on the screen is what is on disk: store where the passages are now."""
+        if self.comments and isinstance(self.comment_key, str) and not self.comments_lost():
+            places = {c.id: c for c in self.comments}
+
+            def move(stored):
+                return [places[c.id]._replace(note=c.note) if c.id in places and same_comment(c, places[c.id]) else c
+                        for c in stored]
+            stored = self.win.stored_comments(self.comment_key)
+            if move(stored) != stored:   # most of the time nothing moved
+                self.win.update_comments(self.comment_key, move, 0)
+
+    def comment_state(self, text):
+        """Script that gives the page the comments for `text` and a number for this version of it."""
+        self.move_comments(text)
+        self.comment_page += 1
+        self.comment_views = {n: v for n, v in self.comment_views.items() if n > self.comment_page - 4}
+        self.comment_views[self.comment_page] = self.comment_key, text
+        return "%sMDN.page=%d;" % (self.comment_lists(), self.comment_page)
+
+    def comment_lists(self):
+        lost = self.comments_lost()
+        shown = [c._replace(stale=c.stale or lost) for c in (*self.comments, *([self.draft] if self.draft else []))]
+        draft = comment_fields(shown.pop()) if self.draft else None
+        return comment_script(shown, draft)
+
+    def show_comments(self):
+        if self in self.win.docs and (self.reading_ready or self.large and self.shell_ready):   # else page_ready does it
+            self.js(self.comment_lists() + "mdMarkComments()")
+
+    def on_comment(self, data):
+        """A message from the comments in the page (see mdNotePost)."""
+        msg = comment_message(data)
+        if not msg:
+            return
+        # It can be older than the text or even the document this tab has now
+        key, text = self.comment_views.get(msg.get("page")) or (self.comment_key, None)
+        here, op = key == self.comment_key, msg["op"]
+        if key is None:
+            return
+        if text is None:   # a large file that isn't complete in the page yet
+            text = self.comment_text
+        if op == "keys":
+            self.card_keys = here and msg["on"]
+        elif op == "copy":
+            self.copy_comments()
+        elif op == "clear":
+            self.win.later(self.clear_comments)   # not while the page waits for us
+        elif op == "draft":
+            draft = msg["draft"] and self.card_comment(dict(msg["draft"], fresh=msg.get("fresh")), key, text)
+            self.put_draft(key, draft)
+            if draft and self.card_wanted:
+                self.card_wanted = False
+                self.focus_view()
+        elif op == "delete":
+            if here and self.draft and self.draft.id == msg["id"]:
+                self.draft = None
+            self.win.change_comments(key, ("delete", {msg["id"]}), self)
+        else:
+            c = self.card_comment(msg, key, text)
+            if c is None:
+                return self.show_comments()
+            self.put_draft(key, None)
+            if not self.win.change_comments(key, ("put", c), self):
+                self.put_draft(key, c._replace(id=0))   # the card stays open
+                self.show_comments()
+                self.win.later(lambda: self.win.message(
+                    "This document has %d comments, and mdview keeps no more than that per file. Remove some to add "
+                    "this one." % MAX_COMMENTS))
+
+    def put_draft(self, key, draft):
+        if key == self.comment_key:
+            self.draft = draft
+            if draft and draft.id and all(c.id != draft.id for c in self.comments):
+                self.draft = draft._replace(id=0)
+        elif draft and not untitled_key(key):
+            self.win.comment_drafts[key] = draft
+        else:
+            self.win.comment_drafts.pop(key, None)
+
+    def card_comment(self, msg, key, text):
+        """The comment a message is about: what the card shows, with its note."""
+        here = key == self.comment_key
+        known = self.comments if here else self.win.stored_comments(key)
+        draft = self.draft if here else self.win.comment_drafts.get(key)
+        c = next((c for c in known if msg.get("id") and c.id == msg["id"]), None)
+        if c is None and draft and not msg.get("fresh") and msg.get("quote", draft.quote) == draft.quote:
+            c = draft._replace(id=0)   # it was followed since the card was opened
+        if c is None and "quote" in msg:
+            c = make_comment([], msg, text)._replace(id=0)
+            if here and text != self.comment_text and not self.comments_lost():
+                c, = relocate_comments([c], self.comment_text)
+        return c and c._replace(note=msg["note"])
+
+    def new_comment(self):
+        self.card_wanted = True
+        self.js("mdCommentNew()")
+
+    def say(self, text):
+        """A short notice in the page that goes away by itself."""
+        self.js("mdNoteSay(%s)" % json.dumps(text))
+
+    def copy_comments(self):
+        if not self.comments:
+            return self.say("There are no comments to copy")
+        self.move_comments(self.current_text())
+        name = "%s: %s" % (self.repo.repo, self.repo_path) if self.repo else self.path or self.title()
+        self.win.copy_text(comments_prompt(name, self.comments, self.dirty and not self.repo))
+        n = len(self.comments)
+        self.say("%d comment%s copied" % (n, "s" * (n > 1))
+                 + ", without the one you are writing" * bool(self.draft and self.draft.note.strip() and not self.draft.id))
+
+    def clear_comments(self):
+        n = len(self.comments)
+        if not n:
+            return self.say("There are no comments to remove")
+        if self not in self.win.docs:
+            return
+        key, ids = self.comment_key, {c.id for c in self.comments}   # not one that another window adds meanwhile
+        if self.win.ask("Remove %s on %s?" % ("all %d comments" % n if n > 1 else "the comment", self.title()),
+                        "They can't be brought back." if n > 1 else "It can't be brought back.", "Remove", "Cancel", True):
+            self.win.change_comments(key, ("delete", ids), self)
 
     def disk_changed(self):
         """True if the file on disk isn't the one this tab loaded or last saved (missing: False)."""
@@ -6481,10 +6875,13 @@ class ReadingDoc:
             self.reading_line = 0
             if self.win.folder_visible:
                 self.win.refresh_folder(self.win.folder_query)
+        self.move_comments(text)
+        self.win.adopt_comments(self)
         self.win.history_store.opened(dest)
         self.win.schedule_history()
         self.after_save(text, changed)
         self.saved_changes(text)
+        self.keep_places()
 
     def save_repo_copy(self):
         dest = self.save_name()
@@ -6493,6 +6890,7 @@ class ReadingDoc:
                 write_doc(dest, self.text(), self.fmt)
             except (OSError, UnicodeError):
                 return self.win.message("Could not save the local copy.")
+            self.win.put_comments(comment_key(dest), self.comments)
             self.win.open_path(dest)
 
     def repo_link(self, uri, newtab):
@@ -6588,8 +6986,11 @@ class ReadingDoc:
             self.live_html(self.text(), self.repo_body)
             self.repo_body = None
         self.reading_ready = True
+        self.card_keys = False
+        self.js(width_js(self.win.settings["preview_width"]))   # it may have been changed while the page was loading
         if not self.repo:
-            self.js("mdChanges(%s)" % json.dumps(change_ranges(self.changes, self.current_text())))
+            text = self.current_text()
+            self.js("mdChanges(%s);%smdMarkComments()" % (json.dumps(change_ranges(self.changes, text)), self.comment_state(text)))
         if self.pending_place:
             self.go_to_place(self.pending_place)
 
@@ -6669,6 +7070,15 @@ class ReadingDoc:
             """ % json.dumps(list(self.repo_images.items()))
         self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
                 % (json.dumps(body), tag))
+
+
+def comment_key(path):
+    """Whose comments a file has: the same through a link to it. None for a document without a file."""
+    return os.path.realpath(path) if path else None
+
+
+def untitled_key(key):
+    return not isinstance(key, (str, tuple))
 
 
 class PrintJob:
@@ -6803,6 +7213,12 @@ class ReadingWindow:
     github = repo_tree = None
     github_generation = 0
 
+    comment_store = functools.cached_property(lambda self: CommentStore())
+    comment_memory = functools.cached_property(lambda self: {})   # {key: comments} of documents that aren't files here
+    comment_drafts = functools.cached_property(lambda self: {})   # {key: draft} of documents no tab shows
+    comment_pending = functools.cached_property(lambda self: {})  # {path: changes} that couldn't be stored
+    comment_trouble = False   # the user was told so
+
     def save(self):
         if self.doc is not None:
             self.doc.save()
@@ -6873,7 +7289,7 @@ class ReadingWindow:
             except Exception:
                 error = "Could not open the GitHub document."
             if generation == self.github_generation:
-                self.github_later(lambda: done(result, error))
+                self.later(lambda: done(result, error))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -6909,6 +7325,7 @@ class ReadingWindow:
             d.untitled = path.split("/")[-1]
             d.pending_place = anchor
             d.reading_ready = False
+            d.open_comments(text, ("github", tree.repo, tree.ref, path))
             d.show_repo_text(text)
             d.update_label()
             if d is self.doc:
@@ -7211,6 +7628,118 @@ class ReadingWindow:
             self.set_editing(True)
         return d
 
+    # ---------- comments on passages (see ReadingDoc.on_comment) ----------
+    def stored_comments(self, key):
+        if not isinstance(key, str):
+            return list(self.comment_memory.get(key, ()))
+        try:
+            stored = self.comment_store.fetch(key)
+        except (OSError, ValueError):
+            stored = self.known_comments().get(key, [])
+        return self.with_pending(key, stored)
+
+    def with_pending(self, key, comments):
+        for op in self.comment_pending.get(key, ()):
+            comments = apply_comment(comments, op)
+        return comments
+
+    def known_comments(self):
+        return {d.comment_key: list(d.comments) for d in self.docs if isinstance(d.comment_key, str) and d.comments}
+
+    def update_comments(self, key, change, wait=0.5):
+        """Store change(comments) of a file, made to the newest version. Returns what CommentStore.update does."""
+        new, stored = self.comment_store.update(key, lambda old: change(self.with_pending(key, old)), self.known_comments(),
+                                                wait)
+        if stored:
+            self.comment_pending.pop(key, None)
+            self.comment_trouble = False
+        return new, stored
+
+    def change_comments(self, key, op, doc=None):
+        """One change by the user (see apply_comment). False: refused, there are too many."""
+        if isinstance(key, str):
+            new, stored = self.update_comments(key, lambda old: apply_comment(old, op, MAX_COMMENTS))
+        else:
+            new, stored = apply_comment(self.stored_comments(key), op, MAX_COMMENTS), True
+        if new is None:
+            return False
+        if not isinstance(key, str):
+            self.comment_memory[key] = new
+        elif not stored:
+            if op[0] == "put":   # with the id it has from now on
+                op = "put", next((c for c in new if same_comment(c, op[1])), new[-1])
+            self.comment_pending.setdefault(key, []).append(op)
+            self.comments_unsaved()
+        self.spread_comments(key, new, doc)
+        return True
+
+    def comments_unsaved(self):
+        if not self.comment_trouble:
+            self.comment_trouble = True
+            self.later(lambda: self.message("Could not save your comments to %s. They are kept until you close mdview, "
+                                            "which tries again with the next one." % self.comment_store.path))
+
+    def spread_comments(self, key, comments, doc=None):
+        """Give the tabs with this document its new comments. doc: the one whose page waits for an answer."""
+        for d in self.docs:
+            if d.comment_key == key and (d.take_comments(comments) or d is doc):
+                d.show_comments()
+
+    def put_comments(self, key, comments):
+        """Add comments to those of a file that may have some already (Save As)."""
+        if not comments:
+            return
+        before = []
+
+        def put(old):
+            before[:] = old
+            return functools.reduce(apply_comment, [("put", c) for c in comments], old)
+        new, stored = self.update_comments(key, put)
+        if not stored:
+            self.comment_pending.setdefault(key, []).extend(("put", c) for c in new if c not in before)
+            self.comments_unsaved()
+
+    def adopt_comments(self, d):
+        """d is a file now, or another one than before (Save, Save As). Its comments go with it; a file it was copied
+        from keeps its own."""
+        old, key = d.comment_key, comment_key(d.path)
+        if old == key:
+            return
+        self.put_comments(key, d.comments)
+        d.comment_key = key
+        d.comment_views = {n: (key if k == old else k, text) for n, (k, text) in d.comment_views.items()}
+        self.comment_memory.pop(old, None)
+        self.spread_comments(key, self.stored_comments(key))
+
+    def sync_comments(self):
+        """Regular check: take over what another window did."""
+        store = self.comment_store
+        stamp = store.stamp()
+        if stamp == store.seen:
+            return
+        try:
+            data = store.read()
+        except OSError:
+            return   # try again the next time
+        except ValueError:
+            data = None   # broken: the tabs keep what they have
+        store.seen = stamp
+        for key in {d.comment_key for d in self.docs if isinstance(d.comment_key, str)} if data is not None else ():
+            self.spread_comments(key, self.with_pending(key, store.fetch(key, data)))
+
+    def comment_action(self, name):
+        if self.doc:
+            getattr(self.doc, name)()
+
+    def new_comment(self):
+        self.comment_action("new_comment")
+
+    def copy_comments(self):
+        self.comment_action("copy_comments")
+
+    def clear_comments(self):
+        self.comment_action("clear_comments")
+
     def step_change(self, d):
         if self.doc:
             self.doc.js("mdChangeStep(%d)" % d)
@@ -7234,6 +7763,8 @@ class ReadingWindow:
         self.github_generation += 1
         for d in self.docs:
             d.mark_seen()
+        for key in list(self.comment_pending):
+            self.update_comments(key, lambda comments: comments)
         self.save_folder_width()
         h = self.history_store
         h.tabs = []
@@ -7414,6 +7945,8 @@ def run(argv, server=None):
             ucm.connect("script-message-received::printReady", self.on_print_ready)
             ucm.register_script_message_handler("changes")
             ucm.connect("script-message-received::changes", lambda *_: self.hide_changes())
+            ucm.register_script_message_handler("comment")
+            ucm.connect("script-message-received::comment", self.on_comment_msg)
             ucm.register_script_message_handler("lib")
             ucm.connect("script-message-received::lib", self.on_lib)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
@@ -7480,6 +8013,7 @@ def run(argv, server=None):
             self.dirty = False
             self.update_label()
             self.shown = self.path
+            self.open_comments("", object())   # in memory until it has a file
             self.reading_ready = self.updating_preview = False
             self.view.load_html(render("", self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
 
@@ -7719,6 +8253,7 @@ def run(argv, server=None):
             """Keep this file's undo history while a link takes the tab elsewhere or the tab is
             closed: opening the file again in this window brings it back (see load)."""
             self.mark_seen()
+            self.leave_comments()
             saved = self.win.saved
             if self.path and self.ready and not self.large and (self.hist.undo or self.hist.redo):
                 saved.pop(self.path, None)
@@ -7899,6 +8434,13 @@ def run(argv, server=None):
             if code:
                 self.js(code)
 
+        def on_comment_msg(self, ucm, result):
+            val = result.get_js_value() if hasattr(result, "get_js_value") else result
+            self.on_comment(val.to_string())
+
+        def focus_view(self):
+            self.view.grab_focus()
+
         def on_find_msg(self, ucm, result):   # results of a regex search in the preview
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
             try:
@@ -8038,6 +8580,7 @@ def run(argv, server=None):
                             "export": self.export_dialog, "bookmark": self.toggle_bookmark,
                             "next_change": lambda: self.step_change(1), "prev_change": lambda: self.step_change(-1),
                             "hide_changes": self.hide_changes,
+                            "comment": self.new_comment, "copy_comments": self.copy_comments,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
@@ -8095,6 +8638,9 @@ def run(argv, server=None):
                                    ("Outline", "outline", self.toggle_outline),
                                    ("Save", "save", self.save),
                                    ("Save As…", "save_as", self.save_as),
+                                   ("Comment on Selection", "comment", self.new_comment),
+                                   ("Copy Comments as Prompt", "copy_comments", self.copy_comments),
+                                   ("Remove All Comments…", None, self.clear_comments),
                                    ("Export HTML…", "export", self.export_dialog),
                                    ("Export Word (.docx)…", "export_docx", self.docx_dialog),
                                    ("Print…", "print", self.print_dialog),
@@ -8439,8 +8985,11 @@ def run(argv, server=None):
                                         WebKit2.get_micro_version())
             return gtk + " · " + wk
 
+        def copy_text(self, text):
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+
         def copy_diagnostics(self):
-            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(diagnostics_text("gtk", self.toolkit_versions()), -1)
+            self.copy_text(diagnostics_text("gtk", self.toolkit_versions()))
             self.info("Diagnostics copied to clipboard")
 
         def show_about(self):
@@ -8676,7 +9225,7 @@ def run(argv, server=None):
             split.connect("notify::position", lambda pane, prop: self.folder_resized(pane.get_position()))
             return split
 
-        def github_later(self, fn):
+        def later(self, fn):
             GLib.idle_add(fn)
 
         def github_busy(self, busy):
@@ -9056,6 +9605,9 @@ def run(argv, server=None):
                 back = key == Gdk.KEY_ISO_Left_Tab or bool(state & SHIFT)
                 self.mru_step(-1 if back else 1)
                 return True
+            if (self.doc and self.doc.card_keys and self.doc.view.is_focus() and not self.switching
+                    and (key == Gdk.KEY_Escape or event_key(ev) in TYPING_KEYS)):
+                return False   # to the comment being written in the page
             if key == Gdk.KEY_Escape and self.findbar.get_visible() and not self.switching:
                 self.close_find()
                 return True
@@ -9107,6 +9659,9 @@ def run(argv, server=None):
         def history(self, redo):
             """Ctrl+Z / Ctrl+Y: only while the editor has focus, so text fields keep their own keys."""
             d = self.doc
+            if d and d.card_keys and d.view.is_focus():   # WebKitGTK has no keys for these itself
+                d.view.execute_editing_command("Redo" if redo else "Undo")
+                return True
             if d is None or not d.editor.has_focus():
                 return False
             d.step_history(not redo)
@@ -9663,6 +10218,7 @@ def run(argv, server=None):
             self.check_update()
             for d in list(self.docs):
                 d.check_disk()
+            self.sync_comments()
             self.watch_folder()
             return True
 
@@ -9777,7 +10333,7 @@ def run_qt(argv, single=False):
     # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady'), changes: h('changes')}};"
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady'), changes: h('changes'), comment: h('comment')}};"
               " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
               " document.addEventListener('click', function(e){"
               "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
@@ -9911,6 +10467,10 @@ def run_qt(argv, single=False):
                 self.win.on_wheel_zoom(ev.angleDelta().y())
                 return True
             if t == QEvent.Type.MouseButtonPress and self.win.mouse_nav(ev.button()):
+                return True
+            if (t == QEvent.Type.ShortcutOverride and self.win.doc and self.win.doc.card_keys
+                    and qt_event_key(ev) in TYPING_KEYS & key_bindings(self.win.settings, MAC).keys()):
+                ev.accept()   # no shortcut: a key for the comment being written in the page
                 return True
             return False
 
@@ -10175,6 +10735,7 @@ def run_qt(argv, single=False):
             self.set_text("")
             self.update_label()
             self.shown = self.path
+            self.open_comments("", object())   # in memory until it has a file
             self.load_html("", self.title())
 
         def js(self, code):
@@ -10391,6 +10952,7 @@ def run_qt(argv, single=False):
             """Keep this file's undo history while a link takes the tab elsewhere or the tab is
             closed: opening the file again in this window brings it back (see load)."""
             self.mark_seen()
+            self.leave_comments()
             doc, saved = self.editor.document(), self.win.saved
             if self.path and self.ready and not self.large and (doc.isUndoAvailable() or doc.isRedoAvailable()):
                 old = saved.pop(self.path, None)
@@ -10536,6 +11098,9 @@ def run_qt(argv, single=False):
             ratio = min(1.0, max(0.0, sb.value() / sb.maximum())) if sb.maximum() > 0 else 0.0
             self.js("mdScroll(%f,%f)" % (self.top_line(), ratio))
 
+        def focus_view(self):
+            self.view.setFocus()
+
         def preview_busy(self):
             return self.preview_timer.isActive() or self.page.isLoading()
 
@@ -10551,6 +11116,8 @@ def run_qt(argv, single=False):
                 self.on_preview_scroll(data)
             elif name == "changes":
                 self.hide_changes()
+            elif name == "comment":
+                self.on_comment(data)
             elif name == "printReady":
                 QTimer.singleShot(0, lambda: self.win.print_ready(self, data))
             elif name == "lib":   # the page has math and asks for KaTeX (see mdNeed)
@@ -10721,6 +11288,7 @@ def run_qt(argv, single=False):
                             "export": self.export_dialog, "bookmark": self.toggle_bookmark,
                             "next_change": lambda: self.step_change(1), "prev_change": lambda: self.step_change(-1),
                             "hide_changes": self.hide_changes,
+                            "comment": self.new_comment, "copy_comments": self.copy_comments,
                             "export_docx": self.docx_dialog,
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
@@ -10953,7 +11521,7 @@ def run_qt(argv, single=False):
             split.splitterMoved.connect(lambda pos, index: self.folder_resized(pos))
             return split
 
-        def github_later(self, fn):
+        def later(self, fn):
             RELAY.call.emit(fn)
 
         def github_busy(self, busy):
@@ -11234,6 +11802,9 @@ def run_qt(argv, single=False):
                      ("Outline", "outline", self.toggle_outline, None),
                      ("Save", "save", self.save, None),
                      ("Save As…", "save_as", self.save_as, None),
+                     ("Comment on Selection", "comment", self.new_comment, None),
+                     ("Copy Comments as Prompt", "copy_comments", self.copy_comments, None),
+                     ("Remove All Comments…", None, self.clear_comments, None),
                      ("Export HTML…", "export", self.export_dialog, None),
                      ("Export Word (.docx)…", "export_docx", self.docx_dialog, None),
                      ("Print…", "print", self.print_dialog, None),
@@ -11556,8 +12127,11 @@ def run_qt(argv, single=False):
             from PySide6.QtCore import qVersion
             return f"Qt {qVersion()} · PySide6 {pyside}"
 
+        def copy_text(self, text):
+            QGuiApplication.clipboard().setText(text)
+
         def copy_diagnostics(self):
-            QGuiApplication.clipboard().setText(diagnostics_text("qt", self.toolkit_versions()))
+            self.copy_text(diagnostics_text("qt", self.toolkit_versions()))
             self.info("Diagnostics copied to clipboard")
 
         def show_about(self):
@@ -12218,6 +12792,7 @@ def run_qt(argv, single=False):
             self.save_folder_width()
             for d in list(self.docs):
                 d.check_disk()
+            self.sync_comments()
             self.watch_folder()
 
         def dragEnterEvent(self, event):

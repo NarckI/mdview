@@ -269,7 +269,8 @@ def prefs_test(w):
     w.show_preferences(); pump(0.2)
     check(w.prefs is not None and w.prefs.get_visible(), "preferences window opens")
     d = w.doc
-    w.set_setting("preview_width", "wide")
+    w.set_setting("preview_width", "wide")   # often while the first page still loads: it has to get it, too
+    check(until(lambda: d.reading_ready), "page loaded")
     check(until(lambda: js(d, "return document.documentElement.getAttribute('data-width')") == "wide"), "preview width applied live")
     check(js(d, "return getComputedStyle(document.querySelector('article')).maxWidth") == "1200px", "wide preview is 1200px")
     check(M.load_settings()["preview_width"] == "wide", "setting saved to settings.json")
@@ -729,26 +730,27 @@ def reading_test(w):
     w.set_setting("restore_tabs", False)
 
 
+def press(widget, key, mods=0):
+    # GTK drops a key event for a window that isn't on the screen yet, such as a panel that was just opened.
+    # (Real keys go to the main window.) This made the folder check below fail in 13 of 32 CI runs.
+    until(lambda: widget.get_window() and widget.get_window().is_viewable())
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.window = widget.get_window()
+    event.set_device(Gdk.Display.get_default().get_default_seat().get_keyboard())
+    event.keyval = key
+    event.state = mods
+    event.hardware_keycode = Gdk.Keymap.get_for_display(widget.get_display()).get_entries_for_keyval(key)[1][0].keycode
+    event.time = int(time.monotonic() * 1000) % (2**32)
+    Gtk.main_do_event(event)
+    event.type = Gdk.EventType.KEY_RELEASE
+    Gtk.main_do_event(event)
+    pump(0.01)
+
+
 def keyboard_checks(w):
     from unittest.mock import patch
     ctrl = Gdk.ModifierType.CONTROL_MASK
     shifted = ctrl | Gdk.ModifierType.SHIFT_MASK
-
-    def press(widget, key, mods=0):
-        # GTK drops a key event for a window that isn't on the screen yet, such as a panel that was just opened.
-        # (Real keys go to the main window.) This made the folder check below fail in 13 of 32 CI runs.
-        until(lambda: widget.get_window() and widget.get_window().is_viewable())
-        event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
-        event.window = widget.get_window()
-        event.set_device(Gdk.Display.get_default().get_default_seat().get_keyboard())
-        event.keyval = key
-        event.state = mods
-        event.hardware_keycode = Gdk.Keymap.get_for_display(widget.get_display()).get_entries_for_keyval(key)[1][0].keycode
-        event.time = int(time.monotonic() * 1000) % (2**32)
-        Gtk.main_do_event(event)
-        event.type = Gdk.EventType.KEY_RELEASE
-        Gtk.main_do_event(event)
-        pump(0.01)
 
     def name(c):
         return (c.get_accessible().get_name() or "").strip()
@@ -847,6 +849,9 @@ def keyboard_checks(w):
     press(w, Gdk.KEY_D, shifted)
 
     def menu(label):
+        # The end of the previous menu's grab still arrives after it closed; on a busy machine that closed the menu
+        # opened now, and every key below then waited for it in vain.
+        pump(0.25)
         press(w, Gdk.KEY_F10)
         for _ in range(2 * len(w.menu.get_children())):   # a key can get lost on a busy machine
             active = w.menu.get_selected_item()
@@ -873,10 +878,12 @@ def keyboard_checks(w):
         w.menu.popdown()
 
     def modal(widget, k, mods, kind, title):
-        seen = []
+        seen, over = [], []
         def cancel():
             dlg = next((x for x in Gtk.Window.list_toplevels() if isinstance(x, kind) and x.get_visible()), None)
-            if dlg:
+            if dlg is None and not over:
+                return True   # look again: on a busy machine it isn't open yet, and nobody else would close it
+            if dlg and not over:
                 try:
                     if kind != Gtk.FileChooserDialog:
                         traverse(dlg, title)
@@ -891,6 +898,7 @@ def keyboard_checks(w):
             return False
         GLib.timeout_add(150, cancel)
         press(widget, k, mods)
+        over.append(True)
         check(seen and seen[0] in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT, Gtk.ResponseType.CLOSE),
               title + " keyboard open and Escape")
 
@@ -927,22 +935,60 @@ def print_test(w):
 
 def github_test(w):
     from github_checks import github_checks
-    github_checks(M, w, D, check, until, js)
+    github_checks(M, w, D, check, until, js, clipboard)
+
+
+def clipboard():
+    return Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or ""
+
+
+def comments_test(w):
+    from types import SimpleNamespace
+    from comment_checks import comment_checks
+    from comment_wiring_checks import comment_wiring_checks, comment_export_checks
+
+    def close_window(other):
+        other.hide()   # not destroy: that ends Gtk.main
+        for d in list(other.docs):
+            d.dispose()
+        other.docs = []
+
+    ui = SimpleNamespace(insert=lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+                         undo=lambda d: d.step_history(True), clipboard=clipboard, close_window=close_window)
+    comment_checks(w, D, check, until, js)
+    comment_wiring_checks(w, M, D, check, until, js, ui)
+    comment_export_checks(w, M, D, check, until, js)
+
+
+def comment_keys_test(w):
+    from comment_wiring_checks import comment_key_checks
+    names = {"Esc": "Escape", "Backspace": "BackSpace"}
+
+    def key(k):
+        *mods, name = k.split("+")
+        mask = (("Ctrl" in mods) * Gdk.ModifierType.CONTROL_MASK) | (("Shift" in mods) * Gdk.ModifierType.SHIFT_MASK)
+        name = names.get(name, name if "Shift" in mods or len(name) > 1 else name.lower())
+        press(w, Gdk.keyval_from_name("space" if name == " " else name), mask)
+        pump(0.03)
+
+    w.present()
+    comment_key_checks(w, M, D, check, until, js, key, w.findbar.get_visible, clipboard)
 
 
 # (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
-# parts at the same time, each in its own process. keyboard_checks needs the focus and
-# doc_files_test opens real windows that would take it, so those two stay in one part.
+# parts at the same time, each in its own process. keyboard_checks and comment_keys_test need the focus and
+# doc_files_test opens real windows that would take it, so those stay in one part.
 SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
-            (3, new_reading_test), (2, github_test)]
+            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (3, comments_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 
 
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     sections = [test for part, test in SECTIONS if PART in (None, str(part))]
-    if OFFSCREEN and keyboard_checks in sections:   # the only section that needs the window on the screen
+    shown = [test for test in (keyboard_checks, comment_keys_test) if test in sections]
+    if OFFSCREEN and shown:   # the only sections that need the window on the screen
         w.set_opacity(0)
         _show(w)
     if not sections:
@@ -954,9 +1000,9 @@ def fake_main():
         print("TIME %5.1f s %s" % (time.monotonic() - began, test.__name__))
 
     try:
-        if keyboard_checks in sections:
-            run(keyboard_checks)
-            sections.remove(keyboard_checks)
+        for test in shown:
+            run(test)
+            sections.remove(test)
         if OFFSCREEN:
             w.hide()
             child = w.get_child(); w.remove(child)

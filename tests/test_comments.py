@@ -5,6 +5,7 @@ import json
 import os
 import random
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -114,6 +115,21 @@ class Messages(unittest.TestCase):
         self.assertEqual(got["quote"], "\ufffdx\U0001f600")
         self.assertEqual(M.clean_passage("\ud83d" + "\ude00"), "\U0001f600")
 
+    def test_optional_fields(self):
+        self.check(dict(add(1, 2), nth=3, fn="why", page=7), dict(add(1, 2), nth=3, fn="why", page=7))
+        self.check({"op": "draft", "draft": dict(add(1, 2), id=0, nth=1), "page": 2, "fresh": True},
+                   {"op": "draft", "draft": {"id": 0, "line": 1, "end": 2, "quote": "quote", "note": "note", "nth": 1},
+                    "page": 2, "fresh": True})
+        self.check({"op": "keys", "on": True, "page": 1}, {"op": "keys", "on": True, "page": 1})
+        for bad in (0, -1, True, "1", None, 1.5, 2**31, []):   # a comment is worth more than these
+            self.check(dict(add(1, 2), nth=bad), add(1, 2))
+        for bad in ("", "a\nb", "a\0", 1, None, "x" * 201, ["why"]):
+            self.check(dict(add(1, 2), fn=bad), add(1, 2))
+        for bad in (-1, True, "1", None, 2**31):
+            self.check(dict(add(1, 2), page=bad), add(1, 2))
+        for bad in (1, "yes", None):
+            self.check({"op": "keys", "on": bad}, None)
+
 
 class Making(unittest.TestCase):
     TEXT = "\none\ntwo\n\n\nthree\n\n"
@@ -126,6 +142,26 @@ class Making(unittest.TestCase):
             self.assertEqual((c.line, c.end, c.source), want, (line, end))
         self.assertEqual(M.make_comment([], add(4, 9), "")[1:3], (0, 1))
         self.assertTrue(M.relocate_comments([M.make_comment([], add(4, 9), "")], "")[0].stale)   # nothing to find
+
+    def test_footnotes(self):
+        text = "See[^a] and[^b].\n\n[^a]: First\n    goes on.\n\n    Second part.\n\n[^b]: Other.\n\nText.\n\n[^b]: Defined again.\n"
+        def made(label):
+            c = M.make_comment([], dict(add(0, 1), fn=label), text)
+            return c.line, c.end, c.fn
+        self.assertEqual(made("a"), (2, 6, "a"))
+        self.assertEqual(made("b"), (11, 12, "b"))
+        self.assertEqual(made("none"), (0, 1, "none"))
+        c = M.make_comment([], dict(add(0, 1), fn="a"), text)
+        moved, = M.relocate_comments([c], "New.\n\n" + text.replace("[^a]", "[^why]"))
+        self.assertEqual((moved.end, moved.stale, moved.fn), (8, False, "why"))
+        at_use = M.make_comment([], dict(add(0, 1), fn="none"), text)
+        self.assertEqual(M.relocate_comments([at_use], "New.\n\n" + text)[0].fn, "none")
+
+    def test_which_of_equal_quotes(self):
+        c = M.make_comment([], dict(add(0, 1, quote="the"), nth=2), "the cat, the dog, the end")
+        for now, nth in (("", 2), ("the cat, the dog, the END", 2), ("a cat, the dog, the end", 1), ("the the cat, the dog, the end", 3),
+                         ("the cat, the dog, a end", 0), ("gone", 0)):
+            self.assertEqual(M.current_nth(c._replace(now=now)), nth, now)
 
     def test_ids_and_the_cap(self):
         comments = []
@@ -473,6 +509,13 @@ class Script(unittest.TestCase):
                          [{"id": 3, "line": 1, "end": 2, "quote": bad, "note": bad, "stale": True}])
         self.assertEqual(json.loads(tail[:-1]), draft)
 
+    def test_optional_fields(self):
+        c = M.make_comment([], dict(add(1, 2), nth=1, fn="</script>"), "a\nquote quote")
+        code = M.comment_script([c, c._replace(nth=0, fn="")], None)
+        self.assertNotIn("<", code)
+        one, two = json.loads(code[len("MDN.list="):code.index(";MDN.draft")])
+        self.assertEqual((one["nth"], one["fn"], "nth" in two, "fn" in two), (1, "</script>", False, False))
+
     def test_empty(self):
         self.assertEqual(M.comment_script([], None), "MDN.list=[];MDN.draft=null;")
 
@@ -577,6 +620,281 @@ class Store(unittest.TestCase):
         blocked = M.CommentStore(str(self.file / "below" / "comments.json"))
         self.assertFalse(blocked.save("/a.md", self.one))
         self.assertEqual(blocked.load("/a.md"), [])
+
+    def test_optional_fields_are_stored(self):
+        c = self.one[0]._replace(nth=2, fn="why")
+        self.store.save("/a.md", [c])
+        self.assertEqual(self.store.load("/a.md"), [c])
+
+    def test_changes_start_from_the_disk(self):
+        """Two windows that loaded the same list."""
+        other = M.CommentStore(str(self.file))
+        self.store.save("/a.md", self.two)
+        put = lambda note: ("put", self.one[0]._replace(id=0, note=note))
+        for store, op in ((self.store, put("A")), (other, put("B")), (self.store, ("delete", {self.two[0].id})), (other, put("C"))):
+            new, stored = store.update("/a.md", lambda old: M.apply_comment(old, op))
+            self.assertTrue(stored)
+        self.assertEqual([c.note for c in new], [self.two[1].note, "A", "B", "C"])
+        self.assertEqual(new, self.store.load("/a.md"))
+        self.assertEqual(len({c.id for c in new}), 4)
+        self.assertEqual(self.store.update("/a.md", lambda old: None), (None, False))
+        self.assertEqual(len(self.store.load("/a.md")), 4)
+
+    def test_seen(self):
+        other = M.CommentStore(str(self.file))
+        self.assertEqual((self.store.stamp(), self.store.seen), (None, None))
+        self.store.save("/a.md", self.one)
+        self.assertEqual(self.store.stamp(), self.store.seen)   # nothing to take over
+        other.save("/b.md", self.one)
+        self.store.save("/a.md", self.two)
+        self.assertNotEqual(self.store.stamp(), self.store.seen)   # the change to b.md is still news here
+
+    def test_broken_store_gets_what_the_tabs_know(self):
+        self.file.parent.mkdir()
+        self.file.write_bytes(b"{broken")
+        exists = []
+        def change(old):
+            exists.append(self.file.exists())
+            return old + [self.one[0]._replace(id=9)]
+        new, stored = self.store.update("/a.md", change, {"/a.md": self.two[:1], "/b.md": self.two})
+        self.assertTrue(stored and exists == [True])
+        self.assertEqual((self.store.load("/a.md"), self.store.load("/b.md")), (new, self.two))
+        self.assertEqual(self.file.with_name("comments.json.bad").read_bytes(), b"{broken")
+
+    def test_lock(self):
+        lock = os.path.join(M.cache_home(), "comments.lock")
+        self.store.save("/a.md", self.one)
+        self.assertTrue(os.path.exists(lock))   # the file stays, and doesn't lock anything
+        began = time.monotonic()
+        with M.file_lock(lock, 0) as taken:
+            self.assertFalse(taken)
+            new, stored = self.store.update("/a.md", lambda old: self.two, wait=0)   # in the background: not now
+            self.assertEqual((new, stored, self.store.load("/a.md")), (self.two, False, self.one))
+            self.assertLess(time.monotonic() - began, 0.3)
+            self.assertTrue(self.store.save("/a.md", self.two))   # by the user: at last without the lock
+            self.assertLess(time.monotonic() - began, 3)
+        self.assertEqual(self.store.load("/a.md"), self.two)
+        with mock.patch("builtins.open", side_effect=PermissionError), M.file_lock(lock, 0.5) as taken:
+            self.assertFalse(taken)   # no locks here: that's no reason not to save
+
+    def test_two_processes(self):
+        code = ("import sys; sys.path.insert(0, %r); import test_comments as T; T.M.cache_home = lambda: %r; s = T.M.CommentStore(%r)\n"
+                "for i in range(25): s.update('/a.md', lambda old: T.M.apply_comment(old, ('put', T.comment(T.DOC, '## Risks')._replace(id=0, note=sys.argv[1]))))"
+                % (os.path.dirname(os.path.abspath(__file__)), M.cache_home(), str(self.file)))
+        running = [subprocess.Popen([sys.executable, "-c", code, name]) for name in "abc"]
+        self.assertEqual([p.wait(60) for p in running], [0, 0, 0])
+        got = self.store.load("/a.md")
+        self.assertEqual(sorted(c.note for c in got), ["a"] * 25 + ["b"] * 25 + ["c"] * 25)
+        self.assertEqual(len({c.id for c in got}), 75)
+
+
+class Changes(unittest.TestCase):
+    def test_apply(self):
+        a, b = comment(DOC, "## Setup"), comment(DOC, "## Risks")._replace(id=2)
+        put = lambda c, comments, *most: M.apply_comment(comments, ("put", c), *most)
+        self.assertEqual(put(a._replace(note="new", line=0), [a, b]), [a._replace(note="new"), b])   # only the note
+        self.assertEqual(M.apply_comment([a, b], ("delete", {1, 9})), [b])
+        self.assertEqual(put(a, [b]), [b, a])   # removed in another window, edited here
+        new = put(a._replace(id=0), [a])
+        self.assertTrue(new[1].id != 1 and M.line_number(new[1].id))
+        self.assertEqual(put(new[1], new), new)   # twice is once
+        clash = put(b._replace(id=1), [a])
+        self.assertEqual((clash[0], clash[1].note), (a, b.note))
+        self.assertNotEqual(clash[1].id, 1)
+        self.assertIsNone(put(a._replace(id=0), [a, b], 2))
+        self.assertEqual(len(put(a._replace(note="x"), [a, b], 2)), 2)
+
+
+class Tab(M.ReadingDoc):
+    """A tab without a window toolkit."""
+    path = repo = None
+    loading = load_failed = dirty = large = False
+    reading_ready = True
+
+    def __init__(self, win, path=None, text=""):
+        self.win, self.path, self.now, self.sent = win, path, text, []
+        win.docs.append(self)
+        self.show(text)
+
+    def show(self, text):
+        self.now = text
+        self.open_comments(text, M.comment_key(self.path) or object())
+        self.comment_state(text)
+
+    def js(self, code):
+        self.sent.append(code)
+
+    def current_text(self):
+        return self.now
+
+    def text(self):
+        return self.now
+
+    def title(self):
+        return "title"
+
+    def send(self, **msg):
+        self.on_comment(json.dumps(dict({"page": self.comment_page}, **msg)))
+
+
+class Wiring(unittest.TestCase):
+    """ReadingDoc and ReadingWindow without a page. The same with real windows: comment_wiring_checks.py."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(os.path.realpath(tmp.name))
+        self.path = str(self.folder / "a.md")
+        self.store = M.CommentStore(str(self.folder / "comments.json"))
+        self.w = self.window()
+
+    def window(self):
+        w = M.ReadingWindow()
+        w.docs, w.messages, w.settings = [], [], {}
+        w.comment_store = M.CommentStore(self.store.path)
+        w.later = lambda f: f()
+        w.message = w.messages.append
+        return w
+
+    def at(self, passage):
+        return DOC.split("\n").index(passage)
+
+    def note(self, d, passage, note="note"):
+        line = d.now.split("\n").index(passage)
+        d.send(**add(line, line + 1, note, passage))
+
+    def test_typing_never_touches_the_store(self):
+        d = Tab(self.w, self.path, DOC)
+        self.note(d, "## Risks")
+        with mock.patch.object(M, "file_lock", side_effect=AssertionError("lock")), \
+                mock.patch.object(M, "write_atomic", side_effect=AssertionError("write")):
+            for text in ("x\n" + DOC, "xy\n" + DOC, DOC.replace("Risks", "Risk"), DOC):
+                d.now = text
+                d.change_script(text)
+                d.show_comments()
+            d.send(op="draft", draft=dict(add(3, 4), id=0))
+            d.send(op="draft", draft=dict(add(3, 4, "more"), id=0))
+            d.send(op="keys", on=True)
+            d.keep_places()   # nothing moved: no lock either
+            self.w.sync_comments()
+        self.assertEqual((d.draft.note, self.w.messages), ("more", []))
+
+    def test_places_wait_for_nobody(self):
+        d = Tab(self.w, self.path, DOC)
+        self.note(d, "## Risks")
+        with M.file_lock(os.path.join(M.cache_home(), "comments.lock"), 0):
+            began = time.monotonic()
+            d.move_comments("x\n" + DOC)
+            d.keep_places()
+            self.assertLess(time.monotonic() - began, 0.3)
+        self.assertEqual(self.store.load(self.path)[0].line, self.at("## Risks"))
+        self.assertEqual((self.w.comment_pending, self.w.messages), ({}, []))   # found again with the next load anyway
+        d.keep_places()
+        self.assertEqual(self.store.load(self.path)[0].line, self.at("## Risks") + 1)
+
+    def test_unreadable_when_it_is_opened(self):
+        Tab(self.w, self.path, DOC).send(**add(2, 3, "keep", "Intro to the plan, with some words."))
+        before = self.store.load(self.path)
+        w = self.window()
+        for text, failed in (("# Cannot open file\n\nerror", True), ("", False), (" \n", False)):
+            d = Tab.__new__(Tab)
+            d.load_failed = failed
+            d.__init__(w, self.path, text)
+            self.assertTrue(json.loads(d.sent[-1].split("MDN.list=")[1].split(";MDN.draft")[0])[0]["stale"] if d.sent else True)
+            self.assertEqual(self.store.load(self.path), before)
+            d.load_failed = False
+            d.move_comments("x\n" + DOC)
+            self.assertEqual((d.comments[0].line, d.comments[0].stale), (3, False))
+
+    def test_message_for_an_older_page(self):
+        other = str(self.folder / "b.md")
+        d = Tab(self.w, self.path, DOC)
+        page, line = d.comment_page, self.at("## Risks")
+        d.now = "x\ny\n" + DOC
+        d.change_script(d.now)
+        d.send(**dict(add(line, line + 1, "late", "## Risks"), page=page))   # lines of the text before
+        self.assertEqual((d.comments[0].line, d.comments[0].source), (line + 2, "## Risks"))
+        page = d.comment_page
+        d.send(op="draft", draft=dict(add(0, 1, "typed"), id=0))
+        d.path = other
+        d.show("Other\n")
+        self.assertEqual((d.comments, d.draft), ([], None))
+        d.send(**dict(add(line + 2, line + 3, "later", "## Risks"), page=page))   # Save, then a link at once
+        self.assertEqual((self.store.load(other), len(self.store.load(self.path)), d.comments), ([], 2, []))
+        d.send(op="draft", page=page, draft=dict(add(0, 1, "typed more"), id=0))
+        self.assertIsNone(d.draft)
+        d.path = self.path
+        d.show(DOC)
+        self.assertEqual((len(d.comments), d.draft.note), (2, "typed more"))
+        d.send(op="keys", on=True, page=page - 10)   # unknown: treated like the present one
+        self.assertTrue(d.card_keys)
+
+    def test_failed_writes_are_tried_again(self):
+        d = Tab(self.w, self.path, DOC)
+        self.note(d, "## Risks", "kept")
+        with mock.patch.object(M, "write_atomic", side_effect=OSError("full")):
+            self.note(d, "## Setup", "one")
+            self.note(d, "# Plan", "two")
+            d.send(op="edit", id=d.comments[1].id, note="one, edited")
+            d.send(op="delete", id=d.comments[0].id)
+        self.assertEqual(len(self.w.messages), 1)
+        self.assertEqual([c.note for c in d.comments], ["one, edited", "two"])
+        self.assertEqual([c.note for c in self.store.load(self.path)], ["kept"])
+        x = self.window()   # another window goes on meanwhile
+        self.note(Tab(x, self.path, DOC), "## Rollout", "theirs")
+        self.w.sync_comments()
+        self.assertEqual([c.note for c in d.comments], ["theirs", "one, edited", "two"])
+        self.w.update_comments(self.path, lambda old: old)   # as when the window is closed
+        self.assertEqual([c.note for c in self.store.load(self.path)], ["theirs", "one, edited", "two"])
+        self.assertEqual([c.id for c in self.store.load(self.path)], [c.id for c in d.comments])
+        self.assertEqual(self.w.comment_pending, {})
+
+    def test_save_as_that_cannot_be_stored(self):
+        """Onto a file with comments that happen to have the same numbers."""
+        dest = str(self.folder / "b.md")
+        self.store.save(dest, [comment(DOC, "## Setup", note="theirs")])
+        d = Tab(self.w, None, DOC)
+        d.comments = [comment(DOC, "## Risks", note="mine")]
+        d.path = dest
+        with mock.patch.object(M, "write_atomic", side_effect=OSError("full")):
+            self.w.adopt_comments(d)
+        ids = [c.id for c in d.comments]
+        self.assertEqual([c.note for c in d.comments], ["theirs", "mine"])
+        self.assertEqual([c.id for c in self.w.stored_comments(dest)], ids)
+        self.w.update_comments(dest, lambda old: old)
+        self.assertEqual([c.id for c in self.store.load(dest)], ids)
+
+    def test_store_removed_or_broken_while_open(self):
+        d = Tab(self.w, self.path, DOC)
+        self.note(d, "## Risks")
+        self.w.sync_comments()
+        Path(self.store.path).write_text("{broken")
+        self.w.sync_comments()
+        self.assertEqual(len(d.comments), 1)
+        self.note(d, "## Setup", "second")
+        self.assertEqual([c.note for c in self.store.load(self.path)], ["note", "second"])
+        os.remove(self.store.path)   # as the README says
+        self.w.sync_comments()
+        self.assertEqual(d.comments, [])
+
+    def test_untitled_tabs_are_separate(self):
+        a, b = Tab(self.w, None, DOC), Tab(self.w, None, DOC)
+        self.note(a, "## Risks")
+        self.assertEqual((len(a.comments), len(b.comments), os.path.exists(self.store.path)), (1, 0, False))
+        a.leave_comments()
+        self.assertEqual((self.w.comment_memory, self.w.comment_drafts), ({}, {}))
+
+    @unittest.skipIf(sys.platform == "win32", "symbolic links")
+    def test_link_to_a_file(self):
+        os.symlink(self.path, self.folder / "link.md")
+        self.note(Tab(self.w, self.path, DOC), "## Risks")
+        self.assertEqual(len(Tab(self.w, str(self.folder / "link.md"), DOC).comments), 1)
+
+    def test_own_shortcuts_win(self):
+        self.assertEqual(M.action_keys({}, "comment"), ["Ctrl+Shift+M"])
+        self.assertEqual(M.action_keys({}, "copy_comments"), ["Ctrl+Shift+C"])
+        settings = {"shortcuts": {"theme": ["Ctrl+Shift+M"], "reload": ["Ctrl+Shift+C"]}}
+        self.assertEqual((M.action_keys(settings, "comment"), M.action_keys(settings, "copy_comments")), ([], []))
+        self.assertEqual(M.key_bindings(settings)["Ctrl+Shift+M"], "theme")
 
 
 if __name__ == "__main__":

@@ -47,7 +47,9 @@ Repeated line.
 STUB = """
 var T = window.T = {sent: [], list: [], draft: null, next: 1, refuse: false};
 T.post = function (s) {
-  var m = JSON.parse(s); T.sent.push(JSON.parse(s));
+  var m = JSON.parse(s);
+  if (m.op === 'keys') return;   /* see comment_key_checks */
+  T.sent.push(JSON.parse(s));
   if (m.op === 'copy') return;
   if (m.op === 'draft') { T.draft = m.draft; return; }
   setTimeout(function () {

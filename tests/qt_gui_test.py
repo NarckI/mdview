@@ -99,6 +99,47 @@ def new_reading_test(w):
     folder_watch_checks(w, D, check, lambda node: node.setExpanded(False))
 
 
+def clipboard():
+    return QGuiApplication.clipboard().text()
+
+
+def comments_test(w):
+    from types import SimpleNamespace
+    from comment_checks import comment_checks
+    from comment_wiring_checks import comment_wiring_checks, comment_export_checks, comment_key_checks
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
+
+    def insert(d, text):
+        QTextCursor(d.editor.document()).insertText(text)
+
+    def close_window(other):
+        for d in other.docs:
+            d.editor.document().setModified(False)
+        other.close()
+
+    def press(k):
+        *mods, name = k.split("+")
+        target = QApplication.focusWidget()
+        mask = Qt.KeyboardModifier.NoModifier
+        for m in mods:
+            mask |= {"Ctrl": Qt.KeyboardModifier.ControlModifier, "Shift": Qt.KeyboardModifier.ShiftModifier}[m]
+        if len(name) == 1 and not mods:
+            QTest.keyClicks(target, name)
+        else:
+            QTest.keyClick(target, Qt.Key(QKeySequence(name)[0].key()), mask)
+        pump(0.05)
+
+    ui = SimpleNamespace(insert=insert, undo=lambda d: d.editor.undo(), clipboard=clipboard, close_window=close_window)
+    comment_checks(w, D, check, until, js)
+    comment_wiring_checks(w, M, D, check, until, js, ui)
+    comment_export_checks(w, M, D, check, until, js)
+    w.activateWindow()
+    pump(0.1)
+    comment_key_checks(w, M, D, check, until, js, press, w.findbar.isVisible, clipboard)
+
+
 def finish():
     print("\n%d failure(s)" % len(fails))
     for d in w.docs:
@@ -108,10 +149,11 @@ def finish():
 
 
 # Without MDVIEW_QT_PART everything runs in one window. run_all.py runs the parts at the same time:
-# 2 = new_reading_test, 1 = the rest.
+# 2 = new_reading_test and comments_test, 1 = the rest.
 PART = os.environ.get("MDVIEW_QT_PART")
 if PART == "2":
     new_reading_test(w)
+    comments_test(w)
     finish()
 
 
@@ -849,7 +891,8 @@ reading_test(w)
 folder_test(w)
 if not PART:
     new_reading_test(w)
+    comments_test(w)
 from github_checks import github_checks
-github_checks(M, w, D, check, until, js)
+github_checks(M, w, D, check, until, js, clipboard)
 
 finish()
