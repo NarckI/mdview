@@ -220,3 +220,74 @@ def search_key_checks(w, folder, check, until, press, focused, name):
         w.open_folder(last)
     if w.folder_visible != was_open:
         w.toggle_folder()
+
+
+def search_scroll_checks(w, M, folder, check, until, js, find, editor_lines):
+    """What a result does to the pages after it. find(text): type in the Find box. editor_lines(doc): (first, last) line
+    on the screen in the editor."""
+    root, before = Path(folder, "search-scroll"), list(w.docs)
+    root.mkdir()
+    fill = lambda name, n: "".join("%s %d.\n\n" % (name, i) for i in range(n))
+    path = root / "a.md"
+    path.write_text("# T\n\nThe needle on top.\n\n" + fill("Up", 60) + "[link](needle.html)\n\n- [ ] box\n\n" + fill("Down", 60)
+                    + "last needle\n\n" + fill("End", 60))
+    other = root / "b.md"
+    other.write_text("# B\n\n" + fill("Up", 100) + "needle\n\n" + fill("Down", 100))
+    w.open_folder(str(root))
+    w.set_search(True)
+    check(seek(w, until, "needle"), "scroll: the search ends")
+    number = next(n for n, row in enumerate(w.search_rows) if row and row[1].line == 124)
+    place = lambda d: js(d, "return [Math.round(scrollY), MDF.marks.length]")
+    shows = lambda d: until(lambda: js(d, "return MDT.key") == M.text_key(d.current_text()) and not d.preview_busy(), 5)
+
+    def still(d, was, what):
+        end = time.monotonic() + 0.5
+        moved = until(lambda: abs(place(d)[0] - was) > 2 or time.monotonic() > end, 2) and abs(place(d)[0] - was) > 2
+        check(not moved and place(d)[1] == 2, "%s doesn't scroll to another match: %s, now %s" % (what, was, place(d)))
+
+    w.open_result(number)
+    d = w.doc
+    check(until(lambda: d.reading_ready and place(d)[0] > 500 and shows(d)), "a match in an address goes to its line: %s" % place(d))
+    was = place(d)[0]
+    d.tick(M.text_key(d.current_text()), 126, True, d.tick_last + 1)
+    check(until(lambda: d.dirty) and shows(d), "a box below it is ticked")
+    still(d, was, "a tick after that")
+    w.save()
+    path.write_text(path.read_text().replace("Up 3.", "Up three."))
+    os.utime(path, (time.time() + 5,) * 2)
+    w.poll()
+    check("three" in d.current_text() and shows(d), "the file is loaded again")
+    still(d, was, "loading it again")
+
+    e = w.open_path(str(other))
+    until(lambda: e.reading_ready and place(e)[1] == 1)
+    still_at = place(e)
+    check(still_at == [0, 1], "another file opens at its top while Find is open: %s" % still_at)
+    w.close_doc(e)
+
+    e = w.open_path(str(other))
+    until(lambda: e.reading_ready and place(e)[1] == 1)
+    w.set_find("needle")   # as if the page were still loading: the user looks for something else
+    e.pending_place, e.reading_ready = [202, 0.5, M.preview_query("needle")], False
+    find("Down 7.")
+    check(until(lambda: e.pending_place is None or not e.pending_place[2:]), "typing in Find drops the match a page waits for")
+    e.pending_place = [202, 0.5, M.preview_query("Down 7.")]
+    w.find_again(e)
+    check(bool(e.pending_place[2:]), "the same search again keeps it")
+    e.pending_place, e.reading_ready = None, True
+    w.close_find()
+    w.close_doc(e)
+    w.close_doc(d)
+
+    w.set_setting("open_in_edit", True)
+    w.open_result(number)
+    d = w.doc
+    on_screen = lambda: editor_lines(d)[0] <= 124 <= editor_lines(d)[1]
+    check(until(lambda: d.reading_ready and on_screen(), 5), "opening in edit mode shows the line in the editor: %s" % (editor_lines(d),))
+    w.set_setting("open_in_edit", False)
+    w.set_editing(False)
+    w.close_find()
+    w.close_doc(d)
+    w.set_search_text("")
+    w.set_search(False)
+    check(w.docs == before, "scroll: the tabs are as before")

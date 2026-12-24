@@ -707,7 +707,7 @@ def folder_test(w):
 
 def search_test(w):
     from types import SimpleNamespace
-    from search_checks import search_checks
+    from search_checks import search_checks, search_scroll_checks
     found = w.search_list
 
     def selected(d):
@@ -723,6 +723,11 @@ def search_test(w):
                          enabled=lambda x: x.get_sensitive(), refresh=lambda: w.folder_refresh.clicked(),
                          clean=lambda d: setattr(d, "dirty", False))
     search_checks(w, M, D, check, until, js, ui)
+
+    def lines(d):
+        r = d.editor.get_visible_rect()
+        return tuple(d.editor.get_line_at_y(y)[0].get_line() for y in (r.y, r.y + r.height))
+    search_scroll_checks(w, M, D, check, until, js, w.find_entry.set_text, lines)
 
 
 def reading_test(w):

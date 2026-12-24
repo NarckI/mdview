@@ -1408,9 +1408,13 @@ function mdFindClear(forget) {
   MDF.marks = []; MDF.cur = -1; MDF.more = false;
   if (forget) MDF.q = null;
 }
-function mdFind(src, flags, limit, keep, place) {   /* place: [line, ratio] to go to, instead of the first match on screen */
+/* keep: the same search again, after a change of the page ('still': it is another page, which stays where it opens).
+   place: [line, ratio] to go to, instead of the first match on screen. */
+function mdFind(src, flags, limit, keep, place) {
   var prevTop = keep && MDF.cur >= 0 && MDF.marks[MDF.cur] ? MDF.marks[MDF.cur][0].getBoundingClientRect().top : null;
+  var still = keep === 'still' || (keep && MDF.still);
   mdFindClear(true);
+  MDF.still = false;
   if (!src) { mdFindPost(); return; }
   var re;
   try { re = new RegExp(src, flags.replace('g', '') + 'g'); }
@@ -1463,8 +1467,8 @@ function mdFind(src, flags, limit, keep, place) {   /* place: [line, ratio] to g
     var from = prevTop !== null ? prevTop - 1 : 0, c = 0;   /* first match on screen (or after the old one) */
     for (var i = 0; i < MDF.marks.length; i++)
       if (MDF.marks[i][0].getBoundingClientRect().top >= from) { c = i; break; }
-    mdFindGo(c, prevTop === null);
-  } else mdFindPost();
+    mdFindGo(c, prevTop === null && !still);
+  } else { MDF.still = still; mdFindPost(); }
 }
 /* Make the match on a source line the current one. There may be none in the page: the text can be in the address of a
    link or in a comment. Then only go to the line. */
@@ -1483,7 +1487,7 @@ function mdFindLine(place) {
     });
   }
   if (best >= 0) mdFindGo(best);
-  else { mdScroll(place[0], mdSynced() ? 0 : place[1]); mdFindPost(); }
+  else { MDF.still = true; mdScroll(place[0], mdSynced() ? 0 : place[1]); mdFindPost(); }
 }
 function mdFindGo(i, scroll) {
   var n = MDF.marks.length; if (!n) { mdFindPost(); return; }
@@ -1558,7 +1562,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.35.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.36.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -8684,6 +8688,12 @@ class ReadingDoc:
         if self.pending_place and not isinstance(self.pending_place, str):
             self.pending_place = self.pending_place[:2]
 
+    def find_changed(self, query):
+        """The find bar looks for something (query: see preview_query, None for a regular expression). A page that is still
+        loading must not go back to what a search in the folder looked for."""
+        if self.pending_place and self.pending_place[2:] and self.pending_place[2] != query:
+            self.drop_find()
+
     def scroll_preview(self, line, ratio):
         self.js("mdScroll(%f,%f)" % (line, ratio))
         self.late_scroll = bool(self.updating_preview or self.preview_busy())
@@ -9830,7 +9840,7 @@ class ReadingWindow:
         if self.editing():
             self.on_doc_edited(d)
         elif d is self.doc:
-            self.refresh_find_context()
+            self.refresh_find_context("still")   # the user came to read: the page stays where it opens
 
     def refresh_outline(self):
         self.section = -1
@@ -11584,6 +11594,14 @@ def run(argv, server=None):
                 it = iter_at_line(d.buffer, min(line, d.buffer.get_line_count() - 1))
                 d.buffer.place_cursor(it)
                 d.editor.scroll_to_iter(it, 0, True, 0, 0)
+                if d.editor.get_allocated_height() < 2:   # an editor that was just opened has no size: again when it has
+
+                    def again():
+                        if d in self.docs:
+                            d.lock, d.lock_until = "jump", time.monotonic() + 0.4
+                            d.editor.scroll_to_mark(d.buffer.get_insert(), 0, True, 0, 0)
+                        return False
+                    GLib.idle_add(again)   # comes after the layout, which has a higher priority
 
         def on_switch_page(self, nb, page, num):
             d = self.doc_for(page)
@@ -12036,7 +12054,7 @@ def run(argv, server=None):
             d.view.get_find_controller().search_finish()
             d.js("mdFindClear(true)")
 
-        def refresh_find_context(self):
+        def refresh_find_context(self, keep=False):
             if not self.findbar.get_visible() or self.doc is None:
                 return
             if self.editing():
@@ -12044,7 +12062,7 @@ def run(argv, server=None):
             else:
                 self.replace_row.hide()
             self.clear_matches()
-            self.on_find_changed()
+            self.on_find_changed(keep)
 
         def on_find_key(self, widget, event):
             if event.keyval == Gdk.KEY_Escape:
@@ -12056,7 +12074,7 @@ def run(argv, server=None):
                 return True
             return False
 
-        def on_find_changed(self):
+        def on_find_changed(self, keep=False):
             d = self.doc
             if d is None or self.find_quiet:
                 return
@@ -12070,10 +12088,12 @@ def run(argv, server=None):
                 fc.search_finish()
                 d.js("mdFindClear(true)")
                 self.count_lbl.set_text("")
+                query = None if self.regex() else preview_query(text, self.case_sensitive())
+                d.find_changed(query)
                 if not text:
                     return
-                if not self.regex():   # own <mark> highlights: WebKit's are just a faint selection
-                    d.js("mdFind(%s,false)" % json.dumps(preview_query(text, self.case_sensitive()))[1:-1])
+                if query:   # own <mark> highlights: WebKit's are just a faint selection
+                    d.js("mdFind(%s,%s)" % (json.dumps(query)[1:-1], json.dumps(keep)))
                     return
                 pat, err = self.compile_find(text)   # Python's verdict on the syntax comes first
                 if err:
@@ -12084,7 +12104,7 @@ def run(argv, server=None):
                 except ValueError:
                     self.count_lbl.set_text("Not supported in the preview")
                     return
-                d.js("mdFind(%s,%s,%d,false)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT))
+                d.js("mdFind(%s,%s,%d,%s)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT, json.dumps(keep)))
 
         def on_preview_find(self, d, r):
             if d is not self.doc or self.editing() or not self.findbar.get_visible():
@@ -14863,14 +14883,14 @@ def run_qt(argv, single=False):
             d.refresh_selections()
             d.js("mdFindClear(true)")
 
-        def refresh_find_context(self):
+        def refresh_find_context(self, keep=False):
             if not self.findbar.isVisible() or self.doc is None:
                 return
             self.replace_row.setVisible(self.editing())
             self.clear_matches()
-            self.on_find_changed()
+            self.on_find_changed(keep)
 
-        def on_find_changed(self):
+        def on_find_changed(self, keep=False):
             d = self.doc
             if d is None or self.find_quiet:
                 return
@@ -14882,10 +14902,12 @@ def run_qt(argv, single=False):
                 return
             d.js("mdFindClear(true)")
             self.count_lbl.setText("")
+            query = None if self.regex_chk.isChecked() else preview_query(text, self.case_chk.isChecked())
+            d.find_changed(query)
             if not text:
                 return
-            if not self.regex_chk.isChecked():
-                d.js("mdFind(%s,false)" % json.dumps(preview_query(text, self.case_chk.isChecked()))[1:-1])
+            if query:
+                d.js("mdFind(%s,%s)" % (json.dumps(query)[1:-1], json.dumps(keep)))
                 return
             pat, err = self.compile_find(text)
             if err:
@@ -14896,7 +14918,7 @@ def run_qt(argv, single=False):
             except ValueError:
                 self.count_lbl.setText("Not supported in the preview")
                 return
-            d.js("mdFind(%s,%s,%d,false)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT))
+            d.js("mdFind(%s,%s,%d,%s)" % (json.dumps(src), json.dumps(flags), MATCH_LIMIT, json.dumps(keep)))
 
         def on_preview_find(self, d, r):
             if d is not self.doc or self.editing() or not self.findbar.isVisible():

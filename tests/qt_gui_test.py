@@ -910,7 +910,7 @@ def search_test(w):
     from types import SimpleNamespace
     from PySide6.QtGui import QKeySequence
     from PySide6.QtTest import QTest
-    from search_checks import search_checks, search_key_checks
+    from search_checks import search_checks, search_key_checks, search_scroll_checks
     found = w.search_list
 
     def look():
@@ -929,6 +929,11 @@ def search_test(w):
                          enabled=lambda x: x.isEnabled(), refresh=lambda: w.folder_refresh.click(),
                          clean=lambda d: d.editor.document().setModified(False))
     search_checks(w, M, D, check, until, js, ui)
+
+    def lines(d):
+        bottom = d.editor.cursorForPosition(d.editor.viewport().rect().bottomLeft())
+        return d.editor.firstVisibleBlock().blockNumber(), bottom.blockNumber()
+    search_scroll_checks(w, M, D, check, until, js, w.find_entry.setText, lines)
     w.activateWindow()
     pump(0.1)
     search_key_checks(w, D, check, until, press, lambda x: x.hasFocus(), lambda x: x.accessibleName())
