@@ -26,11 +26,10 @@ const md = new MarkdownIt({
   linkify: true,   // bare links need a scheme (fuzzyLink off below), so README.md stays text
   typographer: false,
   highlight(code, lang) {
-    const name = (lang || "").trim().split(/\s+/)[0].toLowerCase();
-    if (name && hljs.getLanguage(name)) {
+    if (lang && hljs.getLanguage(lang)) {   // see fenceLang
       try {
-        return `<pre class="hl"><code class="language-${escapeHtml(name)}">` +
-          hljs.highlight(code, { language: name, ignoreIllegals: true }).value + "</code></pre>";
+        return `<pre class="hl"><code class="language-${escapeHtml(lang)}">` +
+          hljs.highlight(code, { language: lang, ignoreIllegals: true }).value + "</code></pre>";
       } catch { /* fall through to plain */ }
     }
     return "";   // markdown-it escapes it and wraps it in <pre><code>
@@ -176,10 +175,12 @@ md.core.ruler.push("data_line", (state) => {
     if (t.map && t.type === "fence" && t.level === 0) t.attrSet("data-line", String(t.map[0]));
   }
 });
+// The language of a fence, like the desktop: of "js title=...", "rust,ignore", "js{1,3}" and "{.python ...}" only the name.
+const fenceLang = (info) => info.trim().match(/^(?:\{ *(?=\.))?\.?([\p{L}\p{N}_#.+-]*)/u)[1].toLowerCase();
 const fence = md.renderer.rules.fence;
 md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
   const line = tokens[idx].attrGet("data-line");
-  const lang = tokens[idx].info.trim().toLowerCase();
+  const lang = tokens[idx].info = fenceLang(tokens[idx].info);
   if (lang === "math" || lang === "mermaid") {   // a display formula / a diagram (see app.js renderMath, renderMermaid)
     const cls = lang === "math" ? "math-block" : "mermaid-block";
     return `<div class="${cls}"${line !== null ? ` data-line="${line}"` : ""}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;

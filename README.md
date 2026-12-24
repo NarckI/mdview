@@ -60,6 +60,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Use **☰ → Bookmarks** to toggle the current spot, jump to a saved line or remove all bookmarks for
   this file. In Edit, the caret sets the spot. Android has **Bookmark this spot** and a ✕ beside each
   drawer entry. Each file keeps its 100 most recent bookmarks locally. Line numbers stay fixed after edits.
+- Code blocks as on GitHub: also indented inside lists and footnotes, and with extra words after the language
+  (` ```js title="a.js" `). Diagrams and formulas work there too
 - Math with KaTeX (bundled, works offline), following GitHub's rules: `$x^2$` and `` $`x^2`$ `` inline, `$$...$$`
   and ` ```math ` blocks for display. Dollar amounts such as "$5 and $10" stay text; write `\$` for a plain dollar
 - Mermaid diagrams in ` ```mermaid ` blocks (bundled, works offline; flowcharts, sequence, class, state, pie,

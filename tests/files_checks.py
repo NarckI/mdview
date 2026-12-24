@@ -51,3 +51,21 @@ def files_checks(M, w, folder, check, insert, save_dialog):
     check(opened is not None and Path(folder, "free.md").read_text() == "converted\n", "converting to a free name works")
     w.close_doc(opened)
     w.close_doc(d)
+
+
+def colour_checks(M, w, folder, check, insert, until, tags):
+    """The editor's colours of a code block in a list; tags(doc, line, column) are the names of the colours there."""
+    path = Path(folder, "list-code.md")
+    path.write_text("- one\n\n  ```js title=\"a\"\n  # x\n  ```\n\n- two\n- ```py\n  y\n  ```\n\n# end\n")
+    want = [{"md-marker"}, {"md-fence"}, {"md-fence"}, {"md-fence"}, {"md-marker"}, {"md-marker"}, {"md-fence"}, {"md-h"}]
+
+    def seen(d):
+        return [set(tags(d, *at)) for at in ((0, 0), (2, 3), (3, 2), (4, 2), (6, 0), (7, 0), (7, 2), (11, 0))]
+    d = w.open_path(str(path))
+    insert(d)
+    check(until(lambda: d.fence_map.text == d.text() and seen(d) == want), f"code blocks in a list are coloured as code in the editor {seen(d)}")
+    with patch.object(M, "HL_MAX_CHARS", 0):   # as in a long file, where only the lines on screen are coloured
+        insert(d)
+        check(until(lambda: d.fences and seen(d) == want) and d.fence_map.text == d.text(), f"and in a long file {seen(d)} {d.fences}")
+    d.save()
+    w.close_doc(d)

@@ -789,11 +789,13 @@ with open(p, "rb") as f:
 
 from save_as_checks import save_as_checks
 save_as_checks(w, D, check, lambda d: d.editor.insertPlainText("more"))
-from files_checks import files_checks
+from files_checks import files_checks, colour_checks
 from unittest.mock import patch
 from PySide6.QtWidgets import QFileDialog
 files_checks(M, w, D, check, lambda d: d.editor.insertPlainText("more"),
              lambda path: patch.object(QFileDialog, "getSaveFileName", lambda *a: (path, "")))
+colour_checks(M, w, D, check, lambda d: d.editor.appendPlainText("more"), until,
+              lambda d, line, column: [n for a, b, n in d.hl_lines.get(line, []) if a <= column < b])
 from single_window_checks import single_window_checks
 single_window_checks(w, M, SRC, "qt", D, check, until)
 from disk_change_checks import disk_change_checks

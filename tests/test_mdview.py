@@ -339,7 +339,8 @@ class ScanTree(unittest.TestCase):
         self.assertEqual(kinds(tree[0][2][0][2]), [(0, "p"), (1, "ul")])
 
     def test_bad_fence_opener_is_text(self):
-        self.assertEqual(kinds(M.scan_tree("~~~:\nx\n~~~\n")[0])[0], (0, "p"))
+        self.assertEqual(kinds(M.scan_tree("```a`b\nx\n```\n")[0])[0], (0, "p"))
+        self.assertEqual(kinds(M.scan_tree("~~~:\nx\n~~~\n")[0]), [(0, "code")])   # any words may follow, as on GitHub
 
     def test_keys(self):
         self.assertEqual(M.block_key("The [meson][meson] **build** system"), "the meson build")
@@ -663,8 +664,7 @@ class Colouring(unittest.TestCase):
         pieces = ["# h", "para *it* **b**", "```py", "```", "> q", "- l", "    ind", "", "", "x | y", "|---|"]
         for _ in range(300):
             text = "\n".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 80)))
-            fences = M.fence_ranges(text)
-            ends = [e for _, e in fences]
+            fences, ends = M.FenceMap().update(text)
             self.assertEqual(sorted(M.window_spans(text, 0, fences, ends)), sorted(M.md_spans(text)))
             # a window in the middle colours fenced code it starts inside of
             a = rnd.randint(0, len(text))

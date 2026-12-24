@@ -22,7 +22,7 @@ def page_checks(w, M, folder, check, until, js, live):
     trap_checks(open_md, check, until, js, live)
     html_checks(w, open_md, check, until, js, live)
     link_checks(w, open_md, check, until, js, live)
-    sync_checks(w, open_md, check, js)
+    sync_checks(w, M, open_md, check, js)
     find_checks(w, open_md, check, until, js)
     theme_checks(w, folder, check, until, js)
     late_scroll_checks(w, open_md, check, until, js)
@@ -145,7 +145,7 @@ def link_checks(w, open_md, check, until, js, live):
     check(until(lambda: (js(d, "return typeof mdTag === 'function' ? scrollY : 0") or 0) > 1000, 8), "page: a link to <a name> in another file")
 
 
-def sync_checks(w, open_md, check, js):
+def sync_checks(w, M, open_md, check, js):
     filler = "\n\n".join("Paragraph %d." % i for i in range(200))
     for name, block in (("style", "<style>\n.zz { color: red }\n</style>"), ("hidden", "<div style=\"display:none\">x</div>"),
                         ("absolute", "<div style=\"position:absolute; top:9000px\">x</div>")):
@@ -154,6 +154,55 @@ def sync_checks(w, open_md, check, js):
         off = [js(d, "MD.pts = null; mdScroll(%d, .5); return [...document.querySelectorAll('p')].find(p => p.textContent === "
                      "'Paragraph %d.').getBoundingClientRect().top" % (text.split("\n").index("Paragraph %d." % n), n)) for n in (100, 30)]
         check(all(isinstance(y, (int, float)) and abs(y) < 5 for y in off), "page: scroll sync with a %s block: %r" % (name, off))
+    text = LISTS % filler
+    d = open_md("page-sync-list.md", text)
+    source = text.split("\n")
+    want = [n for n, line in enumerate(source) if line.strip() in ("```bash", '```js title="a.js"', "- ```", "```mermaid")]
+    got = js(d, "return mdAnchors().filter(a => a[2] === 'code').map(a => a[0])")
+    check(got == want, "page: code blocks in lists have their lines: %r, not %r" % (got, want))
+    line = source.index("   # step 2")
+    off = js(d, "MD.pts = null; mdScroll(%d, .5); return [...document.querySelectorAll('pre')].find(p => p.textContent.includes("
+                "'step 2')).getBoundingClientRect().top" % (line - 1))
+    check(isinstance(off, (int, float)) and abs(off) < 40, "page: scroll sync to a code block in a list: %r" % off)
+    check([row[-1] for row in M.document_headings(text)] == [0, source.index("## After")], "page: comments in code aren't headings")
+
+
+LISTS = """# Lists
+
+%s
+
+1. First
+
+   ```bash
+   # step 1
+   - x
+   ```
+
+2. Second
+   ```bash
+   # step 2
+
+   | a | b |
+   ```
+   and text
+
+    - Deeper
+
+        ```js title="a.js"
+        [x]: y
+        ```
+
+- ```
+  1. x
+  ```
+
+  ```mermaid
+  graph TD
+  ```
+
+## After
+
+""" + "text\n\n" * 60
 
 
 FIND = """# Find
