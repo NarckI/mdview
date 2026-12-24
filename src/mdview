@@ -10994,7 +10994,9 @@ def run_qt(argv, single=False):
             self.shown = None                 # the path whose page the preview holds
             self.back, self.fwd = [], []      # files visited before / after this one in this tab
             self.untitled = "untitled"
-            self.pending_text = None          # body to put in by script once a page over HTML_LIMIT has loaded
+            self.pending_text = None          # text of a page that is still loading
+            self.pending_body = None          # its body, if it is over HTML_LIMIT and has to go in by script
+            self.crashed, self.page_lost = 0.0, False   # when the page's process last died; if nothing is shown since
             self.hl_lines, self.formats, self.hl_blocks = {}, {}, 1
             self.match_spans, self.cur_span = [], None   # find matches in the editor (UTF-16)
 
@@ -11026,6 +11028,7 @@ def run_qt(argv, single=False):
             self.view.setPage(self.page)
             self.view.setAcceptDrops(False)
             self.page.loadFinished.connect(self.on_load_finished)
+            self.page.renderProcessTerminated.connect(self.on_page_crash)
             self.page.setBackgroundColor(QColor("#0d1117" if win.is_dark() else "#ffffff"))
 
             self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -11118,9 +11121,9 @@ def run_qt(argv, single=False):
             """Show `text` rendered as a whole page."""
             body = render_body(text, show_front=self.win.settings["show_front"])
             html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self, body)
-            self.pending_text = None
+            self.pending_text, self.pending_body = text, None
             if QUrl.toPercentEncoding(html).size() > HTML_LIMIT:
-                self.pending_text, self.pending_body = text, body
+                self.pending_body = body
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
             self.reading_ready = self.updating_preview = False
@@ -11332,7 +11335,12 @@ def run_qt(argv, single=False):
                 self.text_cache = text
             self.update_label()
             self.win.on_doc_edited(self)
-            if large != self.large:   # crossed the large-file threshold: lay the page out afresh
+            if self.page_lost:
+                self.large = large
+                if not large:
+                    self.ensure_buffer()
+                self.show_page()
+            elif large != self.large:   # crossed the large-file threshold: lay the page out afresh
                 self.large = large
                 if large:
                     self.start_render(text)
@@ -11447,15 +11455,49 @@ def run_qt(argv, single=False):
             self.watch_input()
             if not ok:
                 return
+            # Changes made while the page was loading went to the page before it: the theme and edits.
+            theme = self.win.page_theme()
+            self.js("var h=document.documentElement; if(h.getAttribute('data-theme')!='%s')h.setAttribute('data-theme','%s')"
+                    % (theme, theme))
             if self.pending_text is not None:
-                text, self.pending_text = self.pending_text, None
-                body, self.pending_body = self.pending_body, None
-                self.live_html(text, body)
+                given, body, text = self.pending_text, self.pending_body, self.current_text()
+                self.pending_text = self.pending_body = None
+                if text != given:
+                    self.live_html(text)
+                elif body is not None:
+                    self.live_html(text, body)
             if not self.large:
                 self.page_ready()
             if self.large and not self.shell_ready:
                 self.shell_ready = True
                 self.flush_chunks()
+
+        def on_page_crash(self, status, code):
+            """The process that shows the page died (out of memory, a bug): show the page again, but only once if it
+            keeps dying. Then Reload tries again."""
+            if self.closed or status == QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus:
+                return
+            self.reading_ready = self.card_keys = False
+            job, now = self.win.print_job, time.monotonic()
+            if job and job.doc is self:
+                QTimer.singleShot(0, lambda: job.finish("Preview unavailable. Please try again."))
+            self.page_lost, again = True, self.crashed and now - self.crashed < 60
+            self.crashed = now
+            if not again:
+                QTimer.singleShot(0, self.show_page)
+
+        def show_page(self):
+            """Lay the whole page out again."""
+            if self.closed or not self.page_lost:
+                return
+            self.page_lost = False
+            self.pending_place = self.pending_place or [self.reading_line, 0]
+            if self.repo:
+                self.view.setHtml(self.repo_shell(self.win.page_theme()), QUrl("https://mdview.invalid/"))
+            elif self.large:
+                self.start_render(self.current_text())
+            else:
+                self.load_html(self.current_text(), self.title())
 
         def on_navigate(self, url, clicked, newtab):
             """Links: Markdown files open in mdview; web and e-mail links in the default app; anything

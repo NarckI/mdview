@@ -14,5 +14,60 @@ def page_size_checks(w, D, check, until, js):
         w.close_doc(d)
 
 
-def qt_checks(w, D, check, until, js):
+def loading_checks(w, D, check, until, js, pump):
+    """The theme and the text can change while a page is still loading. That went to the page before it and was lost."""
+    from PySide6.QtGui import QTextCursor
+    path = os.path.join(D, "loading.md")
+    with open(path, "w") as f:
+        f.write("# Loading\n\n" + "some words and *more*\n\n" * 3000)
+    theme = lambda: js(d, "return document.documentElement.getAttribute('data-theme')")
+    old = w.theme
+    w.set_theme("light")
+    d = w.open_path(path)
+    w.set_theme("dark")
+    check(until(lambda: d.reading_ready, 30) and until(lambda: theme() == "dark", 3), "theme changed while a page loads")
+    w.set_theme(old)
+    w.close_doc(d)
+    d = w.open_path(path)
+    QTextCursor(d.editor.document()).insertText("# Typed\n\n")
+    d.on_preview_timer()   # as after 250 ms, with the page still loading
+    check(not d.reading_ready, "the page is still loading")
+    until(lambda: d.reading_ready, 30)
+    check(until(lambda: js(d, "return document.querySelector('h1').textContent") == "Typed", 3), "text typed while a page loads is shown")
+    d.editor.document().setModified(False)
+    w.close_doc(d)
+
+
+def crash_checks(w, D, check, until, js, pump):
+    """The page's process can die. The tab stayed blank for good, even after Reload."""
+    import signal
+    if os.name != "posix":
+        return
+    path = os.path.join(D, "crash.md")
+    with open(path, "w") as f:
+        f.write("# Crash\n\n" + "line\n\n" * 300)
+    d = w.open_path(path)
+    until(lambda: d.reading_ready, 30)
+    title = lambda: js(d, "return document.querySelector('h1').textContent") if d.reading_ready else None
+    js(d, "scrollTo(0, 3000); return 1")
+    until(lambda: d.reading_line > 10, 5)
+    line = d.reading_line
+
+    def crash():
+        os.kill(d.page.renderProcessPid(), signal.SIGKILL)
+        return until(lambda: not d.reading_ready, 5)
+    check(crash() and until(lambda: title() == "Crash", 15), "a page whose process died is shown again")
+    check(until(lambda: abs(d.reading_line - line) < 5 and d.reading_line > 10, 5), "at the same place")
+    crash()
+    pump(0.5)
+    check(not d.reading_ready, "not over and over if it keeps dying")
+    w.select(d)
+    w.reload()
+    check(until(lambda: title() == "Crash", 15), "Reload shows it again")
+    w.close_doc(d)
+
+
+def qt_checks(w, D, check, until, js, pump):
     page_size_checks(w, D, check, until, js)
+    loading_checks(w, D, check, until, js, pump)
+    crash_checks(w, D, check, until, js, pump)
