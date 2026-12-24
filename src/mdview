@@ -169,6 +169,7 @@ table { border-collapse:collapse; display:block; overflow:auto; }
 th,td { border:1px solid var(--border); padding:6px 13px; }
 tr:nth-child(2n) { background:var(--code); }
 li.task-item { list-style:none; } li.task-item input.task { margin:0 .35em 0 -1.4em; vertical-align:middle; }
+li.task-item input.task:enabled { cursor:pointer; }
 .footnote { font-size:85%; color:var(--muted); } .footnote hr { margin:24px 0 16px; }
 table.front-matter { font-size:85%; margin:0 0 16px; color:var(--muted); }
 table.front-matter th { text-align:left; vertical-align:top; white-space:nowrap; }
@@ -228,13 +229,123 @@ function mdAll(sel) { return DOM.querySelectorAll(MDROOT, sel); }
    <meta http-equiv="refresh">, which would replace the page with an empty one. */
 var MDRAW = document.implementation.createHTMLDocument('');
 function mdSet(el, html) {
-  var box = MDRAW.createElement('article'), meta, n;
+  var box = MDRAW.createElement('article'), meta, n, at, tasks = mdTaskRead(html);
+  if (tasks && el._bare === tasks.bare) { el._tasks = tasks; mdTaskShow(el); return; }   /* only ticks: nothing moves */
   box.innerHTML = html;
   meta = box.querySelectorAll('meta[http-equiv]');
   for (n = 0; n < meta.length; n++) meta[n].remove();
+  if (tasks) mdTaskEnable(box);
+  at = mdTaskFocus();
   el.textContent = '';
   while ((n = box.firstChild)) el.appendChild(n);
+  el._tasks = tasks; el._bare = tasks ? tasks.bare : null;
+  mdTaskRefocus(at);
 }
+/* Task boxes. Python writes the line of a box in data-mdtask (and nothing else in a document can have that attribute, see
+   task_boxes). mdTaskEnable() moves it to MDT.lines, so nothing that is added to the page later counts either. A click
+   is posted with the key of the text this page shows and the wanted state; Python changes the text only if both fit.
+   ticks: those that the text of the page doesn't have yet, so that a preview that was already on its way doesn't undo them. */
+var MDT = {key: '', lines: new WeakMap(), ticks: [], n: 0, press: null, mouse: false};
+function mdTaskRead(html) {   /* {bare: html without the states, on: {line: ticked}}, or null without boxes */
+  var on = {};
+  if (html.indexOf(' data-mdtask="') < 0) return null;
+  return {on: on, bare: html.replace(/( data-mdtask="(\\d+)" disabled)( checked)?/g, function (m, rest, line, ticked) {
+    on[line] = !!ticked; return rest;
+  })};
+}
+function mdTaskSame(el, html) { var t = mdTaskRead(html); return !!t && t.bare === el._bare; }
+function mdTaskEnable(root) {
+  var boxes = DOM.querySelectorAll(root, 'input[data-mdtask]'), i, b;
+  for (i = 0; i < boxes.length; i++) {
+    b = boxes[i];
+    MDT.lines.set(b, +DOM.getAttribute(b, 'data-mdtask'));
+    b.removeAttribute('data-mdtask'); b.disabled = false;
+    b.setAttribute('aria-label', mdTaskName(b));
+  }
+}
+function mdTaskName(box) {   /* the item's own text, without the lists and blocks below it */
+  var t = '', n = box;
+  while (t.length < 300 && (n = DOM.nextSibling(n)) && !/^(P|UL|OL|DL|DIV|PRE|TABLE|BLOCKQUOTE|HR)$/.test(DOM.nodeName(n)))
+    if (!/^(style|script|template|#comment)$/i.test(DOM.nodeName(n))) t += DOM.textContent(n);
+  return t.replace(/\\s+/g, ' ').trim().slice(0, 300) || 'Task';
+}
+function mdTaskLine(box) {   /* its line in the whole document */
+  var art = mdArticle(), el = box, up;
+  while ((up = DOM.parentNode(el)) && up !== art) el = up;
+  return MDT.lines.get(box) + (up && el._l || 0);
+}
+function mdTaskAll() { return Array.prototype.filter.call(mdAll('input.task'), function (b) { return MDT.lines.has(b); }); }
+function mdTaskShow(el) {
+  mdTaskAll().forEach(function (b) { if (DOM.contains(el, b)) b.checked = el._tasks.on[MDT.lines.get(b)]; });
+}
+function mdTaskFocus() {   /* the box that has the focus, to find it again in the new page */
+  var b = DOM.activeElement(document);
+  return b && MDT.lines.has(b) ? {box: b, line: mdTaskLine(b), name: DOM.getAttribute(b, 'aria-label')} : null;
+}
+function mdTaskRefocus(at) {
+  if (!at || DOM.activeElement(document) === at.box) return;
+  mdTaskAll().forEach(function (b) {
+    if (mdTaskLine(b) === at.line && DOM.getAttribute(b, 'aria-label') === at.name) b.focus({preventScroll: true});
+  });
+}
+function mdTaskSet(line, on) { mdTaskAll().forEach(function (b) { if (mdTaskLine(b) === line) b.checked = on; }); }
+function mdTaskKey(key, done) {   /* after each change of the page: the text it shows now, with the ticks up to `done` */
+  MDT.key = key; MDT.n = Math.max(MDT.n, done);
+  MDT.ticks = MDT.ticks.filter(function (t) { return t.n > done; });
+  MDT.ticks.forEach(function (t) { mdTaskSet(t.line, t.on); });
+}
+function mdTaskBack(n) {   /* Python didn't take this one */
+  MDT.ticks = MDT.ticks.filter(function (t) { if (t.n === n) mdTaskSet(t.line, !t.on); return t.n !== n; });
+}
+function mdTaskPost(m) {
+  var w = window.webkit, h = w && w.messageHandlers && w.messageHandlers.task;
+  if (h) h.postMessage(JSON.stringify(m));
+  return !!h;
+}
+/* Styles in a document must not make another click tick a box: it has to be small, visible and under the pointer. */
+function mdTaskSeen(box, e) {
+  var r = DOM.getBoundingClientRect(box);
+  MDN.styles = new Map();
+  if (r.width > 40 || r.height > 40 || mdNoteStyle(box).gone || getComputedStyle(box).visibility !== 'visible') return false;
+  return !MDT.mouse || (!e.clientX && !e.clientY) ||   /* 0, 0: a screen reader clicks */
+         (e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2);
+}
+window.addEventListener('mousedown', function (e) {
+  MDT.press = e.isTrusted && !e.button ? e.target : null; MDT.mouse = true;
+}, true);
+window.addEventListener('keydown', function (e) {
+  MDT.press = e.isTrusted && e.key === ' ' ? e.target : null; MDT.mouse = false;
+}, true);
+/* On the window, so before every other listener: a link around the box isn't followed. */
+window.addEventListener('click', function (e) {
+  var box = e.target, press = MDT.press, t;
+  MDT.press = null;   /* a click on a label is followed by one on its box, which nobody pressed */
+  if (!MDT.lines.has(box)) return;
+  e.stopImmediatePropagation();
+  t = {n: MDT.n + 1, line: mdTaskLine(box), on: box.checked};
+  if (!e.isTrusted || press !== box || !MDT.key || !mdTaskSeen(box, e) ||
+      !mdTaskPost({op: 'tick', key: MDT.key, line: t.line, on: t.on, n: t.n})) { e.preventDefault(); return; }
+  MDT.n++;
+  MDT.ticks.push(t);
+}, true);
+/* Undo and redo reach the page when the preview has the focus. */
+document.addEventListener('keydown', function (e) {
+  var mac = /^Mac/.test(navigator.platform), k = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : (e.code || '').slice(-1).toLowerCase();
+  if (!e.isTrusted || !MDT.key || e.altKey || !(mac ? e.metaKey : e.ctrlKey) || !(k === 'z' || (k === 'y' && !mac)) ||
+      !(e.target instanceof Element) || mdNoteOwn(e.target) ||
+      DOM.closest(e.target, 'textarea, select, input:not([type="checkbox"]), [contenteditable]')) return;
+  e.preventDefault();
+  mdTaskPost({op: k === 'y' || e.shiftKey ? 'redo' : 'undo'});
+});
+/* On paper they look as they always did. */
+['beforeprint', 'afterprint'].forEach(function (name) {
+  window.addEventListener(name, function () {
+    var at = mdTaskFocus() || MDT.printed;
+    mdTaskAll().forEach(function (b) { b.disabled = name === 'beforeprint'; });
+    MDT.printed = name === 'beforeprint' ? at : null;
+    if (!MDT.printed) mdTaskRefocus(at);
+  });
+});
 /* What a link to #id shows: also <a name="id">, as in many older documents. */
 function mdTarget(id) {
   var el = DOM.getElementById(document, id) || DOM.getElementById(document, id.toLowerCase()), as, i;
@@ -501,9 +612,13 @@ function mdSplice(at, del, items, starts, total, msg) { mdSplices([[at, del, ite
 /* Several splices at once: ops = [[at, del, items]], positions before any of them, last first. */
 function mdSplices(ops, starts, total, msg) {
   var a = mdArticle(); if (!a) return;
-  var secs = a.children, k;
+  var secs = a.children, k, focus = mdTaskFocus();
   for (var o = 0; o < ops.length; o++) {
     var at = ops[o][0], del = ops[o][1], items = ops[o][2], ref = secs[at + del] || null;
+    if (del === 1 && items.length === 1 && secs[at] && secs[at]._bare && mdTaskSame(secs[at], items[0][0])) {
+      mdSet(secs[at], items[0][0]); secs[at]._b = items[0][1]; secs[at]._l = items[0][2];
+      continue;
+    }
     for (k = 0; k < del && secs[at]; k++) a.removeChild(secs[at]);
     for (k = 0; k < items.length; k++) {
       var s = DOM.createElement(document, 'section');
@@ -512,6 +627,7 @@ function mdSplices(ops, starts, total, msg) {
     }
   }
   if (starts) for (k = 0; k < starts.length && k < secs.length; k++) secs[k]._l = starts[k];
+  mdTaskRefocus(focus);
   MD.chunked = true; MD.tree = null; MD.total = total; MD.anchors = null; MD.pts = null;
   mdDecorate();
   mdStatus(msg || '');
@@ -1913,6 +2029,7 @@ def gfm_extension():
 
         def block(self, info, code):
             """The placeholder of one block."""
+            code = [drop_marks(x, self.md.task_marks) for x in code]
             if len(code) == 1 and drawn_fence(info) and MATH_TOKEN_RE.fullmatch(code[0].strip()):
                 return code[0].strip()   # math_extract has its source; math_restore puts it back
             marks = "~" * max([3] + [len(x) - len(x.lstrip("~")) + 1 for x in code])
@@ -2035,13 +2152,64 @@ def gfm_extension():
     return _gfm_ext
 
 
-TASK_RE = re.compile(r"<li>(\n?<p>)?\[([ xX])\][ \t]")
+TASK_RE = re.compile("<li>(\n?<p>)?([\U00100000-\U0010fffd]?)\\[([ xX])\\][ \t]")
+TASK_MARK_RE = re.compile("[\U00100000-\U0010fffd]")   # private characters, which no font uses
+TASK_LINE_RE = re.compile(r"[ \t>]*(?:(?:[*+-]|\d{1,9}[.)])[ \t]+(?:>[ \t>]*)?)+(?=\[[ xX]\][ \t])")
+TASK_NAME_RE = re.compile("(data)-(mdtask)", re.I)
 
 
-def task_boxes(body):
-    """GitHub task lists: "- [ ] x" / "- [x] x" items get a (read-only) checkbox."""
-    return TASK_RE.sub(lambda m: '<li class="task-item">%s<input type="checkbox" class="task" disabled%s> '
-                       % (m.group(1) or "", "" if m.group(2) == " " else " checked"), body)
+def mark_tasks(text, count, front):
+    """(text, {mark: line}): a private character before the "[ ]" of every line that looks like a task, up to line `count`.
+    It goes through Markdown with the text, so task_boxes knows which line a box comes from, and only what really became
+    a box gets one: no second opinion about lists, code or raw HTML is needed."""
+    if "[ ]" not in text and "[x]" not in text and "[X]" not in text:
+        return text, {}
+    fm = front_matter(text) if front else None
+    lines, used, marks = text.split("\n"), set(TASK_MARK_RE.findall(text)), {}
+    free = (c for c in map(chr, range(0x100000, 0x10fffe)) if c not in used)
+    for n in range(fm[1] if fm else 0, min(count, len(lines))):
+        m = TASK_LINE_RE.match(lines[n]) if "] " in lines[n] or "]\t" in lines[n] else None
+        mark = next(free, None) if m else None
+        if mark:
+            marks[mark] = n
+            lines[n] = m.group() + mark + lines[n][m.end():]
+    return "\n".join(lines), marks
+
+
+def drop_marks(text, marks):
+    return TASK_MARK_RE.sub(lambda m: "" if m.group() in marks else m.group(), text) if marks else text
+
+
+def task_boxes(body, marks=None):
+    """GitHub task lists: "- [ ] x" / "- [x] x" items get a checkbox. It is disabled; with `marks` (see mark_tasks) it
+    also says its line, and mdSet in the page lets the user tick it. Nothing else in the page may say so: the same
+    attribute in raw HTML gets an entity in its name, which reads the same as text but isn't one in a name."""
+    if marks is not None:
+        body = TASK_NAME_RE.sub(r"\1&#45;\2", body)
+
+    def box(m):
+        mark = m.group(2)
+        if mark and mark not in (marks or ()):
+            return m.group()
+        return '<li class="task-item">%s<input type="checkbox" class="task"%s disabled%s> ' % (
+            m.group(1) or "", ' data-mdtask="%d"' % marks[mark] if mark else "", "" if m.group(3) == " " else " checked")
+    return drop_marks(TASK_RE.sub(box, body), marks)
+
+
+def task_mark(text, line):
+    """Where the " " or "x" of the task on this line is in the text, or None if there is none."""
+    start = 0
+    for _ in range(line):
+        start = text.find("\n", start) + 1
+        if not start:
+            return None
+    m = TASK_LINE_RE.match(text, start)
+    return m.end() + 1 if m else None
+
+
+def text_key(text):
+    """Names a version of a text for the page: a document can't guess it."""
+    return "%x" % (hash(text) & 0xffffffffffffffff)
 
 
 MATH_TOKEN = "\x1aM%d\x1a"
@@ -2291,12 +2459,15 @@ def lib_js(name):
     return js
 
 
-def render_body(text, front=True, show_front=True, notes=None):
-    """HTML of a document. front: the text starts the document, so it may open with front matter."""
+def render_body(text, front=True, show_front=True, notes=None, tasks=None, marks=None):
+    """HTML of a document. front: the text starts the document, so it may open with front matter. tasks: for the preview,
+    how many of the lines are the document's own and can have boxes to tick (0 = none); marks: see mark_tasks."""
+    if tasks is not None and marks is None:
+        text, marks = mark_tasks(text, tasks, front)
     fm = front_matter(text) if front else None
     if fm:
         rest = text.split("\n", fm[1])
-        body = render_body(rest[fm[1]] if len(rest) > fm[1] else "", False, notes=notes)
+        body = render_body(rest[fm[1]] if len(rest) > fm[1] else "", False, notes=notes, tasks=tasks, marks=marks)
         return (front_table(fm[0]) if show_front else "") + body
     text, maths = math_extract(protect_anchor_pipes(text))
     exts = ["fenced_code", "tables", "sane_lists", "footnotes", gfm_extension()]
@@ -2312,6 +2483,7 @@ def render_body(text, front=True, show_front=True, notes=None):
     md = markdown.Markdown(extensions=exts,
                            extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
     md.math_sources = [source for _, _, source in maths]
+    md.task_marks = marks
     if notes:
         # Use the native inline processor for escaping, numbering and duplicate IDs.
         extension.footnotes.update(dict.fromkeys(notes.labels, ""))
@@ -2321,7 +2493,7 @@ def render_body(text, front=True, show_front=True, notes=None):
         if not notes.tail:
             md.treeprocessors.deregister("footnote")
     body = md.convert(text)
-    return show_unclosed(task_boxes(add_heading_ids(math_restore(body, maths).replace(ANCHOR_PIPE, "|"))))
+    return show_unclosed(task_boxes(add_heading_ids(math_restore(body, maths).replace(ANCHOR_PIPE, "|")), marks))
 
 
 SWALLOW_RE = re.compile(r"<!--.*?-->|<(title|textarea|style|script|xmp|iframe|noembed|noframes|noscript|plaintext|select|template)"
@@ -3151,7 +3323,7 @@ def document_head(title, attr, csp):
 
 def render(text, title="Markdown", theme="auto", width="normal", doc=None, body=None):
     if body is None:
-        body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
+        body = doc.page_body(text) if doc else render_body(text)
     nonce, head = page_head(title, page_attrs(theme, width), getattr(doc, "repo", None))
     code = json.dumps(body).replace("<", "\\u003c")   # nothing in it can end the script
     return (f"{head}<body><article></article>"
@@ -3364,7 +3536,7 @@ def render_chunk(chunk, refs, line, show_front=True, notes=None):
         refs_key = refs + "\0notes" + json.dumps(notes.dependencies)
     else:
         refs_key = refs
-    key = _render_key(chunk, refs_key + ("\0hidden" if not show_front else "") + ("\0front" if line == 0 else ""))
+    key = _render_key(chunk, refs_key + "\0tasks" + ("\0hidden" if not show_front else "") + ("\0front" if line == 0 else ""))
     hit = _render_mem.get(key)
     path = os.path.join(RENDER_CACHE_DIR, key)
     if hit is None:
@@ -3379,7 +3551,8 @@ def render_chunk(chunk, refs, line, show_front=True, notes=None):
             source = chunk
             if notes and notes.tail:
                 source += "\n\n" + notes.tail
-            body = render_body(source + "\n\n" + refs if refs else source, line == 0, show_front, notes)
+            body = render_body(source + "\n\n" + refs if refs else source, line == 0, show_front, notes,
+                               chunk.count("\n") + 1)   # not the footnotes at the end: their lines are elsewhere
         except Exception as e:   # keep going rather than leave the page half empty
             log_error("Render chunk: " + type(e).__name__)
             return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0, show_front)[0], line]
@@ -4807,7 +4980,7 @@ def tag_call(text, body=None, doc=None):
     tree, total = scan_tree(text, show_front=doc is None or doc.win.settings["show_front"])
     if doc is not None:
         doc.set_headings(heading_rows(body, tree))
-    return "mdTag(%s,%d);" % (json.dumps(tree, separators=(",", ":")), total)
+    return "mdTag(%s,%d);%s" % (json.dumps(tree, separators=(",", ":")), total, doc.task_script(text) if doc else "")
 
 
 # ---------- find & replace (plain text or regular expressions) ----------
@@ -7826,7 +7999,7 @@ class GitHubTree:
         if path not in self.markdown:
             raise GitHubError("Markdown file not found in this repository.")
         text, fmt = decode_doc(self.read(path, 5))
-        body = render_body(text, show_front=show_front)
+        body = render_body(text, show_front=show_front, tasks=0)
         parser = GitHubImages()
         parser.feed(body)
         images, warning = {}, ""
@@ -7866,6 +8039,7 @@ class ReadingDoc:
 
     repo = repo_path = None
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
+    hl_missed = False    # a large text wasn't coloured, because its editor is hidden
     disk_newer = False   # another program changed the file while this tab has unsaved edits (tab shows a warning)
 
     changes = None       # Changes: what is marked in this tab, for the text on screen
@@ -7882,6 +8056,12 @@ class ReadingDoc:
     left_draft = None    # Comment: the draft it had when it left its last document (see leave_draft)
     card_keys = False    # the card or the list of comments in the page takes the keys
     card_wanted = False  # opened with the keyboard: move the focus there
+
+    tick_text = None     # the text after the last ticked box, and
+    tick_keys = {}       # {text_key: number of the last tick in it} for the versions that differ from it only by ticks
+    tick_last = 0        # the number of the last tick the page told us about
+    body_memo = (None,), ""   # what page_body rendered last: ((text_key, ...), html)
+    tick_undo = tick_redo = frozenset()   # {(undo steps, text_key)} where undo / redo is about a tick
 
     def current_text(self):
         return self.text() if self.ready else self.text_cache
@@ -7900,6 +8080,7 @@ class ReadingDoc:
 
     def reload_changes(self, text):
         """The file changed on disk, or the user asked to load it again."""
+        self.js("if(window.MDT)mdArticle()._bare=null")   # lay it out again: pictures can be new, too
         self.move_comments(text)
         if not self.load_failed:
             self.win.adopt_comments(self)   # a document that had no file until now
@@ -8152,6 +8333,72 @@ class ReadingDoc:
                         "They can't be brought back." if n > 1 else "It can't be brought back.", "Remove", "Cancel", True):
             self.win.change_comments(key, ("delete", ids), self)
 
+    # Task boxes in the preview. A tick is an ordinary edit; the page's text can be older than ours (see MDT in the page).
+    def page_body(self, text):
+        """HTML of the text for the page of this tab."""
+        tasks = 0 if self.repo or self.load_failed else text.count("\n") + 1
+        key = text_key(text), self.win.settings["show_front"], tasks
+        if self.body_memo[0] != key:
+            self.body_memo = key, render_body(text, show_front=key[1], tasks=tasks)
+        return self.body_memo[1]
+
+    def tick_body(self, was, line, on):
+        """The page of the text after a tick without rendering it again, which takes a second for 200 KB."""
+        (key, *how), body = self.body_memo
+        if key != text_key(was) or re.search(r"^ {0,3}\[x\]:", was, re.I | re.M):   # "[x]" can be a link there
+            return
+        body, n = re.subn(r'( data-mdtask="%d" disabled)(?: checked)?' % line, r"\1" + " checked" * on, body)
+        self.body_memo = ((text_key(self.tick_text), *how), body) if n == 1 else ((None,), "")
+
+    def task_script(self, text):
+        """Script that tells the page which text it shows now, and so which of its ticks are in it."""
+        if self.repo or self.load_failed:
+            return ""
+        key = text_key(text)
+        done = self.tick_keys.get(key, self.tick_last) if self.current_text() == self.tick_text else self.tick_last
+        return "mdTaskKey('%s',%d);" % (key, done)
+
+    def on_task(self, data):
+        """A box was ticked in the page, or Ctrl+Z pressed there."""
+        try:
+            msg = json.loads(data)
+            op, key, line, on, n = (msg.get(k) for k in ("op", "key", "line", "on", "n"))
+        except (ValueError, TypeError, AttributeError):
+            return
+        if self.repo or self.load_failed or self not in self.win.docs:
+            return
+        if op in ("undo", "redo"):
+            self.step_ticks(op == "undo")
+        elif op == "tick" and type(line) is type(n) is int and line >= 0 and type(on) is bool:
+            self.tick(key, line, on, n)
+
+    def tick(self, key, line, on, n):
+        """Tick (on) or untick the box on this line of the text with this key. Another edit since then: nothing happens."""
+        text = self.current_text()
+        if text != self.tick_text:
+            self.tick_text, self.tick_keys = text, {text_key(text): self.tick_last}
+        self.tick_last = n
+        at = task_mark(text, line) if key in self.tick_keys else None
+        if at is None or (text[at] != " ") == on:
+            self.js("mdTaskBack(%d)" % n)
+            if self.reading_ready:
+                (self.update_large if self.large else self.live_preview)()
+            return
+        self.ensure_buffer()
+        was = self.undo_depth(), text_key(text)
+        self.tick_text = text[:at] + "x "[not on] + text[at + 1:]
+        self.tick_body(text, line, on)
+        self.replace_char(text, at, self.tick_text[at])
+        self.tick_keys[text_key(self.tick_text)] = n
+        self.tick_redo |= {was}
+        self.tick_undo |= {(self.undo_depth(), text_key(self.tick_text))}
+
+    def step_ticks(self, undo):
+        """Undo or redo from the preview. Without the editor only ticks: nobody would see what else changes."""
+        if self is self.win.doc and (self.win.editing() or (self.undo_depth(), text_key(self.current_text())) in (
+                self.tick_undo if undo else self.tick_redo)):
+            self.step_history(undo)
+
     def disk_changed(self):
         """True if the file on disk isn't the one this tab loaded or last saved (missing: False)."""
         try:
@@ -8403,6 +8650,7 @@ class ReadingDoc:
             self.heading_starts.append(item[2])
             if i == n:
                 self.chunk_headings(self.heading_starts)
+                self.js(self.task_script("\n".join(self.chunks)))
                 self.page_ready()
                 self.streaming = False
                 if self.stale:   # edited while the first render was still running
@@ -8414,7 +8662,8 @@ class ReadingDoc:
         if gen == self.render_gen and self.large:
             self.updating_preview = False
             text = "\n".join(final)
-            self.js("%smdSplices(%s,%s,%d,'')" % (self.change_script(text), json.dumps(ops), json.dumps(starts), total))
+            self.js("%smdSplices(%s,%s,%d,'');%s" % (self.change_script(text), json.dumps(ops), json.dumps(starts), total,
+                                                     self.task_script(text)))
             self.chunks, self.refs = final, refs
             for at, count, items in ops:
                 self.heading_parts[at:at + count] = [heading_rows(*item[:2]) for item in items]
@@ -8433,7 +8682,7 @@ class ReadingDoc:
         if not self.reading_ready:
             self.preview_missed = True
         if body is None:
-            body = render_body(text, show_front=self.win.settings["show_front"])
+            body = self.page_body(text)
         tag = self.change_script(text) + tag_call(text, body, self)
         if self.repo:
             tag += """
@@ -9330,6 +9579,8 @@ def run(argv, server=None):
             ucm.connect("script-message-received::changes", lambda *_: self.hide_changes())
             ucm.register_script_message_handler("comment")
             ucm.connect("script-message-received::comment", self.on_comment_msg)
+            ucm.register_script_message_handler("task")
+            ucm.connect("script-message-received::task", self.on_task_msg)
             ucm.register_script_message_handler("lib")
             ucm.connect("script-message-received::lib", self.on_lib)
             self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
@@ -9420,6 +9671,9 @@ def run(argv, server=None):
 
         def run_highlight(self):
             self.hl_id = 0
+            self.hl_missed = self.large and not self.editor_sw.get_visible()   # only ticked in the preview: takes a second
+            if self.hl_missed:
+                return False
             buf = self.buffer
             if buf.get_char_count() > HL_MAX_CHARS:
                 return self.highlight_window()
@@ -9479,6 +9733,22 @@ def run(argv, server=None):
                 self.preview_id = GLib.timeout_add(250, self.live_preview)
             self.schedule_highlight(150)
 
+        def undo_depth(self):
+            return len(self.hist.undo)
+
+        def replace_char(self, text, at, char):
+            """Change one character of the text as an ordinary edit, an undo step of its own."""
+            buf = self.buffer
+            marks = buf.get_insert(), buf.get_selection_bound()
+            places = [buf.get_iter_at_mark(m).get_offset() for m in marks]
+            self.hist.seal = True   # not one step with what was typed just before or after
+            buf.begin_user_action()
+            buf.delete(buf.get_iter_at_offset(at), buf.get_iter_at_offset(at + 1))
+            buf.insert(buf.get_iter_at_offset(at), char)
+            buf.end_user_action()
+            self.hist.seal = True
+            buf.select_range(*(buf.get_iter_at_offset(n) for n in places))
+
         def step_history(self, undo):
             group = self.hist.pop_undo() if undo else self.hist.pop_redo()
             if group is None:
@@ -9527,6 +9797,7 @@ def run(argv, server=None):
 
         def update_label(self):
             self.win.refresh_tab(self)
+            self.win.show_save(self)
 
         def after_save(self, text, changed):
             self.dirty = False
@@ -9861,6 +10132,10 @@ def run(argv, server=None):
         def on_comment_msg(self, ucm, result):
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
             self.on_comment(val.to_string())
+
+        def on_task_msg(self, ucm, result):
+            val = result.get_js_value() if hasattr(result, "get_js_value") else result
+            self.on_task(val.to_string())
 
         def focus_view(self):
             self.view.grab_focus()
@@ -10814,10 +11089,14 @@ def run(argv, server=None):
             self.edit_btn.handler_unblock(self.edit_hid)
             self.edit_btn.set_sensitive(not d.repo)
             self.save_btn.set_label("Save As…" if d.repo else "💾 Save")
-            self.save_btn.set_visible(editing or bool(d.repo))
+            self.show_save(d)
             self.refresh_tab(d)
             self.update_nav()
             self.refresh_find_context()
+
+        def show_save(self, d):
+            if d is self.doc:   # also without the editor, after a tick in the preview
+                self.save_btn.set_visible(d.editor_sw.get_visible() or bool(d.repo) or d.dirty)
 
         def update_nav(self):
             d = self.doc
@@ -11066,7 +11345,8 @@ def run(argv, server=None):
                 d.ensure_buffer()
                 d.editor.show()
                 d.editor_sw.show()
-                self.save_btn.show()
+                if d.hl_missed:
+                    d.schedule_highlight(100)
                 width = self.get_allocated_width()
                 if width < 400:   # not laid out yet (a blank document opened at startup)
                     width = self.get_default_size()[0]
@@ -11074,7 +11354,7 @@ def run(argv, server=None):
                 d.editor.grab_focus()
             else:
                 d.editor_sw.hide()
-                self.save_btn.hide()
+            self.show_save(d)
             self.refresh_find_context()
 
         def reload(self):
@@ -11764,7 +12044,7 @@ def run_qt(argv, single=False):
     # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady'), changes: h('changes'), comment: h('comment')}};"
+              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady'), changes: h('changes'), comment: h('comment'), task: h('task')}};"
               " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
               " document.addEventListener('click', function(e){"
               "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
@@ -12175,7 +12455,7 @@ def run_qt(argv, single=False):
 
         def load_html(self, text, title):
             """Show `text` rendered as a whole page."""
-            body = render_body(text, show_front=self.win.settings["show_front"])
+            body = self.page_body(text)
             html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self, body)
             self.pending_text, self.pending_body, self.page_lost = text, None, False
             if data_url_size(html) > HTML_LIMIT:
@@ -12238,6 +12518,9 @@ def run_qt(argv, single=False):
         def run_highlight(self):
             if not self.ready:
                 return
+            self.hl_missed = self.large and not self.editing()   # only ticked in the preview: takes a second
+            if self.hl_missed:
+                return
             text = self.text()
             if len(text) > HL_MAX_CHARS:
                 return self.highlight_window(text)
@@ -12285,6 +12568,22 @@ def run_qt(argv, single=False):
             self.preview_timer.start(400 if self.large else 250)
             self.schedule_highlight(150)
 
+        def undo_depth(self):
+            return self.editor.document().availableUndoSteps()
+
+        def step_history(self, undo):
+            (self.editor.undo if undo else self.editor.redo)()
+
+        def replace_char(self, text, at, char):
+            """Change one character of the text as an ordinary edit, an undo step of its own."""
+            at = OffMap(text).to16(at)
+            c = QTextCursor(self.editor.document())
+            c.beginEditBlock()
+            c.setPosition(at)
+            c.setPosition(at + 1, QTextCursor.MoveMode.KeepAnchor)
+            c.insertText(char)
+            c.endEditBlock()
+
         def on_preview_timer(self):
             if self.large:
                 self.update_large()
@@ -12317,6 +12616,7 @@ def run_qt(argv, single=False):
 
         def update_label(self):
             self.win.refresh_tab(self)
+            self.win.show_save(self)
 
         def after_save(self, text, changed):
             self.editor.document().setModified(False)
@@ -12618,6 +12918,8 @@ def run_qt(argv, single=False):
                 self.hide_changes()
             elif name == "comment":
                 self.on_comment(data)
+            elif name == "task":
+                self.on_task(data)
             elif name == "printReady":
                 QTimer.singleShot(0, lambda: self.win.print_ready(self, data))
             elif name == "lib":   # the page has math and asks for KaTeX (see mdNeed)
@@ -13152,10 +13454,14 @@ def run_qt(argv, single=False):
             self.edit_btn.blockSignals(False)
             self.edit_btn.setEnabled(not d.repo)
             self.save_btn.setText("Save As…" if d.repo else "💾 Save")
-            self.save_act.setVisible(d.editing() or bool(d.repo))
+            self.show_save(d)
             self.refresh_tab(d)
             self.update_nav()
             self.refresh_find_context()
+
+        def show_save(self, d):
+            if d is self.doc:   # also without the editor, after a tick in the preview
+                self.save_act.setVisible(d.editing() or bool(d.repo) or d.dirty)
 
         def update_nav(self):
             d = self.doc
@@ -13769,15 +14075,14 @@ def run_qt(argv, single=False):
             if on:
                 d.ensure_buffer()
                 d.editor.show()
-                self.save_act.setVisible(True)
                 w = max(600, d.splitter.width() or self.width())
                 d.splitter.setSizes([w // 2, w - w // 2])
                 d.editor.setFocus()
-                if d.ready and not d.hl_lines:
+                if d.ready and (d.hl_missed or not d.hl_lines):
                     d.schedule_highlight(50)
             else:
                 d.editor.hide()
-                self.save_act.setVisible(False)
+            self.show_save(d)
             self.refresh_find_context()
 
         def editing(self):

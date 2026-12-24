@@ -995,6 +995,35 @@ def comment_keys_test(w):
     comment_key_checks(w, M, D, check, until, js, key, w.findbar.get_visible, clipboard)
 
 
+def checkbox_test(w):
+    from checkbox_checks import checkbox_checks
+    names = {"Tab": "Tab", " ": "space"}
+
+    def key(d, k):
+        *mods, name = k.split("+")
+        mask = (("Ctrl" in mods) * Gdk.ModifierType.CONTROL_MASK) | (("Shift" in mods) * Gdk.ModifierType.SHIFT_MASK)
+        press(w, Gdk.keyval_from_name(names.get(name, name if "Shift" in mods else name.lower())), mask)
+        pump(0.05)
+
+    def click(d, x, y):
+        window = d.view.get_window()
+        for kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+            event = Gdk.Event.new(kind)
+            event.window = window
+            event.set_device(Gdk.Display.get_default().get_default_seat().get_pointer())
+            event.button.button, event.button.x, event.button.y = 1, x, y
+            _, rx, ry = window.get_origin()
+            event.button.x_root, event.button.y_root = rx + x, ry + y
+            event.button.state = Gdk.ModifierType.BUTTON1_MASK if kind == Gdk.EventType.BUTTON_RELEASE else 0
+            event.button.time = int(time.monotonic() * 1000) % (2**32)
+            Gtk.main_do_event(event)
+        pump(0.02)
+
+    w.present()
+    checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+                    lambda d: d.step_history(True))
+
+
 def page_test(w):
     from page_checks import page_checks
 
@@ -1012,11 +1041,11 @@ def page_test(w):
 
 
 # (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
-# parts at the same time, each in its own process. keyboard_checks and comment_keys_test need the focus and
+# parts at the same time, each in its own process. keyboard_checks, comment_keys_test and checkbox_test need the focus and
 # doc_files_test opens real windows that would take it, so those stay in one part.
 SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test), (3, page_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
-            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (4, comments_test),
+            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (1, checkbox_test), (4, comments_test),
             (3, page_race_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 
@@ -1024,7 +1053,7 @@ PART = os.environ.get("MDVIEW_GTK_PART")
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     sections = [test for part, test in SECTIONS if PART in (None, str(part))]
-    shown = [test for test in (keyboard_checks, comment_keys_test) if test in sections]
+    shown = [test for test in (keyboard_checks, comment_keys_test, checkbox_test) if test in sections]
     if OFFSCREEN and shown:   # the only sections that need the window on the screen
         w.set_opacity(0)
         _show(w)
