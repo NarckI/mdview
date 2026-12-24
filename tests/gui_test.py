@@ -982,7 +982,7 @@ def comment_keys_test(w):
 # doc_files_test opens real windows that would take it, so those stay in one part.
 SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
-            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (3, comments_test)]
+            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (4, comments_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 
 

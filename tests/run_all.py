@@ -25,7 +25,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QT_PYTHON = os.environ.get("MDVIEW_QT_PYTHON") or sys.executable
 TIMEOUT = 300
-GTK_PARTS = "123"   # the parts in SECTIONS of gui_test.py (Qt has two); run at the same time because the whole takes minutes
+GTK_PARTS = "1234"   # the parts in SECTIONS of gui_test.py (Qt has two); run at the same time because the whole takes minutes
 SUITES = {
     "unit": [sys.executable, "-u", "-m", "unittest", "discover", "tests"],
     **{"gtk" + part: [sys.executable, "-u", "tests/gui_test.py"] for part in GTK_PARTS},
