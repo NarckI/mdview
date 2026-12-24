@@ -223,7 +223,7 @@ md.core.ruler.push("task_lists", (state) => {
 
 // YAML front matter at the very start ("---", "key: value" lines, "---" or "..."), like the desktop's
 // front_matter(): [rows, lines it takes] or null. A value keeps its indented / "- item" lines.
-const FRONT_KEY = /^[\w"'][^:\n]*:(?:[ \t]|$)/;
+const FRONT_KEY = /^[\p{L}\p{N}_"'][^:\n]*:(?:[ \t]|$)/u;   // like Python's \w, any script
 function dedent(s) {
   const ls = s.split("\n");
   const ind = Math.min(...ls.filter((l) => l.trim()).map((l) => l.match(/^[ \t]*/)[0].length));

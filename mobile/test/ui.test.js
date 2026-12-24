@@ -227,3 +227,21 @@ ui("shared HTML has the diagrams, drawn for a light page, also straight from the
   await T.until(() => got, 10000);
   return [got.includes("<svg"), /fill:\s*#ECECFF/i.test(got), document.documentElement.dataset.theme];
 }, (r) => assert.deepEqual(r, [true, true, "dark"]));
+
+// ---------- links in a folder ----------
+ui("links, images and Back in a folder; a file that is gone doesn't block Back", async () => {
+  const folder = { tree: "content://t", name: "Notes" }, files = { "a.md": "[b](sub/b.md#end)", "sub/b.md": "![i](../i.png)\n\n[c](c.md)\n\n" + "x\n\n".repeat(80) + "# End\n", "sub/c.md": "c" };
+  const at = (path) => ({ uri: "content://t/" + path, name: path.split("/").pop(), text: files[path], writable: true });
+  T.MdFile.readPath = async ({ path }) => { if (!(path.join("/") in files)) throw new Error("Not found"); return at(path.join("/")); };
+  T.MdFile.read = async ({ uri }) => { const p = uri.slice(12); if (!(p in files)) throw new Error("gone"); return at(p); };
+  T.MdFile.readImage = async ({ path }) => { window.image = path.join("/"); return { mime: "image/gif", data: "R0lGODlhAQABAAAAACw=" }; };
+  T.showDoc({ ...at("a.md"), folder: { ...folder, path: ["a.md"] } });
+  document.querySelector("article a").click();
+  await T.until(() => T.doc.name === "b.md" && T.$("#preview").scrollTop > 0);
+  const jumped = T.$("#preview").scrollTop > 0, image = window.image;
+  [...document.querySelectorAll("article a")].find((a) => a.textContent === "c").click();
+  await T.until(() => T.doc.name === "c.md");
+  const back = async () => { T.onBack(); await T.wait(80); return T.doc.open && T.doc.name; };
+  delete files["sub/b.md"];
+  return [jumped, image, await back(), await back(), await back()];
+}, (r) => assert.deepEqual(r, [true, "i.png", "c.md", "a.md", false]));

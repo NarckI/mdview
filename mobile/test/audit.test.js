@@ -1,7 +1,7 @@
 // Found in the audit of 2026-12-24: odd documents and searches that crashed or froze the app.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderBody, findAll, replacer } from "../src/render.js";
+import { renderBody, findAll, frontMatter, replacer } from "../src/render.js";
 import { newlineOf, withNewline } from "../src/diskcheck.js";
 
 test("footnote labels named like object properties render", () => {
@@ -37,4 +37,9 @@ test("a regex replacement sees the text around the match", () => {
   assert.equal(one("k=v", "(?<key>\\w)=(?<val>\\w)", "$<val>:$<key>", 0), "v:k");
   for (const [text, q, rep] of [["ab ab", "(a)(b)?", "$2-$1-$0-$01"], ["x1y", "\\d", "$`|$'"], ["aa", "a", "$<n>$"]])
     assert.equal(one(text, q, rep, text.search(q)) + "", text.replace(new RegExp(q, "u"), rep).slice(text.search(q)).slice(0, one(text, q, rep, text.search(q)).length));
+});
+
+test("front matter keys in any script, like the desktop", () => {
+  assert.deepEqual(frontMatter("---\név: 2026\nназвание: x\n---\nhi"), [[["év", "2026"], ["название", "x"]], 4]);
+  assert.equal(frontMatter("---\n- a: b\n---\n"), null);
 });

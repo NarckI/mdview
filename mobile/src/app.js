@@ -1627,7 +1627,7 @@ async function start() {
 window.mdviewTest = {
   shareDoc, snapshotHtml,
   simulateCrashRestart: incoming => launch(true, incoming),
-  MdFile, confirmLeave, checkDisk,
+  MdFile, confirmLeave, checkDisk, onBack,
   showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings,
 };
 start();
