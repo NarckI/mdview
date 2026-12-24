@@ -141,7 +141,7 @@ class Code(Case):
         self.blocks(f"# h\n{fence('x', indent=0)}\n# i\n", (0, "code", "x"))
         body = self.blocks(f"<details>\n<summary>s</summary>\n\n{fence('x', indent=0)}\n\n</details>\n", (0, "code", "x"))
         self.assertLess(body.index("<pre>"), body.index("</details>"))
-        self.blocks(f"1) a\n{fence('x', indent=3)}\n", (0, "code", "x"))   # not a list in Python-Markdown
+        self.blocks(f"1) a\n{fence('x', indent=3)}\n", (1, "code", "x"))
 
     def test_quick(self):
         for text in (f"- a\n{fence('x')}\n" * 1000, "- a\n" + f"{fence('x')}\n  t\n" * 1000,

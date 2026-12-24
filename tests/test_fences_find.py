@@ -68,14 +68,14 @@ LEVELS = [
     (f"# h\n- a\n\n  {F}\n  x1\n  {F}\n- b", 1),          # a heading or a rule needs no empty line before a list
     (f"***\n- a\n\n  {F}\n  x1\n  {F}\n- b", 1),
     (f"a\n===\n- a\n\n  {F}\n  x1\n  {F}\n- b", 1),
-    (f"a\n- b\n  {F}\n  x1\n  {F}\n- c", 0),               # Python-Markdown: a list needs one after text
+    (f"a\n- b\n  {F}\n  x1\n  {F}\n- c", 1),               # nor does text
     (f"- a\n    - b\n\n        {F}\n        x1\n        {F}\n    - c\n- d", 2),
     (f"- a\n    - b\n\n    {F}\n    x1\n    {F}\n- c", 1),
-    (f"- a\n    - b\n    {F}\n    x1\n    {F}\n- c", 2),    # right after the inner item it goes in there
-    (f"- a\n  - b\n    {F}\n    x1\n    {F}\n  - c\n- d", 1),   # two spaces don't nest there
+    (f"- a\n    - b\n    {F}\n    x1\n    {F}\n- c", 1),
+    (f"- a\n  - b\n    {F}\n    x1\n    {F}\n  - c\n- d", 2),
     (f"- - {F}\n    x1\n    {F}\n- b", 2),
     (f"- a\n\n  {F}\n  x0\n  {F}\n  {F}\n  x1\n  {F}\n- b", 1),   # two blocks, then an item
-    (f"1. a\n\n    t\n    1) b\n       {F}\n       x1\n       {F}\n2. c", 1),
+    (f"1. a\n\n    t\n    1) b\n       {F}\n       x1\n       {F}\n2. c", 2),
     (f"    code\n- b\n  {F}\n  x1\n  {F}\n- c", 1),
 ]
 

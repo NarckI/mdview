@@ -1415,7 +1415,7 @@ window.addEventListener('scroll', function () {
 });
 """
 
-VERSION = "1.34.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
+VERSION = "1.35.0"   # keep in step with packaging/DEBIAN/control. Pushing a new version to GitHub
                      # publishes a release (.github/workflows/release.yml) and running apps offer it.
 GITHUB_REPO = "NarckI/mdview"
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1900,7 +1900,7 @@ def gfm_extension():
             return a, m.start(0), m.end(0)
 
     class Fences(FencedBlockPreprocessor):
-        """Python-Markdown only knows fences at the start of a line. Give it the blocks of find_fences one by one."""
+        """Python-Markdown only knows fences at the start of a line, and lists in steps of 4 spaces: see markdown_lines."""
         def __init__(self, md, config):
             super().__init__(md, config)
             self.marks = set()   # the placeholders of its blocks
@@ -1929,14 +1929,11 @@ def gfm_extension():
             return super().run([marks, *code, marks])[1]
 
         def run(self, lines):
-            out, done = [], 0
-            for f in find_fences("\n".join(lines)):
-                out.extend(lines[done:f.start])
-                done = f.end + 1
-                mark = self.block(f.info, fence_code(lines, f))
-                self.marks.add(mark)
-                out.extend(fence_place(f, mark))
-            return out + lines[done:]
+            def mark(f, lines):
+                made = self.block(f.info, fence_code(lines, f))
+                self.marks.add(made)
+                return made
+            return markdown_lines(lines, mark)[0]
 
     class LiftFences(Treeprocessor):
         """A block right after the text of a list item is inside that text's <p>, where a browser would cut the <p> in
@@ -3453,7 +3450,7 @@ def scan_notes(chunk, first):
                         break
                     inside = fences[i]
                     i = inside.end
-                    if inside.gap and not lines[i + 1].expandtabs(4).startswith("    "):
+                    if i + 1 < len(lines) and lines[i + 1].strip() and not lines[i + 1].expandtabs(4).startswith("    "):
                         i += 1
                         break
                 elif NOTE_DEF.match(lines[i]):
@@ -3527,7 +3524,7 @@ def chunk_renderer(chunks, refs, show_front):
 
 def starts_chunk(line):
     """A line with text can start a chunk (after an empty one) unless it may go on with the block before."""
-    return not (line[0].isspace() or UL_RE.match(line) or OL_RE.match(line) or QUOTE_RE.match(line))
+    return not (line[0].isspace() or _list_item(line) or QUOTE_RE.match(line))
 
 
 _last_chunks = [[]]   # of the large text that was cut last
@@ -4240,8 +4237,7 @@ class Fence(NamedTuple):
     lead: str      # what comes before the fence on its first line: spaces, or a list marker such as "- "
     column: int    # where the fence starts; its code loses up to that many spaces
     info: str      # the words after the opening fence
-    level: int     # the list levels Python-Markdown has around it (0: a block of its own)
-    gap: bool = False   # Python-Markdown needs an empty line after it, or the next line becomes text of the same item
+    level: int     # how many list items (or a footnote) it is in
 
 
 FENCE_LINE_RE = re.compile(r"(`{3,}|~{3,})(.*)", re.S)
@@ -4270,37 +4266,17 @@ def line_width(space):
     return len(space.expandtabs(4) if "\t" in space else space)
 
 
-class _MarkdownLists:
-    """The lists Python-Markdown sees in the lines find_fences walks through. It only nests in steps of 4 spaces, and
-    when the first line after an empty one is text, "- x" is text too until the next empty line."""
-    def __init__(self):
-        self.open = 0        # list levels that are open
-        self.start = True    # the line before is empty
-        self.text = False    # the first line after the last empty one was text
-        self.least = 0       # and in this many lists: the lines up to the next empty one can't be in fewer
+class _Item(NamedTuple):
+    column: int    # of its text
+    level: int     # how many items deep that text is
+    kind: str      # "ul", "ol" or "note" (a footnote)
 
-    def line(self, width, ends=False):
-        """A line that isn't a list item. ends: a heading or a rule, which needs no empty line after it."""
-        at = width // 4
-        if self.start and at > self.open:
-            return   # indented code: like an empty line
-        if self.start or ends:
-            self.open = min(self.open, at)
-        if self.start:
-            self.start, self.text, self.least = False, True, at
-        if ends:
-            self.start = True
 
-    def item(self, width, item):
-        """The level of the text of a list item, or None if it isn't one here."""
-        at = width // 4 if self.start else max(width // 4, self.least)
-        if at > self.open or self.text and not self.start or item.group(1)[-1] == ")" or not item.group(2):
-            self.line(width)
-            return None
-        if self.start:
-            self.start, self.text, self.least = False, False, at
-        self.open = at + 1
-        return self.open
+class _Move(NamedTuple):
+    """What a line needs to mean for Python-Markdown what it means on GitHub (see markdown_lines)."""
+    gap: bool          # an empty line before it
+    indent: int        # this many spaces instead of its own
+    markers: int = 0   # the list markers it starts with
 
 
 @functools.lru_cache(maxsize=8)
@@ -4310,102 +4286,148 @@ def find_fences(text):
     A fence may be indented up to 3 spaces, also counted from the text of the list item it is in, and any words may
     follow the language. Unlike on GitHub, a fence outside a list that is never closed is plain text, so that typing
     one doesn't turn the rest of the document into code; and a line of code left of its list item doesn't always end the
-    block (_outdented_end). Fences in quotes aren't found."""
-    if "```" not in text and "~~~" not in text:
-        return ()
+    block (_outdented_end). Those in quotes aren't found here, only by markdown_lines."""
+    return _walk(text)[0] if "```" in text or "~~~" in text else ()
+
+
+LIST_HINT_RE = re.compile(r"^[ \t]*(?:[*+-]|\d{1,9}[.)])(?:[ \t]|$)", re.M)
+
+
+@functools.lru_cache(maxsize=4)
+def _walk(text):
+    """(fences, {line: _Move}): one pass over the lines of a text that follows lists as GitHub does. Python-Markdown only
+    nests in steps of 4 spaces, and it splits a text at empty lines before it looks at lists: `chunk` is what it has
+    since the last empty line, as (level of the first line, whether a list marker after it would be text)."""
+    if "```" not in text and "~~~" not in text and not LIST_HINT_RE.search(text):
+        return (), {}
     lines = text.split("\n")
-    out, i, n = [], 0, len(lines)
-    items = []       # open list items: (column of their text, Python-Markdown's level)
-    lists = _MarkdownLists()
+    out, moves, i, n = [], {}, 0, len(lines)
+    items = []       # the open list items
+    chunk = None     # None: the line before is empty, or ends a block
     para = False     # the line before is text that a paragraph goes on from
     empty = False    # the line before is a list marker alone
+    quote = False    # the line before is in a quote
     dead = {}        # {"`" or "~": no fence of this length or longer is closed any more}
+    raw, depths = 0, {}   # lines before `raw` are HTML that stays as it is
     while i < n:
         line = lines[i]
-        if line[:1].isalpha() and not (items or lists.open):   # most lines, only for speed: plain text
-            lists.line(0)
-            para = True
+        if line[:1].isalpha() and not items:   # most lines, only for speed: plain text
+            chunk = chunk or (0, True)
+            para, quote = True, quote and para
             i += 1
             continue
         rest = line.lstrip(" \t")
         if not rest or rest.isspace():
             if empty:   # an item that starts with two empty lines ends there
                 items.pop()
-            para = empty = False
-            lists.start = True
+            para = empty = quote = False
+            chunk = None
             i += 1
             continue
         width = line_width(line[:len(line) - len(rest)])
         keep = len(items)
-        while keep and items[keep - 1][0] > width:
+        while keep and items[keep - 1].column > width:
             keep -= 1
         same = keep == len(items)    # in the same item as the line before
-        block = width - (items[keep - 1][0] if keep else 0) < 4      # not indented so far that it is code or text
+        inner = width - (items[keep - 1].column if keep else 0)
+        block = inner < 4            # not indented so far that it is code or text
         fence = block and fence_line(rest)
-        item = block and _list_item(rest)
+        item = (block or para and keep) and _list_item(rest)   # "* a" and then "      * b" is text on GitHub, but meant as a list
         if item and para and same and not (rest[item.end():].strip() and item.group(1) in PARA_ITEMS):
             item = None   # only an item with text, and 1 if it is numbered, may follow a paragraph without an empty line
         if not (fence or item):
-            ends = block and bool(_line_block(rest) or para and same and SETEXT_RE.match(rest.rstrip()))
-            quote = block and rest[0] == ">"
-            if ends or quote or not para:
+            under = block and para and same and not quote and bool(SETEXT_RE.match(rest.rstrip()))
+            ends = block and bool(_line_block(rest)) or under
+            quoted = block and rest[0] == ">"
+            lazy = para and not (ends or quoted)
+            if not lazy:
                 del items[keep:]
-            lists.line(width, ends)
+            level = items[-1].level if items else 0
+            if block and not items and not lazy and rest[0] == "<" and i >= raw:
+                raw = _raw_end(lines, i, rest, depths)
+            gap = bool(chunk) and not under and not lazy and (not same or (ends or quoted and not quote) and bool(level or chunk[0]))
+            indent = 4 * level + (inner if inner > 3 else 0) if items and (same or not lazy) else width
+            if (gap or indent != width) and i >= raw:
+                moves[i] = _Move(gap, indent)
+            if gap or not chunk:
+                chunk = (level, True)
+            elif not para:
+                chunk = (chunk[0], True)
+            if ends:
+                chunk = (level, False) if level else None
             if block and not items and rest[0] == "[" and FOOTNOTE_RE.match(rest):   # its text is what 4 spaces indent
-                items.append((4, 1))
-                lists.start, lists.text, lists.open, lists.least = False, True, 1, 1
-            para = not (ends or quote) and (para or block)
+                items.append(_Item(4, 1, "note"))
+            if quoted:
+                said = rest.lstrip("> \t")
+                para = bool(said) and not (_line_block(said) or fence_line(said))
+            else:
+                para = not ends and (para or block)
+            quote = quoted or quote and lazy
             empty = False
             i += 1
             continue
+        before = items[keep] if keep < len(items) else None
         del items[keep:]
-        column, code = width, False
+        column, code, markers = width, False, 0
+        level = items[-1].level if items else 0
+        indent = 4 * level
+        if item:
+            kind = "ol" if item.group(1)[-1] in ".)" else "ul"
+            gap = bool(chunk) and (chunk[1] or chunk[0] > level or before is not None and before.kind != kind)
+        else:
+            gap = bool(chunk) and (not same or quote or "|" in lines[i - 1])   # or it would go on with the quote or table
+        if gap or not chunk:
+            chunk = (level, not item)
         depth = len(items) + 20
         while item and len(items) < depth:   # "- 1. ```" opens two items; a line of thousands isn't worth the time
             marker = item.group(1)
-            level = lists.item(width, item) or max(lists.least, items[-1][1] if items else 0)
-            width = 4 * lists.open   # of the next one on this line
             column += len(marker)
             space = line_width(" " * column + item.group(2)) - column
             rest = rest[item.end():]
             code = space > 4 and bool(rest.strip())
             column += space if 0 < space < 5 and rest.strip() else 1
-            items.append((column, level))
+            level += 1
+            markers += 1
+            items.append(_Item(column, level, "ol" if marker[-1] in ".)" else "ul"))
             fence = not code and fence_line(rest)
             item = not code and not fence and _list_item(rest)
+        if markers > 1:
+            chunk = (chunk[0], True)
+        elif line.strip() == "-" and i and lines[i - 1].strip():
+            gap = True   # "- a" and then "-" would be a heading
         end = None
         if fence:
             marks, info = fence
-            base = items[-1][0] if items else 0
+            base = items[-1].column if items else 0
             if items or len(marks) < dead.get(marks[0], len(marks) + 1):
                 end, closed = _fence_end(lines, i, marks, base, column)
                 if end is None:
                     dead[marks[0]] = len(marks)
+        if i >= raw and (gap or indent != width or markers and (")" in line or not rest.strip())):
+            moves[i] = _Move(gap, indent if items else width, markers)
+        quote = False
         if end is None:
-            if not items:
-                lists.line(width)
-            empty = bool(items) and not rest.strip()
+            empty = markers > 0 and not rest.strip()
             para = bool(rest.strip()) and not (code or _line_block(rest) or rest[0] == ">")
             i += 1
             continue
-        lead = line[:len(line) - len(rest)]
-        level = min(items[-1][1] if lists.start else 99, lists.open) if items else 0
-        gap = False
-        if lead.strip() or level:
-            if not lead.strip():
-                lists.line(4 * level)
-            after = lines[end + 1] if end + 1 < n else ""
-            rest = after.lstrip(" \t")
-            if _list_item(rest):
-                gap = lists.text
-            elif rest.strip():   # text that isn't indented: the list has ended
-                gap = bool(items) and line_width(after[:len(after) - len(rest)]) < items[0][0]
-        if gap or not (lead.strip() or level):
-            lists.start, lists.open = True, level
-        out.append(Fence(i, end, closed, lead, column, info, level, gap))
+        out.append(Fence(i, end, closed, line[:len(line) - len(rest)], column, info, level))
+        if not level:
+            chunk = None
         para = empty = False
         i = end + 1
-    return tuple(out)
+    return tuple(out), moves
+
+
+def _raw_end(lines, i, rest, depths):
+    """The line after the raw HTML or comment that starts on line i, or i."""
+    tag = HTML_BLOCK_RE.match(rest)
+    if tag and tag.group(1).lower() in BLOCK_TAGS:
+        return _html_end(lines, i, tag.group(1).lower(), depths) + 1
+    if rest.startswith("<!--") and depths.get("<!--", True):
+        depths["<!--"] = end = next((j + 1 for j in range(i, len(lines)) if "-->" in lines[j]), 0)
+        return end or i
+    return i
 
 
 def _fence_end(lines, start, marks, base, column):
@@ -4456,29 +4478,69 @@ def doc_fences(text, front=True):
                  for f in find_fences("\n".join(text.split("\n")[fm[1]:])))
 
 
-def fence_place(f, mark):
-    """What Python-Markdown gets instead of a fenced block: `mark`, at the indentation where it belongs to the list item."""
-    if not (f.level or f.lead.strip()):
-        return ["", mark, ""]
-    lead = " " * 4 * f.level if not f.lead.strip() else f.lead if f.level else f.lead.lstrip()
-    return [lead + mark, ""] if f.gap else [lead + mark]
+def _moved(line, move):
+    """The line as its _Move says, with "1)" as "1." and a marker alone as an item without text."""
+    line, lead = line.lstrip(" "), " " * move.indent
+    for _ in range(move.markers):
+        m = LIST_ITEM_RE.match(line)
+        if not m:
+            break
+        lead += m.group(1).replace(")", ".") + (m.group(2) or " ")
+        line = line[m.end():]
+    return lead + line
+
+
+def markdown_lines(lines, mark, quotes=3):
+    """(lines, source): these lines (without tabs) as Python-Markdown needs them to see the lists GitHub sees, with
+    mark(fence, lines) for every fenced block, and the line each of them comes from. The code itself is gone, so nothing
+    in it can look like Markdown."""
+    fences, moves = _walk("\n".join(lines))
+    out, source, i = [], [], 0
+    starts = {f.start: f for f in fences}
+    for k in sorted(moves.keys() | starts.keys()):
+        out.extend(lines[i:k])
+        source.extend(range(i, k))
+        i = k + 1
+        move, f, line = moves.get(k), starts.get(k), lines[k]
+        if f:
+            i = f.end + 1
+            line = f.lead if f.lead.strip() else " " * 4 * f.level
+        if move:
+            line = _moved(line, move)
+        new = [line + mark(f, lines) if f else line]
+        if f and not f.level:
+            new = ["", *new, ""]
+        elif move and move.gap:
+            new.insert(0, "")
+        out.extend(new)
+        source.extend([k] * len(new))
+    out.extend(lines[i:])
+    source.extend(range(i, len(lines)))
+    return _quoted_lines(out, source, mark, quotes) if quotes else (out, source)
+
+
+def _quoted_lines(lines, source, mark, quotes):
+    """markdown_lines for what is in quotes, `quotes` deep."""
+    out, at, i, n = [], [], 0, len(lines)
+    while i < n:
+        j = i
+        while j < n and QUOTE_RE.match(lines[j]):
+            j += 1
+        inner = [QUOTE_PREFIX_RE.sub("", x, count=1) for x in lines[i:j]]
+        text = "\n".join(inner)
+        if j == i or not ("```" in text or "~~~" in text or LIST_HINT_RE.search(text)):
+            j = max(j, i + 1)
+            out.extend(lines[i:j])
+            at.extend(source[i:j])
+        else:
+            new, where = markdown_lines(inner, mark, quotes - 1)
+            out.extend("> " + x if x else ">" for x in new)
+            at.extend(source[i + k] for k in where)
+        i = j
+    return out, at
 
 
 FENCE_MARK = "\x02"   # stands for a fenced block in the lines _scan gets
-
-
-def fold_fences(lines, fences):
-    """(lines, source): what the Fences preprocessor makes of these lines, with FENCE_MARK for every block, and the
-    line each of them comes from. The code itself is gone, so nothing in it can look like Markdown."""
-    out, source, done = [], [], 0
-    for f in fences:
-        out.extend(lines[done:f.start])
-        source.extend(range(done, f.start))
-        done = f.end + 1
-        block = fence_place(f, FENCE_MARK)
-        out.extend(block)
-        source.extend([f.start] * len(block))
-    return out + lines[done:], source + list(range(done, len(lines)))
 
 
 TABLE_SEP_RE = re.compile(r"^ {0,3}\|?[ ]*:?-+:?[ ]*(?:\|[ ]*:?-+:?[ ]*)*\|?[ ]*$")
@@ -4549,7 +4611,7 @@ LAZY = "\x00"   # marks a list item's lazy continuation line, which never starts
 def _scan(lines, base, top, item=False):
     """Blocks of `lines` (whose first line is source line `base`) as nested [line, kind, kids, key]
     nodes, mirroring Python-Markdown's block parser. `top`: raw HTML and comments are only recognised
-    at the top level, as Python-Markdown's preprocessors see them (fences: see fold_fences). `item`: the
+    at the top level, as Python-Markdown's preprocessors see them (fences: see markdown_lines). `item`: the
     lines are a list item's content: up to the first empty line, a list marker in a paragraph (it was
     indented) starts a nested list."""
     out = []
@@ -4729,7 +4791,7 @@ def scan_tree(text, front=True, show_front=True):
     fm = front_matter(text) if front else None
     skip = fm[1] if fm else 0
     body = lines[skip:]
-    body, source = fold_fences(body, find_fences("\n".join(body)))
+    body, source = markdown_lines(body, lambda f, _: FENCE_MARK)
 
     def place(nodes):
         for node in nodes:

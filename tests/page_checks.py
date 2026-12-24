@@ -160,6 +160,10 @@ def sync_checks(w, M, open_md, check, js):
     want = [n for n, line in enumerate(source) if line.strip() in ("```bash", '```js title="a.js"', "- ```", "```mermaid")]
     got = js(d, "return mdAnchors().filter(a => a[2] === 'code').map(a => a[0])")
     check(got == want, "page: code blocks in lists have their lines: %r, not %r" % (got, want))
+    want = [n for n, line in enumerate(source) if "item" in line]
+    got = js(d, "const items = [...document.querySelectorAll('li')].filter(x => /^\\s*item/.test(x.textContent));"
+                "return items.map(x => Math.min(...mdAnchors().filter(a => x === a[1] || x.contains(a[1])).map(a => a[0])))")
+    check(got == want and len(want) == 5, "page: nested list items have their lines: %r, not %r" % (got, want))
     line = source.index("   # step 2")
     off = js(d, "MD.pts = null; mdScroll(%d, .5); return [...document.querySelectorAll('pre')].find(p => p.textContent.includes("
                 "'step 2')).getBoundingClientRect().top" % (line - 1))
@@ -199,6 +203,15 @@ LISTS = """# Lists
   ```mermaid
   graph TD
   ```
+
+Text:
+- item
+  - item
+
+    more
+    1) item
+       - item
+- item
 
 ## After
 

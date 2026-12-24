@@ -325,12 +325,12 @@ class ScanTree(unittest.TestCase):
     def test_python_markdown_quirks(self):
         # "---" over "---" is a setext heading (that processor runs before the rule one)
         self.assertEqual(kinds(M.scan_tree("p\n\n---\n---\n\nq\n")[0]), [(0, "p"), (2, "h"), (5, "p")])
-        # sane_lists: a "*" line under a numbered item, indented less than 4, is paragraph text
+        # a list under a numbered item, indented less than 4
         tree = M.scan_tree("2. must not:\n   * a\n   * b\n\n3. x\n")[0]
-        self.assertEqual([kinds(li[2]) for li in tree[0][2]], [[(0, "p")], [(4, "p")]])
-        # an unindented marker inside an indented continuation block is paragraph text too
+        self.assertEqual([kinds(li[2]) for li in tree[0][2]], [[(0, "p"), (1, "ul")], [(4, "p")]])
+        # an item right after an indented paragraph of the one before
         tree = M.scan_tree("*   a\n\n    more\n*   b\n")[0]
-        self.assertEqual(len(tree[0][2]), 1)
+        self.assertEqual(len(tree[0][2]), 2)
         self.assertEqual(kinds(tree[0][2][0][2]), [(0, "p"), (2, "p")])
         # a fence line with no closing fence is paragraph text and does not cut the paragraph
         self.assertEqual(kinds(M.scan_tree("x\n~~~\n\ny\n")[0]), [(0, "p"), (3, "p")])
