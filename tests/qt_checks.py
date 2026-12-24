@@ -167,9 +167,20 @@ def download_checks(w, M, D, check, until, pump):
     server.server_close()
 
 
+def cancelled_start_checks(M, D, check):
+    """mdview FILE.docx, and then Cancel in the dialog that asks where to save the Markdown."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QFileDialog
+    with patch.object(QFileDialog, "getSaveFileName", lambda *a, **k: ("", "")):
+        other = M.run_qt(["mdview", os.path.join(D, "report.docx")])
+    check(len(other.docs) == 1 and other.docs[0].path is None, "a cancelled conversion leaves a blank document, not an empty window")
+    other.close()
+
+
 def qt_checks(w, M, D, check, until, js, pump):
     character_checks(w, D, check)
     page_size_checks(w, D, check, until, js)
     loading_checks(w, D, check, until, js, pump)
     crash_checks(w, D, check, until, js, pump)
     download_checks(w, M, D, check, until, pump)
+    cancelled_start_checks(M, D, check)

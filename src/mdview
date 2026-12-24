@@ -13470,8 +13470,6 @@ def run_qt(argv, single=False):
     if files:
         for p in files:
             w.open_argument(p)
-        if not w.docs and w.folder_visible:
-            w.new_blank()
     elif not getattr(app, "pending", None):
         again, active = take_reopen()   # after an update by the Windows installer
         for p in again:
@@ -13482,6 +13480,8 @@ def run_qt(argv, single=False):
             w.new_blank()
     for p in getattr(app, "pending", []):
         w.open_path(p)
+    if not w.docs:   # only a folder, or converting a Word file was cancelled
+        w.new_blank()
     if os.environ.pop("MDVIEW_START_EDIT", "") == "1" and w.docs:
         w.set_editing(True)
     w.refresh_palette()
