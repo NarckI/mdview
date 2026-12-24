@@ -4208,6 +4208,21 @@ def strip_verbose(pattern):
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=None)
+def js_class(kind):
+    """What goes in [...] for Python's \\w, \\W, \\d or \\D: JavaScript's own ones only know the English letters and digits."""
+    test = {"w": lambda c: c == "_" or c.isalnum(), "d": str.isdecimal}[kind.lower()]
+    out, start = [], None
+    for n in range(0x10001):
+        inside = n < 0x10000 and test(chr(n)) == kind.islower()
+        if inside and start is None:
+            start = n
+        elif not inside and start is not None:
+            out.append("\\u%04x" % start + ("-\\u%04x" % (n - 1) if n - 1 > start else ""))
+            start = None
+    return "".join(out)
+
+
 def js_regex(pattern, case):
     """The Find box's Python regular expression as (source, flags) for the preview's JavaScript
     search. Covers the syntax the two share plus Python's (?P<name>...), (?P=name), \\A, \\Z and
@@ -4215,6 +4230,7 @@ def js_regex(pattern, case):
     what JavaScript cannot do."""
     flags = "m" if case else "mi"
     m = re.match(r"\(\?([aiLmsux]+)\)", pattern)
+    ascii_only = bool(m and "a" in m.group(1))
     if m:
         verbose = False
         for f in m.group(1):
@@ -4236,6 +4252,15 @@ def js_regex(pattern, case):
                 out.append(r"(?<![\s\S])")
             elif not in_class and nxt == "Z":
                 out.append(r"(?![\s\S])")
+            elif nxt in "wWdD" and not ascii_only:
+                out.append(js_class(nxt) if in_class else "[%s]" % js_class(nxt))
+            elif nxt in "bB" and not in_class and not ascii_only:
+                word = "[%s]" % js_class("w")
+                out.append(("(?:(?<=%s)(?!%s)|(?<!%s)(?=%s))" if nxt == "b" else "(?:(?<=%s)(?=%s)|(?<!%s)(?!%s))") % ((word,) * 4))
+            elif nxt == "a":
+                out.append(r"\x07")
+            elif nxt in "NU":
+                raise ValueError("character names")
             else:
                 out.append(pattern[i:i + 2])
             i += 2
@@ -4249,6 +4274,10 @@ def js_regex(pattern, case):
                 out.append(pattern[i:i + k - 1] + "\\]")
                 i += k
                 continue
+        elif c == "{" and out and re.compile(r"\{,\d*\}").match(pattern, i):   # {,3}: at most 3
+            out.append("{0")
+            i += 1
+            continue
         elif pattern.startswith("(?P<", i):
             out.append("(?<")
             i += 4

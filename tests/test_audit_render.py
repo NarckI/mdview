@@ -135,6 +135,21 @@ class Blocks(unittest.TestCase):
         self.assertIn("math-inline", M.render_body("$x$ \x1aM7\x1a"))
 
 
+class PreviewSearch(unittest.TestCase):
+    def test_same_matches_as_in_the_editor(self):
+        """JavaScript's \\w, \\d and \\b only know English, so the pattern it gets must not contain them."""
+        text = "The caf\u00e9 \u00c9tude na\u00efve_x 12 \u0663 a-b aaaa {,3}"
+        for pattern in (r"\w+", r"\W+", r"\d+", r"\D+", r"\b\u00e9\w*", r"\Bt", r"[^\W\d]+", r"[\w-]+", "a{,3}", r"\ba{,}b?"):
+            source, flags = M.js_regex(pattern, False)
+            self.assertIsNone(re.search(r"\\[wWdDbB]|\{,", source), pattern)
+            # what is left means the same in both languages
+            self.assertEqual(M.find_spans(text, re.compile(source, re.I)),
+                             M.find_spans(text, M.compile_query(pattern, True, False)), pattern)
+        self.assertEqual(M.js_regex(r"(?a)\w", True)[0], r"\w")
+        self.assertEqual(M.js_regex(r"\a", True)[0], r"\x07")
+        self.assertRaises(ValueError, M.js_regex, r"\N{BULLET}", True)
+
+
 class LargeFiles(unittest.TestCase):
     def test_html_and_comments_stay_whole(self):
         for part in ("<!-- hidden\n\nsecret\n\nmore -->", "<details>\n<summary>S</summary>\n\n# text\n\n</details>"):
