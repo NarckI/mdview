@@ -13075,14 +13075,25 @@ def run_qt(argv, single=False):
                     prog.setLabelText(f"Downloading mdview {rel['version']}... "
                                       "%.1f of %.1f MB" % (done / 1e6, total / 1e6))
 
+            trouble = []   # the disk is full, ...
+
+            def store(step):
+                try:
+                    step()
+                except OSError as e:
+                    trouble.append(str(e))
+
             def finished():
-                out.write(bytes(reply.readAll()))
-                out.close()
+                store(lambda: out.write(bytes(reply.readAll())))
+                store(out.close)
                 cancelled = reply.error() == QNetworkReply.NetworkError.OperationCanceledError
                 err = None if reply.error() == QNetworkReply.NetworkError.NoError else reply.errorString()
                 reply.deleteLater()
-                if not err:
+                if not err and not trouble:
                     err = verify_download(dest + ".part", rel)
+                    if not err:
+                        store(lambda: os.replace(dest + ".part", dest))
+                err = err or next(iter(trouble), None)
                 if err:
                     try:
                         os.remove(dest + ".part")
@@ -13090,10 +13101,9 @@ def run_qt(argv, single=False):
                         pass
                     self.install_done(rel, None, None, None if cancelled else f"Could not download the update: {err}")
                     return
-                os.replace(dest + ".part", dest)
                 self.run_installer(rel, dest)
 
-            reply.readyRead.connect(lambda: out.write(bytes(reply.readAll())))
+            reply.readyRead.connect(lambda: store(lambda: out.write(bytes(reply.readAll()))))
             reply.downloadProgress.connect(progress)
             reply.finished.connect(finished)
             prog.canceled.connect(reply.abort)

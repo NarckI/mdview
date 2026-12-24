@@ -725,6 +725,18 @@ check(files and all(os.path.isfile(f) for f in files), "open tabs saved for afte
 w.installing = None
 w.install_release(dict(rel, sha256="0" * 64))
 check(until(lambda: msgs, 15) and "damaged" in msgs[-1], "a damaged download is not run")
+if sys.platform.startswith("linux"):
+    real_update_file, dest = M.update_file, os.path.join(TMP, "full.exe")
+    os.symlink("/dev/full", dest + ".part")
+    M.update_file = lambda rel: dest
+    n = len(msgs)
+    w.install_release(rel)
+    check(until(lambda: len(msgs) > n, 5) and "No space left" in msgs[-1] and w.installing is None,
+          "a full disk while downloading is reported and the progress window closes")
+    M.update_file = real_update_file
+    if w.installing:
+        w.installing.close()
+        w.installing = None
 M.update_kind = lambda: "deb"
 asks, restarts = [], []
 w.ask = lambda *a: asks.append(a) or True
