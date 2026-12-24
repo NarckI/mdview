@@ -3018,8 +3018,9 @@ def document_head(title, attr, csp):
             f"<title>{htmlmod.escape(title.encode('utf-8', 'replace').decode())}</title><style>{CSS}</style></head>")
 
 
-def render(text, title="Markdown", theme="auto", width="normal", doc=None):
-    body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
+def render(text, title="Markdown", theme="auto", width="normal", doc=None, body=None):
+    if body is None:
+        body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
     nonce, head = page_head(title, page_attrs(theme, width), getattr(doc, "repo", None))
     code = json.dumps(body).replace("<", "\\u003c")   # nothing in it can end the script
     return (f"{head}<body><article></article>"
@@ -11124,7 +11125,18 @@ def run_qt(argv, single=False):
               "  if (!m || own.indexOf(m[1].toLowerCase()) >= 0) return;"
               "  e.preventDefault(); console.log('" + TAG + "link:' + a.href); }, true); })();")
     ASTRAL = re.compile("[\U00010000-\U0010ffff]")
-    HTML_LIMIT = 1900000   # setHtml() refuses pages over 2 MB as a data: URL: bigger ones get their body by script
+    # setHtml() turns the page into a percent-encoded data: URL (see data_url_size) and never shows one over 2 MB.
+    # Bigger pages get their body by script.
+    HTML_LIMIT = 1900000
+
+    # QTextDocument starts a new line at these characters, and saving then replaced them in the file. In the editor each
+    # is a code point that is no character, so no text has it.
+    HELD = {"\u2029": "\ufde9", "\ufdd0": "\ufdea", "\ufdd1": "\ufdeb"}
+
+    def to_editor(text):
+        for c, held in HELD.items():
+            text = text.replace(c, held)
+        return text
 
     class OffMap:
         """Python string offsets <-> Qt (UTF-16) positions, which differ after emoji and other
@@ -11223,6 +11235,13 @@ def run_qt(argv, single=False):
                 ev.ignore()  # bubble file drops to the window, keep ordinary text editing
             else:
                 super().dragEnterEvent(ev)
+
+        def keyPressEvent(self, ev):
+            if ev.matches(QKeySequence.StandardKey.InsertLineSeparator):   # Shift+Enter: Qt would put U+2028 in the file
+                self.insertPlainText("\n")
+                self.ensureCursorVisible()
+                return
+            super().keyPressEvent(ev)
 
         def wheelEvent(self, ev):   # Ctrl+scroll zooms
             if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -11379,7 +11398,9 @@ def run_qt(argv, single=False):
             self.shown = None                 # the path whose page the preview holds
             self.back, self.fwd = [], []      # files visited before / after this one in this tab
             self.untitled = "untitled"
-            self.pending_text = None          # body to put in by script once a page over HTML_LIMIT has loaded
+            self.pending_text = None          # text of a page that is still loading
+            self.pending_body = None          # its body, if it is over HTML_LIMIT and has to go in by script
+            self.crashed, self.page_lost = 0.0, False   # when the page's process last died; if nothing is shown since
             self.hl_lines, self.formats, self.hl_blocks = {}, {}, 1
             self.match_spans, self.cur_span = [], None   # find matches in the editor (UTF-16)
 
@@ -11412,6 +11433,7 @@ def run_qt(argv, single=False):
             self.view.setPage(self.page)
             self.view.setAcceptDrops(False)
             self.page.loadFinished.connect(self.on_load_finished)
+            self.page.renderProcessTerminated.connect(self.on_page_crash)
             self.page.setBackgroundColor(QColor("#0d1117" if win.is_dark() else "#ffffff"))
 
             self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -11456,12 +11478,15 @@ def run_qt(argv, single=False):
 
         def text(self):
             # toPlainText() would turn no-break spaces into plain ones
-            return self.editor.document().toRawText().replace(" ", "\n")
+            text = self.editor.document().toRawText().replace("\u2029", "\n")
+            for c, held in HELD.items():
+                text = text.replace(held, c)
+            return text
 
         def set_text(self, text):
             """Replace the editor's text without undo history (a file just loaded)."""
             self.loading = True
-            self.editor.setPlainText(text)
+            self.editor.setPlainText(to_editor(text))
             self.loading = False
             self.editor.document().setModified(False)
             self.hl_lines, self.hl_blocks = {}, self.editor.document().blockCount()
@@ -11502,10 +11527,11 @@ def run_qt(argv, single=False):
 
         def load_html(self, text, title):
             """Show `text` rendered as a whole page."""
-            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self)
-            self.pending_text = None
+            body = render_body(text, show_front=self.win.settings["show_front"])
+            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self, body)
+            self.pending_text, self.pending_body, self.page_lost = text, None, False
             if data_url_size(html) > HTML_LIMIT:
-                self.pending_text = text
+                self.pending_body = body
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
             self.reading_ready = self.updating_preview = False
@@ -11636,7 +11662,7 @@ def run_qt(argv, single=False):
                 c.beginEditBlock()
                 c.setPosition(om.to16(off))
                 c.setPosition(om.to16(off + len(removed)), QTextCursor.MoveMode.KeepAnchor)
-                c.insertText(inserted)
+                c.insertText(to_editor(inserted))
                 c.endEditBlock()
             finally:
                 self.loading = False
@@ -11717,7 +11743,12 @@ def run_qt(argv, single=False):
                 self.text_cache = text
             self.update_label()
             self.win.on_doc_edited(self)
-            if large != self.large:   # crossed the large-file threshold: lay the page out afresh
+            if self.page_lost:
+                self.large = large
+                if not large:
+                    self.ensure_buffer()
+                self.show_page()
+            elif large != self.large:   # crossed the large-file threshold: lay the page out afresh
                 self.large = large
                 if large:
                     self.start_render(text)
@@ -11767,7 +11798,7 @@ def run_qt(argv, single=False):
             self.chunks, self.refs = [], doc_refs(text)
             self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
-            self.pending_text = None
+            self.pending_text, self.page_lost = None, False
             self.reading_ready = self.updating_preview = False
             self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
@@ -11832,14 +11863,48 @@ def run_qt(argv, single=False):
             self.watch_input()
             if not ok:
                 return
+            # Changes made while the page was loading went to the page before it: the theme and edits.
+            self.js(theme_js(self.win.page_theme()))
             if self.pending_text is not None:
-                text, self.pending_text = self.pending_text, None
-                self.live_preview(text)
+                given, body, text = self.pending_text, self.pending_body, self.current_text()
+                self.pending_text = self.pending_body = None
+                if text != given or self.preview_missed:   # missed: also the front matter shown or hidden meanwhile
+                    self.live_html(text)
+                elif body is not None:
+                    self.live_html(text, body)
+                self.preview_missed = False
             if not self.large:
                 self.page_ready()
             if self.large and not self.shell_ready:
                 self.shell_ready = True
                 self.flush_chunks()
+
+        def on_page_crash(self, status, code):
+            """The process that shows the page died (out of memory, a bug): show the page again, but only once if it
+            keeps dying. Then Reload tries again."""
+            if self.closed or status == QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus:
+                return
+            self.reading_ready = self.card_keys = False
+            job, now = self.win.print_job, time.monotonic()
+            if job and job.doc is self:
+                QTimer.singleShot(0, lambda: job.finish("Preview unavailable. Please try again."))
+            self.page_lost, again = True, self.crashed and now - self.crashed < 60
+            self.crashed = now
+            if not again:
+                QTimer.singleShot(0, self.show_page)
+
+        def show_page(self):
+            """Lay the whole page out again."""
+            if self.closed or not self.page_lost:
+                return
+            self.page_lost = False
+            self.pending_place = self.pending_place or [self.reading_line, 0]
+            if self.repo:
+                self.view.setHtml(self.repo_shell(self.win.page_theme()), QUrl("https://mdview.invalid/"))
+            elif self.large:
+                self.start_render(self.current_text())
+            else:
+                self.load_html(self.current_text(), self.title())
 
         def on_navigate(self, url, clicked, newtab):
             """Links: Markdown files open in mdview; web and e-mail links in the default app; anything
@@ -13321,7 +13386,7 @@ def run_qt(argv, single=False):
                     except (re.error, IndexError):
                         self.count_lbl.setText("Invalid replacement")
                         return
-                    c.insertText(new)
+                    c.insertText(to_editor(new))
                     d.editor.setTextCursor(c)
             self.find_step(False)
             self.find_update_timer.start(0)
@@ -13352,7 +13417,7 @@ def run_qt(argv, single=False):
             for so, eo, new in reversed(plan):  # back to front so earlier offsets stay valid
                 c.setPosition(om.to16(so))
                 c.setPosition(om.to16(eo), QTextCursor.MoveMode.KeepAnchor)
-                c.insertText(new)
+                c.insertText(to_editor(new))
             c.endEditBlock()
             self.flash = f"Replaced {len(plan)}"
             self.find_update_timer.start(0)
@@ -13472,25 +13537,31 @@ def run_qt(argv, single=False):
                     prog.setLabelText(f"Downloading mdview {rel['version']}... "
                                       "%.1f of %.1f MB" % (done / 1e6, total / 1e6))
 
-            trouble = []   # the disk is full, ...
+            failed = []   # the disk is full, or a virus scanner has the file
 
-            def store(step):
+            def write():
                 try:
-                    step()
+                    if not failed:
+                        out.write(bytes(reply.readAll()))
                 except OSError as e:
-                    trouble.append(str(e))
+                    failed.append(str(e))
+                    reply.abort()
 
             def finished():
-                store(lambda: out.write(bytes(reply.readAll())))
-                store(out.close)
-                cancelled = reply.error() == QNetworkReply.NetworkError.OperationCanceledError
+                write()
+                try:
+                    out.close()
+                except OSError as e:
+                    failed.append(str(e))
+                cancelled = not failed and reply.error() == QNetworkReply.NetworkError.OperationCanceledError
                 err = None if reply.error() == QNetworkReply.NetworkError.NoError else reply.errorString()
                 reply.deleteLater()
-                if not err and not trouble:
-                    err = verify_download(dest + ".part", rel)
-                    if not err:
-                        store(lambda: os.replace(dest + ".part", dest))
-                err = err or next(iter(trouble), None)
+                err = failed[0] if failed else err or verify_download(dest + ".part", rel)
+                if not err:
+                    try:
+                        os.replace(dest + ".part", dest)
+                    except OSError as e:
+                        err = str(e)
                 if err:
                     try:
                         os.remove(dest + ".part")
@@ -13500,7 +13571,7 @@ def run_qt(argv, single=False):
                     return
                 self.run_installer(rel, dest)
 
-            reply.readyRead.connect(lambda: store(lambda: out.write(bytes(reply.readAll()))))
+            reply.readyRead.connect(write)
             reply.downloadProgress.connect(progress)
             reply.finished.connect(finished)
             prog.canceled.connect(reply.abort)
@@ -13580,8 +13651,7 @@ def run_qt(argv, single=False):
                 return
             docs = [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
             paths = [d.path for d in docs if d is not None and d.path]
-            for d in self.docs:
-                d.editor.document().setModified(False)
+            self.save_session()   # this process ends here: reading places, comments that couldn't be stored before
             os.environ["MDVIEW_RESTARTED"] = "1"
             try:
                 py = sys.executable or "python3"
@@ -13795,8 +13865,6 @@ def run_qt(argv, single=False):
     if files:
         for p in files:
             w.open_argument(p)
-        if not w.docs and w.folder_visible:
-            w.new_blank()
     elif not getattr(app, "pending", None):
         again, active = take_reopen()   # after an update by the Windows installer
         for p in again:
@@ -13807,6 +13875,8 @@ def run_qt(argv, single=False):
             w.new_blank()
     for p in getattr(app, "pending", []):
         w.open_path(p)
+    if not w.docs:   # only a folder, or converting a Word file was cancelled
+        w.new_blank()
     if os.environ.pop("MDVIEW_START_EDIT", "") == "1" and w.docs:
         w.set_editing(True)
     w.refresh_palette()

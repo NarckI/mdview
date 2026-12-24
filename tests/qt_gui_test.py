@@ -49,6 +49,8 @@ def pump(sec):
     end = time.monotonic() + sec
     while time.monotonic() < end:
         QApplication.processEvents()
+        # Without exec() Qt never does this by itself: closed tabs would stay, each with a web process of 100 MB
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
         time.sleep(0.01)
 
 
@@ -924,6 +926,8 @@ if not PART:
     new_reading_test(w)
     comments_test(w)
     page_race_test(w)
+from qt_checks import qt_checks
+qt_checks(w, M, D, check, until, js, pump)
 from github_checks import github_checks
 github_checks(M, w, D, check, until, js, clipboard)
 from page_checks import page_checks, page_frame_checks
