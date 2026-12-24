@@ -10741,6 +10741,15 @@ def run_qt(argv, single=False):
     # a space counts three times and a CJK character nine times. Bigger pages get their body by script.
     HTML_LIMIT = 2000000
 
+    # QTextDocument starts a new line at these characters, and saving then replaced them in the file. In the editor each
+    # is a code point that is no character, so no text has it.
+    HELD = {"\u2029": "\ufde9", "\ufdd0": "\ufdea", "\ufdd1": "\ufdeb"}
+
+    def to_editor(text):
+        for c, held in HELD.items():
+            text = text.replace(c, held)
+        return text
+
     class OffMap:
         """Python string offsets <-> Qt (UTF-16) positions, which differ after emoji and other
         characters outside the Basic Multilingual Plane."""
@@ -10838,6 +10847,13 @@ def run_qt(argv, single=False):
                 ev.ignore()  # bubble file drops to the window, keep ordinary text editing
             else:
                 super().dragEnterEvent(ev)
+
+        def keyPressEvent(self, ev):
+            if ev.matches(QKeySequence.StandardKey.InsertLineSeparator):   # Shift+Enter: Qt would put U+2028 in the file
+                self.insertPlainText("\n")
+                self.ensureCursorVisible()
+                return
+            super().keyPressEvent(ev)
 
         def wheelEvent(self, ev):   # Ctrl+scroll zooms
             if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -11073,12 +11089,15 @@ def run_qt(argv, single=False):
 
         def text(self):
             # toPlainText() would turn no-break spaces into plain ones
-            return self.editor.document().toRawText().replace(" ", "\n")
+            text = self.editor.document().toRawText().replace("\u2029", "\n")
+            for c, held in HELD.items():
+                text = text.replace(held, c)
+            return text
 
         def set_text(self, text):
             """Replace the editor's text without undo history (a file just loaded)."""
             self.loading = True
-            self.editor.setPlainText(text)
+            self.editor.setPlainText(to_editor(text))
             self.loading = False
             self.editor.document().setModified(False)
             self.hl_lines, self.hl_blocks = {}, self.editor.document().blockCount()
@@ -11254,7 +11273,7 @@ def run_qt(argv, single=False):
                 c.beginEditBlock()
                 c.setPosition(om.to16(off))
                 c.setPosition(om.to16(off + len(removed)), QTextCursor.MoveMode.KeepAnchor)
-                c.insertText(inserted)
+                c.insertText(to_editor(inserted))
                 c.endEditBlock()
             finally:
                 self.loading = False
@@ -12971,7 +12990,7 @@ def run_qt(argv, single=False):
                     except (re.error, IndexError):
                         self.count_lbl.setText("Invalid replacement")
                         return
-                    c.insertText(new)
+                    c.insertText(to_editor(new))
                     d.editor.setTextCursor(c)
             self.find_step(False)
             self.find_update_timer.start(0)
@@ -13002,7 +13021,7 @@ def run_qt(argv, single=False):
             for so, eo, new in reversed(plan):  # back to front so earlier offsets stay valid
                 c.setPosition(om.to16(so))
                 c.setPosition(om.to16(eo), QTextCursor.MoveMode.KeepAnchor)
-                c.insertText(new)
+                c.insertText(to_editor(new))
             c.endEditBlock()
             self.flash = f"Replaced {len(plan)}"
             self.find_update_timer.start(0)

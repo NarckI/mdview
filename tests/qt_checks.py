@@ -67,7 +67,35 @@ def crash_checks(w, D, check, until, js, pump):
     w.close_doc(d)
 
 
+def character_checks(w, D, check):
+    """Saving must not change characters the user didn't touch, and Shift+Enter is a line break like Enter."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    path = os.path.join(D, "characters.md")
+    text = "# A\n" + "".join("a%cb\n" % c for c in range(1, 0x10000) if not 0xd800 <= c < 0xe000 and c != 13
+                             and not 0xfde9 <= c <= 0xfdeb) + "\U0001f600\u2029\u0301 end\n"
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    d = w.open_path(path)
+    w.set_editing(True)
+    check(d.text() == text, "the editor has every character of the file")
+    d.editor.moveCursor(d.editor.textCursor().MoveOperation.End)
+    for key, mods in [(Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier), (Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier),
+                      (Qt.Key.Key_Y, Qt.KeyboardModifier.NoModifier)]:
+        QTest.keyClick(d.editor, key, mods)
+    d.save()
+    with open(path, encoding="utf-8", newline="") as f:
+        saved = f.read()
+    check(saved == text + "x\ny", "a save keeps them, and Shift+Enter is saved as a new line: %a" % saved[-6:])
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write("new\u2029line")
+    d.load(path)
+    check(d.text() == "new\u2029line", "also after a reload")
+    w.close_doc(d)
+
+
 def qt_checks(w, D, check, until, js, pump):
+    character_checks(w, D, check)
     page_size_checks(w, D, check, until, js)
     loading_checks(w, D, check, until, js, pump)
     crash_checks(w, D, check, until, js, pump)
