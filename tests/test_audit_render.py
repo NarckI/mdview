@@ -142,6 +142,11 @@ class LargeFiles(unittest.TestCase):
             self.assertTrue(any(part in chunk for chunk in chunks), chunks)
             self.assertGreater(len(chunks), 1)
 
+    def test_a_bracket_is_no_link_definition(self):
+        text = "[\n\naside\n\nz]: http://a/1\n\n[b]: http://b\n"
+        self.assertEqual(M.doc_refs(text), "[b]: http://b")
+        self.assertEqual(in_chunks(text, 5)[0].count("aside"), 1)
+
     def test_footnotes_in_nested_lists(self):
         text = "- one\n    - nested[^a]\n\ntext\n\n\\`[^b]\\` text\n\n[^a]: A\n\n[^b]: B\n"
         body, chunks = in_chunks(text, 5)

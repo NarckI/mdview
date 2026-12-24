@@ -3848,7 +3848,7 @@ UL_RE = re.compile(r"^ {0,3}[*+-][ ]+")
 OL_RE = re.compile(r"^ {0,3}\d+\.[ ]+")
 FOOTNOTE_RE = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
 TASK_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]")
-REF_RE = re.compile(r"^ {0,3}\[(?!\^)[^\[\]]*\]:[ ]*\S+[ ]*(?:(?:\"[^\"]*\"|'[^']*'|\([^)]*\))[ ]*)?$")   # [id]: url "title"
+REF_RE = re.compile(r"^ {0,3}\[(?!\^)[^\[\]\n]*\]:[ ]*\S+[ ]*(?:(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\))[ ]*)?$")   # [id]: url "title"
 FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})[ ]*(?:\{[^\n]*\}|\.?[\w#.+-]*(?:[ ]+hl_lines=(?:\"[^\"]*\"|'[^']*'))?)[ ]*$")
 
 
