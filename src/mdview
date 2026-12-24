@@ -10663,6 +10663,7 @@ def run(argv, server=None):
                 return
             docs = [self.doc_for(self.notebook.get_nth_page(i)) for i in range(self.notebook.get_n_pages())]
             docs = [d for d in docs if d is not None and d.path]
+            self.save_session()   # this process ends here: reading places, comments that couldn't be stored before
             os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
             os.environ["MDVIEW_RESTARTED"] = "1"
             try:

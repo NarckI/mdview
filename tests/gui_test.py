@@ -970,7 +970,7 @@ def page_race_test(w):
 
     page_race_checks(w, M, D, check, until, js, insert, lambda d: d.step_history(True))
     tab_checks(w, M, D, check, until, js, insert, lambda d: d.step_history(True))
-    gtk_page_checks(w, D, check, until, js, insert)
+    gtk_page_checks(w, M, D, check, until, js, insert)
 
 
 def comment_keys_test(w):

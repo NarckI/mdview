@@ -149,7 +149,7 @@ def web_processes():
     return sum(name.startswith("WebKitWebProc") and ours(pid) for pid, name in names.items())
 
 
-def gtk_page_checks(w, folder, check, until, js, insert):
+def gtk_page_checks(w, M, folder, check, until, js, insert):
     before = w.doc
     path = Path(folder, "process.md")
     path.write_text("some text\n")
@@ -176,5 +176,9 @@ def gtk_page_checks(w, folder, check, until, js, insert):
     check(until(lambda: d.reading_ready and "some text" in shown(), 5), "Reload shows it again")
     with patch.object(d, "check_disk", side_effect=RecursionError):
         check(w.poll() is True, "an error in the regular check doesn't end it")
+    w.history_store.remember(d.path, 1, 0.5)
+    with patch.object(M.os, "execv") as execv, patch.dict(os.environ):
+        w.restart_into("new-mdview")
+    check(execv.called and d.path in M.ReadingHistory().positions, "restarting on an update stores the reading places first")
     w.close_doc(d)
     w.select(before)
