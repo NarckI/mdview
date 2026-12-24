@@ -2101,6 +2101,14 @@ def page_attrs(theme, width="normal"):
     return attr + (f' data-width="{width}"' if width in ("wide", "full") else "")
 
 
+def theme_js(theme):
+    """Script that switches an open page to another theme. An unchanged one isn't set again: that redraws diagrams."""
+    if theme == "auto":
+        return "document.documentElement.removeAttribute('data-theme')"
+    return ("if(document.documentElement.getAttribute('data-theme')!=='%s')"
+            "document.documentElement.setAttribute('data-theme','%s')" % (theme, theme))
+
+
 def width_js(width):
     """Script that switches an open page to another preview width."""
     if width in ("wide", "full"):
@@ -3408,11 +3416,17 @@ def decode_doc(data):
     counts = {"\n": text.count("\n") - pairs, "\r\n": pairs, "\r": text.count("\r") - pairs}
     newline = max(counts, key=counts.get)   # LF wins ties, including no line endings
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return text, {"encoding": encoding, "newline": newline, "bom": bom}
+    fmt = {"encoding": encoding, "newline": newline, "bom": bom}
+    if "\0" in text:   # GtkTextBuffer drops everything after one: show a sign the text doesn't have, and write NULs back
+        fmt["nul"] = next(c for c in map(chr, (0x2400, *range(0xf0000, 0xffffe))) if c not in text)
+        text = text.replace("\0", fmt["nul"])
+    return text, fmt
 
 
 def write_doc(path, text, fmt):
     encoding = fmt["encoding"]
+    if fmt.get("nul"):
+        text = text.replace(fmt["nul"], "\0")
     data = text.replace("\n", fmt["newline"]).encode(encoding)
     if fmt["bom"]:
         data = DOC_BOMS[encoding] + data
@@ -5296,9 +5310,14 @@ class UndoStack:
             top.extend(ops)
         else:
             self.undo.append(list(ops))
-            if len(self.undo) > self.MAX_GROUPS:
-                del self.undo[0]
+            self._trim()
         self.seal, self.stamp = False, now
+
+    def _trim(self):
+        if len(self.undo) > self.MAX_GROUPS:
+            del self.undo[0]
+            if self.clean is None:   # undoing everything no longer leads back to the saved text
+                self.clean = self
 
     @staticmethod
     def _joins(last, ops):
@@ -5317,8 +5336,7 @@ class UndoStack:
         if ops:
             self.redo = []
             self.undo.append(list(ops))
-            if len(self.undo) > self.MAX_GROUPS:
-                del self.undo[0]
+            self._trim()
         self.seal = True
 
     def pop_undo(self):
@@ -6900,6 +6918,7 @@ class ReadingDoc:
     reading_line = 0
     pending_place = None
     reading_ready = updating_preview = False
+    preview_missed = False   # edits or a reload came while the page was still loading (see page_ready)
 
     repo = repo_path = None
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
@@ -7378,11 +7397,15 @@ class ReadingDoc:
 
     def page_ready(self):
         if self.repo:
-            self.live_html(self.text(), self.repo_body)
+            self.live_html(self.text(), None if self.preview_missed else self.repo_body)
             self.repo_body = None
         self.reading_ready = True
         self.card_keys = False
-        self.js(width_js(self.win.settings["preview_width"]))   # it may have been changed while the page was loading
+        # These may have been changed while the page was loading
+        self.js(theme_js(self.win.page_theme()) + ";" + width_js(self.win.settings["preview_width"]))
+        if self.preview_missed and not self.repo and not self.large:
+            self.live_html(self.text())
+        self.preview_missed = False
         if not self.repo:
             text = self.current_text()
             self.js("mdChanges(%s);%smdMarkComments()" % (json.dumps(change_ranges(self.changes, text)), self.comment_state(text)))
@@ -7413,7 +7436,7 @@ class ReadingDoc:
             self.win.refresh_outline()
 
     def flush_chunks(self):
-        if not self.shell_ready:
+        if not self.shell_ready or not self.large:   # another, smaller text took its place meanwhile
             return
         for chunk, item, i, n, total in self.queue:
             msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
@@ -7431,7 +7454,7 @@ class ReadingDoc:
         self.queue = []
 
     def apply_large(self, gen, ops, starts, total, final, refs):
-        if gen == self.render_gen:
+        if gen == self.render_gen and self.large:
             self.updating_preview = False
             text = "\n".join(final)
             self.js("%smdSplices(%s,%s,%d,'')" % (self.change_script(text), json.dumps(ops), json.dumps(starts), total))
@@ -7439,6 +7462,8 @@ class ReadingDoc:
             for at, count, items in ops:
                 self.heading_parts[at:at + count] = [heading_rows(*item[:2]) for item in items]
             self.chunk_headings(starts)
+            if not self.preview_busy() and self.current_text() != text:   # edited and undone meanwhile
+                self.update_large()
         return False
 
     def chunk_headings(self, starts):
@@ -7447,6 +7472,8 @@ class ReadingDoc:
                            for level, title, slug, line in rows])
 
     def live_html(self, text, body=None):
+        if not self.reading_ready:
+            self.preview_missed = True
         if body is None:
             body = render_body(text, show_front=self.win.settings["show_front"])
         tag = self.change_script(text) + tag_call(text, body, self)
@@ -7500,9 +7527,7 @@ class PrintJob:
             self.signal.disconnect(self.callback)
             self.signal = self.callback = None
         if self.doc in self.win.docs:
-            theme = self.win.page_theme()
-            self.doc.js("document.documentElement.removeAttribute('data-theme')" if theme == "auto" else
-                        "document.documentElement.setAttribute('data-theme', '%s')" % theme)
+            self.doc.js(theme_js(self.win.page_theme()))
         if self.output:
             try:
                 if not error:
@@ -9462,12 +9487,8 @@ def run(argv, server=None):
             self.theme = theme
             save_theme(self.theme)
             self.sync_theme_ui()
-            if self.theme == "auto":
-                js = "document.documentElement.removeAttribute('data-theme')"
-            else:
-                js = f"document.documentElement.setAttribute('data-theme','{self.theme}')"
             for d in self.docs:
-                d.view.run_javascript(js, None, None, None)  # no reload: scroll position is kept
+                d.js(theme_js(self.theme))   # no reload: scroll position is kept
             GLib.idle_add(lambda: self.refresh_palette() or False)  # once GTK has restyled
 
         # ---------- zoom ----------
@@ -11444,8 +11465,7 @@ def run_qt(argv, single=False):
             if not ok:
                 return
             if self.pending_text is not None:
-                text, self.pending_text = self.pending_text, None
-                self.live_preview(text)
+                self.pending_text, self.preview_missed = None, True   # page_ready puts the text in
             if not self.large:
                 self.page_ready()
             if self.large and not self.shell_ready:

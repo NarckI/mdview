@@ -99,6 +99,12 @@ def new_reading_test(w):
     folder_watch_checks(w, D, check, lambda node: node.setExpanded(False))
 
 
+def page_race_test(w):
+    from audit_gtk_checks import page_race_checks
+    page_race_checks(w, M, D, check, until, js, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
+                     lambda d: d.editor.undo())
+
+
 def clipboard():
     return QGuiApplication.clipboard().text()
 
@@ -157,6 +163,7 @@ PART = os.environ.get("MDVIEW_QT_PART")
 if PART == "2":
     new_reading_test(w)
     comments_test(w)
+    page_race_test(w)
     finish()
 
 
@@ -895,6 +902,7 @@ folder_test(w)
 if not PART:
     new_reading_test(w)
     comments_test(w)
+    page_race_test(w)
 from github_checks import github_checks
 github_checks(M, w, D, check, until, js, clipboard)
 
