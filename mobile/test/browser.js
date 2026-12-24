@@ -34,28 +34,29 @@ export async function openPage({ width = 390, height = 800 } = {}) {
   });
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   const profile = mkdtempSync(join(tmpdir(), "mdview-ui-"));
+  const short = mkdtempSync("/tmp/mdview-ui-");   // Chromium makes a socket in TMPDIR and stops if its path is over ~100 characters
   const child = spawn(exe, ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--mute-audio", "--disable-extensions",
     "--disable-component-update", "--disable-background-networking", "--disable-sync", "--renderer-process-limit=1",
-    "--remote-debugging-port=0", "--user-data-dir=" + profile, `--window-size=${width},${height}`, "about:blank"], { stdio: "ignore", env: { ...process.env, TMPDIR: profile } });
+    "--remote-debugging-port=0", "--user-data-dir=" + profile, `--window-size=${width},${height}`, "about:blank"], { stdio: "ignore", env: { ...process.env, TMPDIR: short } });
   const kill = () => child.kill("SIGKILL");
   const stop = () => process.exit(1);
   process.once("exit", kill).once("SIGTERM", stop).once("SIGINT", stop);
   let socket, send;
   const cleanup = async () => {
     process.off("exit", kill).off("SIGTERM", stop).off("SIGINT", stop);
-    const gone = new Promise((ok) => child.once("exit", ok));
+    const gone = child.exitCode ?? child.signalCode ?? new Promise((ok) => child.once("exit", ok));
     send?.("Browser.close").catch(() => {});   // so its helper processes end too
     const late = setTimeout(kill, 5000);
     await gone;
     clearTimeout(late);
     socket?.close();
     server.closeAllConnections(); server.close();
-    rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    for (const dir of [profile, short]) rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   };
   try {
     let port;
     for (let i = 0; !port; i++) {
-      if (i > 300) throw new Error("Chromium did not start");
+      if (i > 300 || child.exitCode !== null) throw new Error("Chromium did not start");
       await new Promise((ok) => setTimeout(ok, 100));
       try { port = readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]; } catch { /* not yet */ }
     }
@@ -75,6 +76,7 @@ export async function openPage({ width = 390, height = 800 } = {}) {
     };
     send = (method, params = {}) => new Promise((ok, fail) => {
       const late = setTimeout(() => fail(new Error("no answer: " + method)), 30000);
+      late.unref();
       waiting.set(++n, (m) => clearTimeout(late) || (m.error ? fail(new Error(m.error.message)) : ok(m.result)));
       socket.send(JSON.stringify({ id: n, method, params }));
     });
