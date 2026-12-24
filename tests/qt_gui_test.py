@@ -801,6 +801,11 @@ single_window_checks(w, M, SRC, "qt", D, check, until)
 from disk_change_checks import disk_change_checks
 disk_change_checks(w, D, check, lambda d: d.editor.insertPlainText("more"),
                    lambda d: w.tabs.tabText(w.tabs.indexOf(d.splitter)))
+from tabs_checks import news_checks
+news_checks(w, D, check, lambda d: d.editor.insertPlainText("more"),
+            lambda d: (w.tabs.tabText(w.tabs.indexOf(d.splitter)), w.tabs.tabToolTip(w.tabs.indexOf(d.splitter)),
+                       w.tabs.tabBar().accessibleTabName(w.tabs.indexOf(d.splitter))),
+            lambda: w.switcher.text().replace("</tr>", "\n"))
 
 # The path becomes writable again before the next poll. Never save the error page.
 bad = os.path.join(D, "unreadable.md")

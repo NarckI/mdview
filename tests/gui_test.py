@@ -475,6 +475,11 @@ def doc_files_test(w):
     from disk_change_checks import disk_change_checks
     disk_change_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"),
                        lambda d: d.tab_label.get_text())
+    from tabs_checks import news_checks
+    news_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"),
+                lambda d: (d.tab_label.get_text(), d.tab_box.get_tooltip_text(),
+                           w.notebook.get_accessible().ref_accessible_child(w.notebook.page_num(d.paned)).get_name()),
+                lambda: "\n".join(row.get_text() for row in w.switcher.get_children()))
 
     # The path becomes writable again before the next poll. Never save the error page.
     bad = os.path.join(D, "unreadable.md")

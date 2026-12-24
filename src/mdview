@@ -7868,6 +7868,10 @@ class ReadingDoc:
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
     disk_newer = False   # another program changed the file while this tab has unsaved edits (tab shows a warning)
 
+    news = False         # its file changed while another tab was selected (tab shows a hollow dot)
+    version = None       # hash of the text its file had when it was last loaded or saved (None: no text)
+    looked_at = frozenset()   # the versions the user has seen (see look)
+
     changes = None       # Changes: what is marked in this tab, for the text on screen
     disk = None          # Changes without marks: the version of the file last loaded or saved (None: not tracked)
     held = None          # marks put aside while the file is empty or unreadable
@@ -7889,6 +7893,8 @@ class ReadingDoc:
     def open_changes(self, text):
         """Another file was loaded: mark what changed since it was last read, and get its comments."""
         self.open_comments(text, comment_key(self.path))
+        self.version, self.looked_at = None, frozenset()
+        self.new_version(text, True)
         self.first_changes(text)
 
     def first_changes(self, text):
@@ -7900,6 +7906,7 @@ class ReadingDoc:
 
     def reload_changes(self, text):
         """The file changed on disk, or the user asked to load it again."""
+        self.new_version(text, self is self.win.doc)
         self.move_comments(text)
         if not self.load_failed:
             self.win.adopt_comments(self)   # a document that had no file until now
@@ -7915,6 +7922,26 @@ class ReadingDoc:
         kept = track_changes(self.changes or self.held, text, False)
         self.changes = news._replace(new=news.new | kept.new, cut=news.cut | kept.cut)
         self.disk, self.held = track_changes(None, text), None
+
+    def new_version(self, text, seen):
+        """The tab has `text` from its file now. seen: the user has it on screen, or it is their own."""
+        if self.load_failed:   # says nothing about the text
+            return
+        self.version = hash(text) if text.strip() else None
+        if seen:
+            self.look()
+        else:   # back to what the user saw before isn't news, as after a moment without text
+            self.news = self.version not in self.looked_at
+
+    def look(self):
+        """The user sees this tab."""
+        self.news = False
+        if not self.load_failed:
+            # A file without text is often one that is just being written: what was there before still counts, too.
+            self.looked_at = (self.looked_at if self.version is None else frozenset()) | {self.version}
+
+    def tab_mark(self):
+        return "⚠ " if self.disk_newer else "● " if self.dirty else "○ " if self.news else ""
 
     def saved_changes(self, text):
         if self.win.settings["mark_changes"]:
@@ -8160,7 +8187,9 @@ class ReadingDoc:
             return False
 
     def disk_note(self):
-        return "\nChanged on disk; this tab has unsaved edits" if self.disk_newer else ""
+        """What the mark on the tab says, for its tooltip and for screen readers."""
+        return ("Changed on disk; this tab has unsaved edits" if self.disk_newer else
+                "Changed on disk since you last looked at it" if self.news and not self.dirty else "")
 
     def check_disk(self):
         """Regular check: load a file another program changed, or only warn if this tab has unsaved edits."""
@@ -8227,6 +8256,7 @@ class ReadingDoc:
             self.win.message(f"Could not save: {e}")
             return
         self.path, self.load_failed, self.disk_newer = dest, False, False
+        self.new_version(text, True)
         if changed:
             self.shown = dest
             self.pending_place = None
@@ -10554,10 +10584,13 @@ def run(argv, server=None):
 
         def refresh_tab(self, d):
             name = d.title() + (" (GitHub)" if d.repo else "")
-            mark = "⚠ " if d.disk_newer else "● " if d.dirty else ""
+            mark, note = d.tab_mark(), d.disk_note()
             if d.tab_label is not None:
                 d.tab_label.set_text(mark + name)
-                d.tab_box.set_tooltip_text((d.path or name) + format_suffix(d.fmt) + d.disk_note())
+                d.tab_box.set_tooltip_text((d.path or name) + format_suffix(d.fmt) + (note and "\n" + note))
+                i = self.notebook.page_num(d.paned)
+                if i >= 0:   # a name once given stays, so always give one
+                    self.notebook.get_accessible().ref_accessible_child(i).set_name(name + ", " + note if note else mark + name)
             if d is self.doc:
                 self.set_title(f"{mark}{name} - mdview")
 
@@ -10801,6 +10834,7 @@ def run(argv, server=None):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            d.look()
             self.tab_folder(d)
             self.refresh_outline()
             self.touch(d)
@@ -11001,7 +11035,7 @@ def run(argv, server=None):
                     where = "~" + where[len(home):]
                 lbl = Gtk.Label()
                 lbl.set_xalign(0)
-                lbl.set_markup("%s%s   <small>%s</small>" % ("● " if d.dirty else "",
+                lbl.set_markup("%s%s   <small>%s</small>" % (d.tab_mark(),
                                                             htmlmod.escape(name, quote=False),
                                                             htmlmod.escape(where, quote=False)))
                 if i == self.sw_i:
@@ -12939,11 +12973,12 @@ def run_qt(argv, single=False):
         # ---------- tabs ----------
         def refresh_tab(self, d):
             name = d.title() + (" (GitHub)" if d.repo else "")
-            mark = "⚠ " if d.disk_newer else "● " if d.dirty else ""
+            mark, note = d.tab_mark(), d.disk_note()
             i = self.tabs.indexOf(d.splitter)
             if i >= 0:
                 self.tabs.setTabText(i, (mark + name).replace("&", "&&"))
-                self.tabs.setTabToolTip(i, (d.path or name) + format_suffix(d.fmt) + d.disk_note())
+                self.tabs.setTabToolTip(i, (d.path or name) + format_suffix(d.fmt) + (note and "\n" + note))
+                self.tabs.tabBar().setAccessibleTabName(i, note and name + ", " + note)
             if d is self.doc:
                 self.setWindowTitle(f"{mark}{name} - mdview")
 
@@ -13140,6 +13175,7 @@ def run_qt(argv, single=False):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            d.look()
             self.tab_folder(d)
             self.refresh_outline()
             self.touch(d)
@@ -13682,7 +13718,7 @@ def run_qt(argv, single=False):
                     where = "~" + where[len(home):]
                 style = "background:#0969da;" if i == self.sw_i else ""
                 rows.append("<tr><td style='padding:4px 14px;%s'>%s%s &nbsp; <small>%s</small></td></tr>"
-                            % (style, "● " if d.dirty else "", htmlmod.escape(d.title()), htmlmod.escape(where)))
+                            % (style, d.tab_mark(), htmlmod.escape(d.title()), htmlmod.escape(where)))
             self.switcher.setText("<table cellspacing='2'>%s</table>" % "".join(rows))
             self.switcher.adjustSize()
             par = self.switcher.parentWidget()
