@@ -8386,7 +8386,8 @@ class ReadingDoc:
         if not self.repo:
             text = self.current_text()
             self.js("mdChanges(%s);%smdMarkComments()" % (json.dumps(change_ranges(self.changes, text)), self.comment_state(text)))
-        if self.pending_place:
+        self.win.find_again(self)
+        if self.pending_place:   # after the search, which scrolls to its first match
             self.go_to_place(self.pending_place)
 
     def go_to_place(self, place):
@@ -9199,6 +9200,13 @@ class ReadingWindow:
                 self.select(d)
                 break
         return bool(self.docs)
+
+    def find_again(self, d):
+        """The page of d was made anew, perhaps for another document: the matches in it and their number are gone."""
+        if self.editing():
+            self.on_doc_edited(d)
+        elif d is self.doc:
+            self.refresh_find_context()
 
     def refresh_outline(self):
         self.section = -1

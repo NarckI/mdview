@@ -642,6 +642,8 @@ def new_reading_test(w):
     same_file_link_checks(w, D, check, until, js, insert_top)
     wiki_checks(w, D, check, until, js)
     folder_watch_checks(w, D, check, lambda node: w.folder_tree.collapse_row(w.folder_tree.get_model().get_path(node)))
+    from tabs_checks import find_after_link_checks
+    find_after_link_checks(w, D, check, until, js, w.find_entry.set_text)
 
 
 def folder_test(w):

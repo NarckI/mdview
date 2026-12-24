@@ -124,3 +124,38 @@ def news_checks(w, folder, check, insert, tab, popup):
     for d in [d for d in w.docs if d.path and Path(d.path).parent == folder]:
         w.close_doc(d)
     w.select(before)
+
+
+def find_after_link_checks(w, folder, check, until, js, find):
+    """find(text): type in the Find box. The count belongs to the document on screen, also after following a link."""
+    folder = Path(folder, "find-link")
+    folder.mkdir()
+    before = w.doc
+    first, second = folder / "one.md", folder / "two.md"
+    first.write_text("needle needle needle\n\n[two](two.md)\n")
+    second.write_text("# Two\n\nneedle here and a needle there\n\n" + "filler\n\n" * 200 + "## Last\n\nend\n")
+    count = getattr(w.count_lbl, "get_text", None) or w.count_lbl.text   # GTK or Qt
+    marks = lambda d: js(d, "return document.querySelectorAll('mark.mdfind').length")
+    d = w.open_path(str(first))
+    until(lambda: d.reading_ready)
+    w.set_editing(False)
+    w.open_find()
+    find("needle")
+    check(until(lambda: count() == "1 of 3", 5), "find counts the matches in the page")
+    d.navigate(str(second))
+    check(until(lambda: count() == "1 of 2", 5) and marks(d) == 2, "after following a link the count and marks are for the new page")
+    d.go(True)
+    check(until(lambda: count() == "1 of 3", 5), "and after going back")
+    w.set_editing(True)
+    check(until(lambda: count() == "3 found", 5), "find counts the matches in the editor")
+    d.navigate(str(second))
+    check(until(lambda: count() == "2 found", 5), "after following a link the count is for the new text")
+    w.set_editing(False)
+    d.go(True)
+    until(lambda: count() == "1 of 3", 5)
+    d.navigate(str(second), "last")
+    check(until(lambda: count() == "1 of 2", 5) and until(lambda: (js(d, "return scrollY") or 0) > 500, 5),
+          "a link to a heading still goes there while find is open")
+    w.close_find()
+    w.close_doc(d)
+    w.select(before)
