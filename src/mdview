@@ -8762,6 +8762,11 @@ class ReadingWindow:
             self.settings["folder_width"] = width
             self.width_changed = True
 
+    def keep_setting(self, key):
+        """The user chose what this window has already. Another window may have stored something else since."""
+        if load_settings()[key] != self.settings[key]:
+            save_settings(self.settings, keys=[key])
+
     def save_folder_width(self):
         # Use the existing window timer to avoid writing on every pixel of a drag.
         if self.width_changed:
@@ -10170,7 +10175,7 @@ def run(argv, server=None):
         def set_setting(self, key, value):
             """Change one preference, save it and apply it to every open tab."""
             if self.settings.get(key) == value:
-                return
+                return self.keep_setting(key)
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
             save_settings(self.settings, keys=[key])
@@ -10239,6 +10244,9 @@ def run(argv, server=None):
                     c.append(o, labels[o])
                 c.set_active_id(current)
                 c.connect("changed", lambda c: on_change(c.get_active_id()))
+                menu = c.get_popup_accessible().get_widget()
+                if isinstance(menu, Gtk.Menu):   # says so too if the same one is chosen again (see keep_setting)
+                    menu.connect("menu-activate", lambda *a: on_change(c.get_active_id()))
                 return c
 
             def check(label, key, tip=""):
@@ -13402,7 +13410,7 @@ def run_qt(argv, single=False):
         def set_setting(self, key, value):
             """Change one preference, save it and apply it to every open tab."""
             if self.settings.get(key) == value:
-                return
+                return self.keep_setting(key)
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
             save_settings(self.settings, keys=[key])
@@ -13450,6 +13458,7 @@ def run_qt(argv, single=False):
                     c.addItem(labels[o], o)
                 c.setCurrentIndex(options.index(current))
                 c.currentIndexChanged.connect(lambda i: on_change(c.itemData(i)))
+                c.activated.connect(lambda i: on_change(c.itemData(i)))   # the same one again, too (see keep_setting)
                 return c
 
             def check(label, key, tip=""):

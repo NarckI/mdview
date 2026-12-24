@@ -642,7 +642,24 @@ def new_reading_test(w):
     same_file_link_checks(w, D, check, until, js, insert_top)
     wiki_checks(w, D, check, until, js)
     folder_watch_checks(w, D, check, lambda node: w.folder_tree.collapse_row(w.folder_tree.get_model().get_path(node)))
-    from tabs_checks import find_after_link_checks, restart_checks
+    from tabs_checks import find_after_link_checks, restart_checks, same_setting_checks
+
+    def pick_again(value):
+        found = []
+
+        def look(widget):
+            if isinstance(widget, Gtk.ComboBoxText) and widget.get_active_id() == value:
+                found.append(widget)
+            elif isinstance(widget, Gtk.Container):
+                widget.forall(look)
+        look(w.prefs)
+        found[0].popup()
+        pump(0.2)
+        menu = found[0].get_popup_accessible().get_widget()
+        menu.activate_item(menu.get_children()[found[0].get_active()], True)
+        pump(0.2)
+        w.prefs.destroy()
+    same_setting_checks(w, M, check, pick_again)
     restart_checks(w, M, D, check)
     find_after_link_checks(w, D, check, until, js, w.find_entry.set_text)
 

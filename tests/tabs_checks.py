@@ -189,3 +189,25 @@ def restart_checks(w, M, folder, check, start=None):
     for d in docs:
         w.close_doc(d)
     w.select(before)
+
+
+def same_setting_checks(w, M, check, pick_again):
+    """Another window stored something else, and the user chooses here what this window has already.
+    pick_again(value): open the list in Preferences that shows this value and choose it again."""
+    def stored(**values):
+        M.save_settings(dict(M.load_settings(), **values))
+
+    here = dict(w.settings)
+    stored(wrap=not here["wrap"], shortcuts={"save": ["F2"]})
+    w.set_setting("wrap", here["wrap"])
+    now = M.load_settings()
+    check(now["wrap"] == here["wrap"] and now["shortcuts"] == {"save": ["F2"]},
+          "a setting this window has already is stored again if another window changed it, and nothing else")
+    with patch.object(M, "save_settings") as save:
+        w.set_setting("wrap", here["wrap"])
+    check(not save.called, "without such a change nothing is written")
+    stored(shortcuts=here["shortcuts"], preview_width="full")
+    w.show_preferences()
+    check(M.load_settings()["preview_width"] == "full", "opening Preferences stores nothing")
+    pick_again(here["preview_width"])
+    check(M.load_settings() == M.clean_settings(here), "choosing the same preview width again stores it")
