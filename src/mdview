@@ -242,13 +242,14 @@ function mdNeed(name) {
   var w = window.webkit;
   if (w && w.messageHandlers && w.messageHandlers.lib) w.messageHandlers.lib.postMessage(name);
 }
+var MDTEX = new WeakMap();   /* the source of each formula it drew */
 function mdMath() {
   var els = document.querySelectorAll('.math-inline:not(.math-done), .math-display:not(.math-done), .math-block:not(.math-done)');
   if (!els.length) return;
   var katex = mdLib('katex'); if (!katex) { mdNeed('katex'); return; }
   for (var i = 0; i < els.length; i++) {
     var el = els[i], tex = el.textContent;
-    el.classList.add('math-done'); el.title = tex;
+    el.classList.add('math-done'); el.title = tex; MDTEX.set(el, tex);
     try {
       katex.render(tex, el, {displayMode: !mdHas(el, 'math-inline'), throwOnError: false, trust: false,
                             strict: 'ignore', maxSize: 50, maxExpand: 1000});
@@ -562,68 +563,175 @@ function mdChangeStep(d) {
    fn = the label of the footnote it is in (footnotes are drawn away from their lines).
    Every message carries MDN.page, Python's number for the text this page shows, so one that is still on its way when the
    file changes or another one is opened isn't mixed up.
+   off: this page isn't a document but says why there is none.
    Passages are coloured with the CSS Custom Highlight API, so the DOM that find and scroll sync use stays as it is. */
 var MDN = {list: [], draft: null, marks: [], els: [], card: null, closed: null, ui: null, btn: null, bar: null, rows: null,
            toast: null, watch: null, ends: null, down: false, timer: 0, open: 0, page: 0, keys: false,
-           paper: false};
-var MDN_SKIP = /^(style|script|template|title|textarea|select|button)$/i;   /* no text of the document */
+           paper: false, off: false, faint: false, styles: new Map(), tex: new WeakMap(), rgb: {}};
+/* no text of the document */
+var MDN_SKIP = /^(style|script|template|title|textarea|select|button|datalist|audio|video|canvas|iframe|noscript)$/i;
+/* Raw HTML can't run scripts, but it can get in the way of ours: with <form><input name="nextSibling"></form>,
+   form.nextSibling is the input, and with <img name="body">, document.body is the image. So here `document` and the
+   elements of the document are only read with the browser's own functions: DOM.nextSibling(n). */
+var DOM = {};
+[[Node, 'nodeType nodeName nodeValue parentNode firstChild lastChild childNodes nextSibling textContent contains compareDocumentPosition'],
+ [Element, 'tagName id classList children closest getAttribute querySelectorAll getBoundingClientRect scrollIntoView'],
+ [Document, 'body documentElement activeElement querySelector getElementById createElement createTextNode createRange createTreeWalker']
+].forEach(function (x) {
+  x[1].split(' ').forEach(function (name) {
+    var d = Object.getOwnPropertyDescriptor(x[0].prototype, name);
+    DOM[name] = d.get ? function (n) { return d.get.call(n); } :
+                        function (n) { return d.value.apply(n, Array.prototype.slice.call(arguments, 1)); };
+  });
+});
 function mdNoteHandler() { var w = window.webkit, h = w && w.messageHandlers; return (h && h.comment) || null; }
 function mdNotePost(m) { var h = mdNoteHandler(); if (MDN.page) m.page = MDN.page; if (h) h.postMessage(JSON.stringify(m)); }
-function mdNoteOwn(n) { return !!(MDN.ui && n instanceof Node && MDN.ui.contains(n)); }
+function mdNoteOwn(n) { return !!(MDN.ui && n instanceof Node && DOM.contains(MDN.ui, n)); }
 function mdNoteGet(id) { return MDN.list.filter(function (c) { return c.id === id; })[0] || null; }
 function mdNoteBare(s) { return s.replace(/\\s+/g, ''); }
 function mdNoteKey(c) { return c.id + ' ' + mdNoteBare(c.quote); }
-function mdNoteArticle() { return document.querySelector('article'); }
+function mdNoteArticle() { return DOM.querySelector(document, 'article'); }
+function mdNoteIs(el, c) { return DOM.classList(el).contains(c); }
+
+/* ---- what the user can see. Raw HTML can hide text, and a quote must not hold what nobody saw. These are the usual
+   ways: display, visibility, opacity, clipping, tiny letters, the colour of the background. Text in a closed <details>
+   counts as seen here, or its comments couldn't be found; mdNoteLaid() is the check for the moment of selecting. */
+function mdNoteStyle(el) {   /* {css, gone: it and all in it is invisible, back: the colour behind its text or null} */
+  var x = MDN.styles.get(el), up, s, m;
+  if (x) return x;
+  s = getComputedStyle(el); up = DOM.parentNode(el);
+  up = up && DOM.nodeType(up) === 1 ? mdNoteStyle(up) : {gone: false, back: mdDark() ? [18, 18, 18, 1] : [255, 255, 255, 1]};   /* only if the page has none */
+  x = {css: s, gone: up.gone || s.display === 'none' || s.opacity < 0.1 || s.contentVisibility === 'hidden' ||
+                     /opacity\\(0(\\.0\\d*)?%?\\)/.test(s.filter) || /^(inset\\((5\\d|[6-9]\\d|1\\d\\d)[\\d.]*%|circle\\(0)/.test(s.clipPath),
+       back: up.back};
+  if (/^(absolute|fixed)$/.test(s.position) && (m = /^rect\\(([-\\d.]+)px,? ([-\\d.]+)px,? ([-\\d.]+)px,? ([-\\d.]+)px\\)/.exec(s.clip)))
+    x.gone = x.gone || m[1] - 0 + 2 > m[3] || m[4] - 0 + 2 > m[2];
+  if (s.backgroundImage !== 'none') x.back = null;
+  else if ((m = mdNoteRgb(s.backgroundColor))[3] > 0.5) x.back = m;
+  MDN.styles.set(el, x);
+  return x;
+}
+function mdNoteRgb(css) {   /* any CSS colour as [red, green, blue, alpha] */
+  var x = MDN.rgb[css], c = MDN.pixel;
+  if (x) return x;
+  if (!c) {
+    c = DOM.createElement(document, 'canvas'); c.width = c.height = 1;
+    c = MDN.pixel = c.getContext('2d', {willReadFrequently: true});
+  }
+  c.clearRect(0, 0, 1, 1); c.fillStyle = '#000'; c.fillStyle = css; c.fillRect(0, 0, 1, 1);
+  x = c.getImageData(0, 0, 1, 1).data;
+  return (MDN.rgb[css] = [x[0], x[1], x[2], x[3] / 255]);
+}
+function mdNoteSeen(el) {   /* whether text directly in el can be seen */
+  var x = mdNoteStyle(el), s = x.css, c;
+  if (x.seen == null) {
+    x.seen = !x.gone && s.visibility === 'visible' && parseFloat(s.fontSize) >= 4;
+    if (x.seen && x.back) {   /* not before a picture or a gradient: letters can be cut out of it */
+      c = mdNoteRgb(s.webkitTextFillColor || s.color);
+      x.faint = ![0, 1, 2].some(function (i) { return Math.abs(c[i] - x.back[i]) * c[3] > 20; });
+      if (x.faint) { x.seen = false; MDN.faint = true; }
+    }
+  }
+  return x.seen;
+}
+/* Whether a text node or element has a place on the page now: not in a closed <details>, moved out of the page or cut off. */
+function mdNoteLaid(n) {
+  var r = DOM.createRange(document), art = mdNoteArticle(), el, p, kid = n, s, boxes, cuts = [];
+  for (el = DOM.parentNode(n); el && el !== art; kid = el, el = DOM.parentNode(el)) {
+    if (mdNoteShut(el, kid, 1)) return false;
+    s = mdNoteStyle(el).css;
+    if (/hidden|clip/.test(s.overflowX + s.overflowY) && s.display !== 'inline') cuts.push(DOM.getBoundingClientRect(el));
+  }
+  if (DOM.nodeType(n) === 3 && !/\\S/.test(DOM.nodeValue(n))) return true;
+  r.selectNode(n);
+  boxes = Array.prototype.slice.call(r.getClientRects());
+  return boxes.some(function (b) {
+    p = {left: Math.max(b.left, -window.scrollX), top: Math.max(b.top, -window.scrollY), right: b.right, bottom: b.bottom};
+    cuts.forEach(function (c) {
+      p.left = Math.max(p.left, c.left); p.right = Math.min(p.right, c.right);
+      p.top = Math.max(p.top, c.top); p.bottom = Math.min(p.bottom, c.bottom);
+    });
+    return p.right - p.left > 1 && p.bottom - p.top > 1;
+  });
+}
+/* Whether `kid` is in the part of its parent el that a <details> hides. how: 0 or 3 = never, 1 = if it is closed, 2 = always */
+function mdNoteShut(el, kid, how) {
+  if (!how || how === 3 || DOM.tagName(el) !== 'DETAILS' || (how === 1 && DOM.getAttribute(el, 'open') !== null)) return false;
+  for (var x = DOM.firstChild(el); x && !/^summary$/i.test(DOM.nodeName(x)); x = DOM.nextSibling(x));
+  return x !== kid;
+}
 
 /* ---- text of the document. A formula or a diagram is one piece, with its source as the text. */
 function mdNoteAtom(n) {
-  n = n.nodeType === 1 ? n : n.parentNode;
-  return n && n.closest ? n.closest('.math-inline, .math-display, .math-block, .mermaid-block') : null;
+  n = DOM.nodeType(n) === 1 ? n : DOM.parentNode(n);
+  return n && DOM.nodeType(n) === 1 ? DOM.closest(n, '.math-inline, .math-display, .math-block, .mermaid-block') : null;
 }
+function mdNoteVisible(el) {   /* all text in el that can be seen */
+  var w = DOM.createTreeWalker(document, el, NodeFilter.SHOW_TEXT), t = '';
+  while (w.nextNode()) if (mdNoteSeen(DOM.parentNode(w.currentNode))) t += DOM.nodeValue(w.currentNode);
+  return t;
+}
+/* Only from what mdMath() and mdMermaid() noted: the document can have elements with the same classes and titles. */
 function mdNoteSource(el) {
-  if (mdHas(el, 'mermaid-block')) return el.mdSrc != null ? el.mdSrc : el.textContent;
-  var tex = mdHas(el, 'math-done') && el.title ? el.title : el.textContent, d = mdHas(el, 'math-inline') ? '$' : '$$';
-  return d + tex + d;
+  var graph = mdNoteIs(el, 'mermaid-block'), t = graph ? el.mdSrc : MDTEX.get(el), d = mdNoteIs(el, 'math-inline') ? '$' : '$$';
+  if (typeof t !== 'string') t = mdNoteVisible(el);
+  else if (!graph) {
+    if (!MDN.tex.has(el)) MDN.tex.set(el, mdNoteTex(el, t));
+    t = MDN.tex.get(el);
+  }
+  if (graph) return t.replace(/^[ \\t]*(%%|acc(Title|Descr)\\b).*\\n?/gm, '');
+  return d + t + d;
+}
+/* The source of a formula, or what is drawn if there is more in the source: \\phantom, macros, white letters. */
+function mdNoteTex(el, tex) {
+  var t = tex.replace(/(\\\\[^])|%.*\\n?/g, function (m, kept) { return kept || ''; }), shown = mdNoteVisible(el),
+      words = t.replace(/\\\\begin\\s*\\{(array|alignat\\*?|alignedat|darray|subarray)\\}\\s*(\\[\\w\\])?\\s*\\{[^}]*\\}/g, ' ')
+               .replace(/\\\\(begin|end|(text|f)?color(box)?|(math|operator)?(size|class))\\s*\\{[^}]*\\}/g, ' ')
+               .replace(/\\\\([a-zA-Z@]+|[^])/g, ' ').replace(/[\\d.]\\s*(em|ex|mu|pt|px|mm|cm|in|bp|pc|dd|cc|nd|nc|sp)(?![a-z])/g, ' ')
+               .match(/\\p{L}{2,}/gu) || [];
+  shown = mdNoteBare(shown);
+  return words.every(function (x) { return shown.indexOf(x) >= 0; }) ? t : shown;
 }
 /* The pieces {n: node, a: offset, t: text, atom} from node n (offset a) through node `last` (up to offset b, or all of it)
-   or up to node `halt`; not much more than `room` characters. */
-function mdNotePieces(n, a, last, b, halt, room) {
+   or up to node `halt`; not much more than `room` characters. how: see mdNoteShut(); 1 is for what is seen right now, 3 also takes letters in the colour behind them. */
+function mdNotePieces(n, a, last, b, halt, room, how) {
   var art = mdNoteArticle(), out = [], size = 0, first = n, el, p, t;
   if ((el = mdNoteAtom(n))) first = n = el;
   if ((el = mdNoteAtom(last))) last = el;
-  if (!last.contains(n) && (n.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_PRECEDING)) return out;
+  if (!DOM.contains(last, n) && (DOM.compareDocumentPosition(n, last) & Node.DOCUMENT_POSITION_PRECEDING)) return out;
   while (n && n !== halt && size < room) {
-    var deep = false;
-    p = null;
-    if (n.nodeType === 3) {
+    var deep = false, type = DOM.nodeType(n);
+    p = null; el = DOM.parentNode(n);
+    if (n !== art && mdNoteShut(el, n, how)) { }
+    else if (type === 3) {
       var from = n === first ? a : 0;
-      t = n.nodeValue.slice(from, n === last && b != null ? b : undefined);
-      if (t) p = {n: n, a: from, t: t, atom: false};
-    } else if (n.nodeType === 1) {
-      if (mdNoteAtom(n) === n) p = {n: n, a: 0, t: mdNoteSource(n), atom: true};
-      else if (n.tagName === 'BR') p = {n: n, a: 0, t: '\\n', atom: true};
-      else deep = !MDN_SKIP.test(n.tagName);
+      t = DOM.nodeValue(n).slice(from, n === last && b != null ? b : undefined);
+      if (t && (mdNoteSeen(el) || (how === 3 && mdNoteStyle(el).faint))) p = {n: n, a: from, t: t, atom: false};
+    } else if (type === 1) {
+      if (mdNoteAtom(n) === n) { if (mdNoteSeen(n)) p = {n: n, a: 0, t: mdNoteSource(n), atom: true}; }
+      else if (DOM.tagName(n) === 'BR') p = {n: n, a: 0, t: '\\n', atom: true};
+      else deep = !MDN_SKIP.test(DOM.tagName(n)) && !mdNoteStyle(n).gone;
     }
-    if (p) { out.push(p); size += p.t.length; }
-    if (deep && n.firstChild) { n = n.firstChild; continue; }
-    if (n !== last && n.contains(last)) break;
-    while (n && n !== last && n !== art && !n.nextSibling) n = n.parentNode;
-    n = !n || n === last || n === art ? null : n.nextSibling;
+    if (p && (how !== 1 || DOM.nodeName(n) === 'BR' || mdNoteLaid(n))) { out.push(p); size += p.t.length; }
+    if (deep && DOM.firstChild(n)) { n = DOM.firstChild(n); continue; }
+    if (n !== last && DOM.contains(n, last)) break;
+    while (n && n !== last && n !== art && !DOM.nextSibling(n)) n = DOM.parentNode(n);
+    n = !n || n === last || n === art ? null : DOM.nextSibling(n);
   }
   return out;
 }
 function mdNoteJoin(ps) {
-  var s = '', was = null;
+  var s = '', was = null, art = mdNoteArticle();
   ps.forEach(function (p) {
-    var el = p.n.nodeType === 1 ? p.n : p.n.parentNode, t = p.t;
-    while (el.parentNode && !MDF_BLOCK.test(el.tagName)) el = el.parentNode;
-    if (p.n.tagName === 'BR') { s += '\\n'; return; }
+    var el = DOM.nodeType(p.n) === 1 ? p.n : DOM.parentNode(p.n), t = p.t;
+    while (el !== art && !MDF_BLOCK.test(DOM.tagName(el))) el = DOM.parentNode(el);
+    if (DOM.nodeName(p.n) === 'BR') { s += '\\n'; return; }
     if (el !== was) {
       if (!/\\S/.test(t)) return;   /* the line breaks between two blocks */
-      if (was) s = s.replace(/\\s+$/, '') + (/^T[DH]$/.test(el.tagName) && el.parentNode === was.parentNode ? '\\t' : '\\n');
+      if (was) s = s.replace(/\\s+$/, '') + (/^T[DH]$/.test(DOM.tagName(el)) && DOM.parentNode(el) === DOM.parentNode(was) ? '\\t' : '\\n');
       was = el;
     }
-    if (!p.atom && !el.closest('pre')) { t = t.replace(/\\s+/g, ' '); if (!s || /\\s$/.test(s)) t = t.replace(/^ /, ''); }
+    if (!p.atom && !DOM.closest(el, 'pre')) { t = t.replace(/\\s+/g, ' '); if (!s || /\\s$/.test(s)) t = t.replace(/^ /, ''); }
     s += t;
   });
   return s.trim();
@@ -636,46 +744,56 @@ function mdNoteLines(n) {   /* [first line, line after the last] of the block no
     m = MDN.at = {an: an, by: new Map(), lines: an.map(function (x) { return x[0]; }).sort(function (x, y) { return x - y; })};
     for (i = 0; i < an.length; i++) m.by.set(an[i][1], an[i]);
   }
-  for (el = n; el && !m.by.has(el); el = el.parentNode) if (el.tagName === 'TR') row = el;
+  for (el = n; el && !m.by.has(el); el = DOM.parentNode(el)) if (DOM.nodeName(el) === 'TR') row = el;
   if (el) {
     var x = m.by.get(el);
     line = x[0];
-    if (row && x[2] === 'table' && !mdHas(el, 'front-matter')) {   /* as in mdRows */
-      i = Array.prototype.indexOf.call(el.querySelectorAll('tr'), row);
+    if (row && x[2] === 'table' && !mdNoteIs(el, 'front-matter')) {   /* as in mdRows */
+      i = Array.prototype.indexOf.call(DOM.querySelectorAll(el, 'tr'), row);
       return [line + (i ? i + 1 : 0), line + (i ? i + 1 : 0) + 1];
     }
   } else {   /* in no block the scan knows (raw HTML): the one before it */
-    for (i = an.length - 1; i >= 0; i--) if (an[i][1].compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING) { line = an[i][0]; break; }
+    for (i = an.length - 1; i >= 0; i--) if (DOM.compareDocumentPosition(an[i][1], n) & Node.DOCUMENT_POSITION_FOLLOWING) { line = an[i][0]; break; }
   }
   var lo = 0, hi = m.lines.length;
   while (lo < hi) { i = (lo + hi) >> 1; if (m.lines[i] > line) hi = i; else lo = i + 1; }
   return [Math.max(line, 0), lo < m.lines.length ? m.lines[lo] : Math.max(MD.total, line + 1)];
 }
 function mdNoteFoot(n) {   /* the label of the footnote node n is in */
-  var el = n.nodeType === 1 ? n : n.parentNode;
-  el = el.closest('.footnote li[id^="fn:"]');
-  return el ? el.id.slice(3) : '';
+  var el = DOM.nodeType(n) === 1 ? n : DOM.parentNode(n);
+  el = DOM.closest(el, '.footnote li[id^="fn:"]');
+  return el ? DOM.id(el).slice(3) : '';
 }
 /* The elements lines c.line to c.end are drawn in. open: elements up to .next that mdAlign couldn't pair belong to them. */
 function mdNoteBlocks(c) {
   var bl = mdBlocks(), out = [], lo = 0, hi = bl.length, i, el;
-  if (c.fn) { el = document.getElementById('fn:' + c.fn); return el && mdNoteArticle().contains(el) ? [el] : []; }
+  if (c.fn) {   /* it can go on in the next footnotes */
+    el = DOM.getElementById(document, 'fn:' + c.fn);
+    if (el && DOM.contains(mdNoteArticle(), el)) { out.push(el); out.open = true; out.next = null; }
+    return out;
+  }
   while (lo < hi) { i = (lo + hi) >> 1; if (bl[i][0] <= c.line) lo = i + 1; else hi = i; }
   for (i = Math.max(lo - 1, 0); i < bl.length && bl[i][0] < c.end; i++)
     out.push.apply(out, bl[i][2] === 'table' ? mdRows(bl[i], c.line, c.end) : [bl[i][1]]);
   if (out.length && bl[i - 1][2] !== 'table') { out.open = true; out.next = bl[i] ? bl[i][1] : null; }
   return out;
 }
-/* The text of these blocks without white space, and where each piece starts in it; enough of it to find `bare`. */
+/* The text of these blocks without white space, and where each piece starts in it; enough of it to find `bare`. A closed
+   <details> in the middle of a selection isn't in the quote, so it is tried without them if there are any; and text
+   that can't be read in this theme can be read in the other. */
 function mdNoteText(els, bare) {
-  var t = {s: '', at: [], ps: []};
-  if (els.length) t.ps = mdNotePieces(els[0], 0, els.open ? mdNoteArticle() : els[els.length - 1], null, els.next || null,
-                                      els[0].textContent.length + 4 * bare.length + 2000);
-  t.ps.forEach(function (p) { t.at.push(t.s.length); t.s += mdNoteBare(p.t); });
-  return t;
+  var t = null, last = els.length && (els.open ? mdNoteArticle() : els[els.length - 1]);
+  [0, 2, 3].forEach(function (how) {
+    if (!els.length || (t && (t.s.indexOf(bare) >= 0 || !(how === 2 ? DOM.querySelector(document, 'article details') : MDN.faint)))) return;
+    var u = {s: '', at: [], ps: mdNotePieces(els[0], 0, last, null, els.next || null,
+                                             DOM.textContent(els[0]).length + 4 * bare.length + 2000, how)};
+    u.ps.forEach(function (p) { u.at.push(u.s.length); u.s += mdNoteBare(p.t); });
+    if (!t || u.s.indexOf(bare) >= 0) t = u;
+  });
+  return t || {s: '', at: [], ps: []};
 }
 function mdNoteRange(t, i, j) {   /* characters i to j of mdNoteText() as a DOM range */
-  var r = document.createRange();
+  var r = DOM.createRange(document);
   function spot(i, end) {
     var k = t.at.length - 1, p, o = 0;
     while (t.at[k] > i) k--;
@@ -691,24 +809,24 @@ function mdNoteFind(c) {   /* {c, range or null, els: blocks to outline}, or nul
   var els = mdNoteBlocks(c), q = mdNoteBare(c.quote), t = mdNoteText(els, q), i = -1, j, n = c.nth || 0;
   if (q) while ((j = t.s.indexOf(q, i + 1)) >= 0) { i = j; if (n-- <= 0) break; }
   if (i < 0 && !c.fn && q) {   /* a footnote whose label Python didn't keep */
-    var notes = mdNoteArticle().querySelectorAll('.footnote li[id^="fn:"]');
+    var notes = DOM.querySelectorAll(mdNoteArticle(), '.footnote li[id^="fn:"]');
     for (j = 0; j < notes.length && i < 0; j++) {
       var u = mdNoteText([notes[j]], q);
       if ((i = u.s.indexOf(q)) >= 0) { t = u; els = [notes[j]]; }
     }
   }
   if (!els.length) return null;
-  if (i < 0) return {c: c, range: null, els: els};
-  var r = mdNoteRange(t, i, i + q.length);
+  var r = i < 0 ? null : mdNoteRange(t, i, i + q.length);
+  if (!r || (c.fn && r.comparePoint(els[0], 0) < 0 && !DOM.contains(els[0], r.startContainer))) return {c: c, range: null, els: els};
   return {c: c, range: r, els: mdNoteCan() ? t.ps.filter(function (p) {
-    return r.intersectsNode(p.n) && (p.atom ? mdHas(p.n, 'mermaid-block') : mdNoteUnpainted(p));
-  }).map(function (p) { return p.atom ? p.n : p.n.parentNode; }) : els};
+    return r.intersectsNode(p.n) && (p.atom ? DOM.nodeName(p.n) !== 'BR' && mdNoteIs(p.n, 'mermaid-block') : mdNoteUnpainted(p));
+  }).map(function (p) { return p.atom ? p.n : DOM.parentNode(p.n); }) : els};
 }
 /* WebKitGTK (2.52) doesn't draw ::highlight in text directly next to a block, as in a list item with a list in it. */
 function mdNoteUnpainted(p) {
-  var el = p.n.parentNode;
-  return !/Chrome\\//.test(navigator.userAgent) && /\\S/.test(p.t) && !/^(ARTICLE|SECTION)$/.test(el.tagName) &&
-         Array.prototype.some.call(el.children, function (x) { return x.tagName !== 'BR' && MDF_BLOCK.test(x.tagName); });
+  var el = DOM.parentNode(p.n);
+  return !/Chrome\\//.test(navigator.userAgent) && /\\S/.test(p.t) && !/^(ARTICLE|SECTION)$/.test(DOM.tagName(el)) &&
+         Array.prototype.some.call(DOM.children(el), function (x) { x = DOM.tagName(x); return x !== 'BR' && MDF_BLOCK.test(x); });
 }
 function mdNoteCan() { return !!(window.CSS && CSS.highlights && typeof Highlight === 'function'); }
 
@@ -736,11 +854,11 @@ function mdMarkComments() {
 function mdNotePaint() {
   var k = MDN.card, art = mdNoteArticle(), all = [], on = [];
   if (MDN.watch) MDN.watch.disconnect();
-  MDN.els.forEach(function (el) { el.classList.remove('mdnote'); });
-  MDN.els = []; MDN.marks = [];
+  MDN.els.forEach(function (el) { DOM.classList(el).remove('mdnote'); });
+  MDN.els = []; MDN.marks = []; MDN.styles = new Map();
   if (mdNoteCan() && MDN.paper) { CSS.highlights.delete('mdnote'); CSS.highlights.delete('mddraft'); }
   if (!art || MDN.paper) return;
-  function outline(el) { if (!el.classList.contains('mdnote')) { el.classList.add('mdnote'); MDN.els.push(el); } }
+  function outline(el) { if (!mdNoteIs(el, 'mdnote')) { DOM.classList(el).add('mdnote'); MDN.els.push(el); } }
   MDN.list.forEach(function (c) {
     var m = c.stale ? null : mdNoteFind(c);
     if (!m) return;
@@ -762,7 +880,7 @@ function mdNotePaint() {
   MDN.watch.observe(art, {childList: true, subtree: true});
 }
 function mdNoteEl(parent, tag, cls, text) {
-  var el = document.createElement(tag);
+  var el = DOM.createElement(document, tag);
   if (cls) el.className = cls;
   if (text) el.textContent = text;
   if (tag === 'button') el.type = 'button';
@@ -771,14 +889,14 @@ function mdNoteEl(parent, tag, cls, text) {
 }
 function mdNoteUI() {
   if (MDN.ui) return MDN.ui;
-  var ui = MDN.ui = mdNoteEl(document.body, 'div', 'md-notes');
+  var ui = MDN.ui = mdNoteEl(DOM.body(document), 'div', 'md-notes');
   MDN.toast = mdNoteEl(ui, 'div', 'md-note-say'); MDN.toast.setAttribute('role', 'status');
   ui.addEventListener('focusin', mdNoteKeys); ui.addEventListener('focusout', mdNoteKeys);
   return ui;
 }
 /* Tell Python when the keys belong to the card or the list, so Esc doesn't close the find bar instead. */
 function mdNoteKeys(e) {
-  var el = e && e.type === 'focusout' ? e.relatedTarget : document.activeElement, on = !!(MDN.card || MDN.rows) && mdNoteOwn(el);
+  var el = e && e.type === 'focusout' ? e.relatedTarget : DOM.activeElement(document), on = !!(MDN.card || MDN.rows) && mdNoteOwn(el);
   if (on !== MDN.keys) { MDN.keys = on; mdNotePost({op: 'keys', on: on}); }
 }
 function mdNoteSay(text) {
@@ -789,7 +907,7 @@ function mdNoteSay(text) {
 }
 function mdNoteWhere(el, c) {
   el.textContent = c.fn ? 'Footnote ' + c.fn : 'Line ' + (c.line + 1);
-  if (c.stale) { el.appendChild(document.createTextNode(' \\u00b7 ')); mdNoteEl(el, 'b', '', 'passage changed'); }
+  if (c.stale) { el.appendChild(DOM.createTextNode(document, ' \\u00b7 ')); mdNoteEl(el, 'b', '', 'passage changed'); }
 }
 function mdNoteShort(s, n) { return s.length > n ? s.slice(0, n).replace(/[\\ud800-\\udbff]$/, '') + '\\u2026' : s; }
 
@@ -824,7 +942,8 @@ function mdNoteListKey(e) {
   mdNoteList(false);
 }
 function mdNoteList(show) {
-  var box = MDN.rows, top = box ? box.scrollTop : 0, at = box && box.contains(document.activeElement) ? document.activeElement._id : 0;
+  var box = MDN.rows, top = box ? box.scrollTop : 0, at = DOM.activeElement(document);
+  at = box && at && box.contains(at) ? at._id : 0;
   if (MDN.bar) MDN.bar.count.setAttribute('aria-expanded', show ? 'true' : 'false');
   if (!show) { if (box) box.remove(); MDN.rows = null; mdNoteKeys(); return; }
   if (!box) {
@@ -847,6 +966,7 @@ function mdNoteList(show) {
   box.scrollTop = top;
   mdNoteKeys();
 }
+function mdNoteBox(m) { return m.range ? m.range.getBoundingClientRect() : DOM.getBoundingClientRect(m.els[0]); }
 /* Open a comment's card; go: scroll to its passage first. */
 function mdNoteShow(id, go) {
   var c = mdNoteGet(id), k = MDN.card, r = null, el, m;
@@ -861,10 +981,10 @@ function mdNoteShow(id, go) {
     MD.restore = null;
     if (m) {
       el = m.range ? m.range.startContainer : m.els[0];
-      if (el.nodeType !== 1) el = el.parentNode;
-      for (var d = el; d; d = d.parentElement) if (d.tagName === 'DETAILS') d.open = true;
-      el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
-      r = (m.range || m.els[0]).getBoundingClientRect();
+      if (DOM.nodeType(el) !== 1) el = DOM.parentNode(el);
+      for (var d = el; d; d = DOM.parentNode(d)) if (DOM.nodeName(d) === 'DETAILS') d.open = true;
+      DOM.scrollIntoView(el, {block: 'nearest', inline: 'nearest', behavior: 'instant'});
+      r = mdNoteBox(m);
       if (r.top < 40 || r.bottom > window.innerHeight * 0.6)
         window.scrollBy({top: r.top - window.innerHeight * 0.25, behavior: 'instant'});
     } else {   /* stale: the last known place */
@@ -872,7 +992,7 @@ function mdNoteShow(id, go) {
       window.scrollBy({top: -window.innerHeight * 0.25, behavior: 'instant'});
     }
   }
-  if (m) r = (m.range || m.els[0]).getBoundingClientRect();
+  if (m) r = mdNoteBox(m);
   mdNoteList(false);
   if (k && k.c.id === id) k.text.focus({preventScroll: true});
   else {
@@ -889,7 +1009,7 @@ function mdNoteOpen(c, note, rect, listed) {
   if (MDN.card) mdNoteClose(false, true);
   MDN.closed = null;
   mdNoteHide();
-  k = MDN.card = {c: {id: was ? c.id : 0, line: c.line, end: c.end, quote: c.quote, nth: c.nth, fn: c.fn, stale: c.stale},
+  k = MDN.card = {c: {id: was ? c.id : 0, line: c.line, end: c.end, quote: c.quote, nth: c.nth, fn: c.fn, to: c.to, stale: c.stale},
                   note: was ? was.note : '', listed: listed, sent: null};
   el = k.el = mdNoteEl(mdNoteUI(), 'div', 'md-note-card');
   el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', was ? 'Edit comment' : 'New comment');
@@ -906,7 +1026,7 @@ function mdNoteOpen(c, note, rect, listed) {
   k.del.addEventListener('click', function () { mdNotePost({op: 'delete', id: k.c.id}); mdNoteClose(false); });
   k.text.addEventListener('input', function () {
     k.sent = null; mdNoteBusy(k, false);
-    clearTimeout(k.timer); k.timer = setTimeout(mdNoteDraft, 300); k.typed = true;
+    mdNoteDraft();   /* at once: the tab can be closed or show another file in the next moment */
   });
   el.addEventListener('keydown', function (e) {
     e.stopPropagation();
@@ -925,7 +1045,7 @@ function mdNoteBusy(k, on) {
   k.text.readOnly = on; k.save.disabled = on || !k.text.value.trim();
 }
 function mdNotePlace(k, r) {   /* below the passage, else above it; at the bottom if it is out of view */
-  var el = k.el, w = el.offsetWidth, h = el.offsetHeight, W = document.documentElement.clientWidth, H = window.innerHeight,
+  var el = k.el, w = el.offsetWidth, h = el.offsetHeight, W = DOM.documentElement(document).clientWidth, H = window.innerHeight,
       x = (W - w) / 2, y = H - h - 64;
   if (r && r.bottom > 0 && r.top < H) {
     x = r.left; y = r.bottom + 10;
@@ -934,24 +1054,24 @@ function mdNotePlace(k, r) {   /* below the passage, else above it; at the botto
   mdNoteMove(el, x, y);
 }
 function mdNoteMove(el, x, y) {
-  el.style.left = Math.max(8, Math.min(x, document.documentElement.clientWidth - el.offsetWidth - 8)) + 'px';
+  el.style.left = Math.max(8, Math.min(x, DOM.documentElement(document).clientWidth - el.offsetWidth - 8)) + 'px';
   el.style.top = Math.max(8, Math.min(y, window.innerHeight - el.offsetHeight - 8)) + 'px';
 }
 function mdNoteData(c, note) {
   var m = {line: c.line, end: c.end, quote: c.quote, note: note};
   if (c.nth) m.nth = c.nth;
   if (c.fn) m.fn = c.fn;
+  if (c.to) m.to = c.to;
   return m;
 }
 function mdNoteDraft(fresh) {   /* fresh: the user opened this card just now; else it is about the one Python knows */
   var k = MDN.card; if (!k) return;
-  var m = mdNoteData(k.c, k.text.value); m.id = k.c.id; k.typed = false;
+  var m = mdNoteData(k.c, k.text.value); m.id = k.c.id;
   mdNotePost(fresh === true ? {op: 'draft', draft: m, fresh: true} : {op: 'draft', draft: m});
 }
 function mdNoteSave() {
   var k = MDN.card, note = k.text.value.trim(), m;
   if (!note || k.save.disabled) return;
-  clearTimeout(k.timer); k.typed = false;
   k.sent = MDN.list.map(function (c) { return c.id; });
   mdNoteBusy(k, true);
   k.wait = setTimeout(function () { mdNoteBusy(k, false); }, 3000);
@@ -961,10 +1081,10 @@ function mdNoteSave() {
 }
 /* tell: the user gave the draft up. quiet: another card opens, so leave the focus and the marks to that one. */
 function mdNoteClose(tell, quiet) {
-  var k = MDN.card, had = k.el.contains(document.activeElement), m;
-  clearTimeout(k.timer); clearTimeout(k.wait);
+  var k = MDN.card, had = k.el.contains(DOM.activeElement(document)), m;
+  clearTimeout(k.wait);
   MDN.card = null; MDN.closed = mdNoteKey(k.c);
-  k.el.remove();
+  k.el.remove(); MDN.styles = new Map();   /* the theme can have changed */
   mdNoteKeys();
   if (tell) mdNotePost({op: 'draft', draft: null});
   if (quiet) return;
@@ -981,41 +1101,44 @@ function mdNoteSelected() {   /* the selected part of the document as a range, o
   r = s.getRangeAt(0);
   if (!r.intersectsNode(art)) return null;
   r = r.cloneRange();
-  if (!art.contains(r.startContainer)) r.setStart(art, 0);
-  if (!art.contains(r.endContainer)) r.setEnd(art, art.childNodes.length);
+  if (!DOM.contains(art, r.startContainer)) r.setStart(art, 0);
+  if (!DOM.contains(art, r.endContainer)) r.setEnd(art, DOM.childNodes(art).length);
   return r.collapsed ? null : r;
 }
-/* Its first or last character that isn't blank, as a range, or null. */
+/* Its first or last character that can be seen and isn't blank, as a range, or null. */
 function mdNoteEdge(r, end) {
-  var w = document.createTreeWalker(mdNoteArticle(), NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
-    return MDN_SKIP.test(n.parentNode.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+  var w = DOM.createTreeWalker(document, mdNoteArticle(), NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
+    return MDN_SKIP.test(DOM.tagName(DOM.parentNode(n))) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
   }}), n = end ? r.endContainer : r.startContainer, o = end ? r.endOffset : r.startOffset, a, t, c;
-  if (n.nodeType !== 3) {
-    if (n.childNodes[o]) n = n.childNodes[o];
-    else while (n.lastChild) n = n.lastChild;
+  if (DOM.nodeType(n) !== 3) {
+    if (DOM.childNodes(n)[o]) n = DOM.childNodes(n)[o];
+    else while (DOM.lastChild(n)) n = DOM.lastChild(n);
   }
   w.currentNode = n;
-  if (n.nodeType !== 3) n = end ? w.previousNode() : w.nextNode();
+  if (DOM.nodeType(n) !== 3) n = end ? w.previousNode() : w.nextNode();
   for (; n; n = end ? w.previousNode() : w.nextNode()) {
     if (end ? r.comparePoint(n, n.length) < 0 : r.comparePoint(n, 0) > 0) return null;
     if (!r.intersectsNode(n)) continue;
     a = n === r.startContainer ? r.startOffset : 0;
     t = n.nodeValue.slice(a, n === r.endContainer ? r.endOffset : undefined);
-    if (!/\\S/.test(t)) continue;
+    if (!/\\S/.test(t) || !(mdNoteAtom(n) || mdNoteSeen(DOM.parentNode(n))) || !mdNoteLaid(n)) continue;
     a += end ? t.replace(/\\s+$/, '').length - 1 : t.search(/\\S/);
-    c = document.createRange(); c.setStart(n, a); c.setEnd(n, a + 1);
+    c = DOM.createRange(document); c.setStart(n, a); c.setEnd(n, a + 1);
     return c;
   }
   return null;
 }
 function mdNotePick(r) {   /* a new comment for this range, or null if it has no text */
+  MDN.styles = new Map();
   var s = mdNoteEdge(r, false), e = s && mdNoteEdge(r, true), ps, first, c, B, t, q, i, at;
   if (!e) return null;
-  ps = mdNotePieces(s.startContainer, s.startOffset, e.endContainer, e.endOffset, null, 40000);
+  ps = mdNotePieces(s.startContainer, s.startOffset, e.endContainer, e.endOffset, null, 40000, 1);
   first = ps[0];
+  if (!first || !/\\S/.test(mdNoteJoin(ps))) return null;
   c = {id: 0, quote: mdNoteJoin(ps).slice(0, 20000).replace(/[\\ud800-\\udbff]$/, ''), note: ''};
   c.fn = mdNoteFoot(first.n);
-  t = c.fn && document.getElementById('fnref:' + c.fn);   /* until Python looks the definition up: where it is referred to */
+  if (c.fn && (t = mdNoteFoot(e.endContainer)) !== c.fn) c.to = t;
+  t = c.fn && DOM.getElementById(document, 'fnref:' + c.fn);   /* until Python looks the definition up: where it is referred to */
   B = mdNoteLines(t || first.n);
   c.line = B[0]; c.end = B[1];
   if (!c.fn) c.end = Math.max(c.end, mdNoteFoot(e.endContainer) ? MD.total : mdNoteLines(e.endContainer)[1]);
@@ -1030,14 +1153,17 @@ function mdNotePick(r) {   /* a new comment for this range, or null if it has no
 /* The keyboard shortcut and the button: comment on the selection. */
 function mdCommentNew() {
   if (!mdNoteHandler()) return;
-  var k = MDN.card, r = mdNoteSelected(), c = r && !(k && mdNoteDirty(k)) ? mdNotePick(r) : null;
+  var k = MDN.card, r = MDN.off ? null : mdNoteSelected(), c = r && !(k && mdNoteDirty(k)) ? mdNotePick(r) : null;
   if (c) { mdNoteOpen(c, '', r.getBoundingClientRect(), false); mdNoteDraft(true); }
   else if (k) { k.text.focus({preventScroll: true}); mdNoteDraft(); }
-  else mdNoteSay('Select some text in the preview first');
+  else mdNoteSay(MDN.off ? 'This file could not be opened, so there is nothing to comment on'
+                         : 'Select some text in the preview first');
 }
 function mdNoteHide() { clearTimeout(MDN.timer); if (MDN.btn) MDN.btn.remove(); MDN.btn = MDN.ends = null; }
 function mdNoteOffer() {   /* show the "Comment" button if text is selected */
-  var r = MDN.card || MDN.down || !mdNoteHandler() ? null : mdNoteSelected(), a = r && mdNoteEdge(r, false);
+  var r = MDN.card || MDN.down || MDN.off || !mdNoteHandler() ? null : mdNoteSelected(), a;
+  MDN.styles = new Map();
+  a = r && mdNoteEdge(r, false);
   if (!a) { mdNoteHide(); return; }
   MDN.ends = [a, mdNoteEdge(r, true)];
   mdNoteMoveButton();
@@ -1061,7 +1187,7 @@ document.addEventListener('selectionchange', function () {
 });
 document.addEventListener('pointerdown', function (e) {
   clearTimeout(MDN.open);
-  if (e.button || mdNoteOwn(e.target) || e.clientX >= document.documentElement.clientWidth) return;   /* the scroll bar */
+  if (e.button || mdNoteOwn(e.target) || e.clientX >= DOM.documentElement(document).clientWidth) return;   /* the scroll bar */
   MDN.down = true;
   mdNoteHide();
   if (MDN.card && !MDN.card.sent && !mdNoteDirty(MDN.card)) mdNoteClose(true);   /* only looked at */
@@ -1076,11 +1202,11 @@ document.addEventListener('pointerdown', function (e) {
 /* A click on a marked passage opens its card, unless it turns out to be a double click or the start of a selection. */
 document.addEventListener('click', function (e) {
   var art = mdNoteArticle(), best = null;
-  if (e.button || e.defaultPrevented || !MDN.marks.length || !art || !art.contains(e.target) ||
-      e.target.closest('a, button, input, select, textarea, summary, label, audio, video')) return;
+  if (e.button || e.defaultPrevented || !MDN.marks.length || !art || !DOM.contains(art, e.target) ||
+      DOM.closest(e.target, 'a, button, input, select, textarea, summary, label, audio, video')) return;
   function over(b) { return e.clientX >= b.left - 1 && e.clientX <= b.right + 1 && e.clientY >= b.top - 1 && e.clientY <= b.bottom + 1; }
   MDN.marks.forEach(function (m) {
-    var hit = m.els.some(function (el) { return el.contains(e.target); }) ||
+    var hit = m.els.some(function (el) { return DOM.contains(el, e.target); }) ||
               (m.range && over(m.range.getBoundingClientRect()) && Array.prototype.some.call(m.range.getClientRects(), over));
     if (hit && (!best || m.c.quote.length < best.quote.length)) best = m.c;
   });
@@ -1090,8 +1216,6 @@ document.addEventListener('click', function (e) {
 /* Even a transparent highlight cuts the text of a PDF in pieces. */
 window.addEventListener('beforeprint', function () { MDN.paper = true; mdNotePaint(); });
 window.addEventListener('afterprint', function () { MDN.paper = false; mdNotePaint(); });
-/* another file or a new page: what was typed in the last moment */
-window.addEventListener('pagehide', function () { if (MDN.card && MDN.card.typed) mdNoteDraft(); });
 var mdNoteFrame = 0;
 ['scroll', 'resize'].forEach(function (name) {
   window.addEventListener(name, function () {
@@ -4265,15 +4389,23 @@ def save_seen(path, changes):
 MAX_COMMENTS = 200       # per file; a new one is refused, never an old one dropped
 NOTE_CHARS = 10000
 QUOTE_CHARS = 20000
-SOURCE_CHARS = 20000     # Markdown source kept to find a passage again
+SOURCE_CHARS = 8000      # Markdown source kept to find a passage again...
+LINE_CHARS = 1000        # ...and of each of its lines: enough to tell it from others
 QUOTE_SHOWN = 600        # longer quotes are shortened in the prompt
-AROUND = 3               # non-blank lines remembered on each side of a passage
-CLOSE = 0.45             # how similar an edited passage must be between the lines that were around it...
-CLOSE_ALONE = 0.6        # ...and when nothing but its own words points to it
+AROUND = 3               # non-blank lines remembered on each side of a passage...
+AROUND_COPY = 20         # ...and at most of one that is there more than once, until two of them tell the copies apart
+SAYS_MUCH = 20           # letters in a passage that nobody writes a second time by chance
+CLOSE = 0.45             # how similar an edited passage must be right between the lines that were around it,
+CLOSE_LOOSE = 0.6        # if some of these are gone,
+CLOSE_ALONE = 0.7        # and if nothing but its own words points to it
 SEARCH_CHARS = 200000    # in longer texts a passage is only searched by its words at the moment it gets lost
 LINE_BREAK_RE = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 CONTROL_RE = re.compile("[\0-\x08\x0e-\x1f\x7f-\x9f]")
+INVISIBLE_RE = re.compile("[\u200b\u2060-\u2064\u202a-\u202e\u2066-\u206f\ufeff\U000e0000-\U000e0fff]")   # to people
 PASSAGE_WORD_RE = re.compile(r"\w+")
+ITEM_RE = re.compile(r"(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?(?=\S)")
+HEADING_NUMBER_RE = re.compile(r"(#{1,6}[ \t]+)\d{1,9}[.)][ \t]+(?=\S)")
+TABLE_RULE_RE = re.compile(r"[|:\- \t]+")
 
 
 class Comment(NamedTuple):
@@ -4290,6 +4422,9 @@ class Comment(NamedTuple):
     now: str = ""         # the passage in the current text, if it was edited since
     nth: int = 0          # which one, if the quote occurs more than once in the passage (0: the first)
     fn: str = ""          # label of the footnote it is in; those are drawn away from their lines
+    copy: int = 0         # how many equal passages came before it...
+    copies: int = 1       # ...and how many there were in the text
+    alike: bool = True    # whether something similar was elsewhere in the text when the comment was made
 
 
 def clean_passage(text):
@@ -4305,17 +4440,22 @@ def line_number(value):
 
 def passage_extras(raw):
     """The valid ones of the optional fields nth and fn of a message or a stored comment."""
-    out, fn = {}, raw.get("fn")
+    out, fn = {}, footnote_label(raw.get("fn"))
     if line_number(raw.get("nth")) and raw["nth"]:
         out["nth"] = raw["nth"]
-    if isinstance(fn, str) and 0 < len(fn) <= 200 and "\n" not in fn and clean_passage(fn) == fn:
+    if fn:
         out["fn"] = fn
     return out
 
 
+def footnote_label(raw):
+    return raw if isinstance(raw, str) and len(raw) <= 200 and "\n" not in raw and clean_passage(raw) == raw else ""
+
+
 def comment_message(data):
     """The checked message ({"op": ...} with only the fields of that op) for the JSON the page sent, or None. `page`,
-    `nth` and `fn` are left out if they are missing or wrong: the comment is worth keeping without them."""
+    `nth`, `fn` and `to` (the last footnote, if it isn't fn) are left out if they are missing or wrong: the comment is
+    worth keeping without them."""
     def passage(raw, draft=False):
         if (not isinstance(raw, dict) or not line_number(raw.get("line")) or not line_number(raw.get("end"))
                 or raw["end"] < raw["line"] or not isinstance(raw.get("quote"), str)):
@@ -4323,8 +4463,11 @@ def comment_message(data):
         note = text_of(raw, draft)
         if note is None or draft and not line_number(raw.get("id")):
             return None
+        extras = passage_extras(raw)
+        if "fn" in extras and footnote_label(raw.get("to")):
+            extras["to"] = raw["to"]
         return dict({"id": raw["id"]} if draft else {}, line=raw["line"], end=raw["end"],
-                    quote=clean_passage(raw["quote"][:QUOTE_CHARS]), note=note, **passage_extras(raw))
+                    quote=clean_passage(raw["quote"][:QUOTE_CHARS]), note=note, **extras)
 
     def text_of(raw, draft=False):
         note = raw.get("note")
@@ -4365,21 +4508,31 @@ def comment_message(data):
     return out
 
 
-def line_key(line):
-    return line[:200].rstrip()
+def plain_line(line):
+    """A line without what reformatting changes: indentation, list marker, check box, number, padding of table cells."""
+    line = line[:LINE_CHARS].strip()
+    first = line[:1]
+    if first == "|":
+        return "|---|" if TABLE_RULE_RE.fullmatch(line) else " | ".join(cell.strip() for cell in line.strip("|").split("|"))
+    if first == "#":
+        return HEADING_NUMBER_RE.sub(r"\1", line, count=1)
+    if first in "-*+0123456789":
+        return ITEM_RE.sub("", line, count=1)
+    return line
 
 
-def lines_around(lines, a, b, count=AROUND):
-    """The non-blank lines before a and from b on, nearest first."""
-    def collect(near):
-        return tuple([key for key in map(line_key, near) if key][:count])
-    return collect(reversed(lines[max(a - 30, 0):a])), collect(lines[b:b + 30])
+def heading_level(line):
+    m = re.match(r"#{1,6}(?=[ \t])", line)
+    return len(m.group()) if m else 0
 
 
-def still_around(c, lines, a, b):
-    """How many of the lines that were around the passage are around a..b."""
-    before, after = lines_around(lines, a, b, AROUND + 1)
-    return sum(key in before for key in c.before) + sum(key in after for key in c.after)
+def passage_source(lines, a, b):
+    """What is stored of the lines a..b, and how many lines more there are."""
+    kept, size = a, 0
+    while kept < b and (kept == a or size + len(lines[kept][:LINE_CHARS]) < SOURCE_CHARS):
+        size += len(lines[kept][:LINE_CHARS]) + 1
+        kept += 1
+    return "\n".join(line[:LINE_CHARS] for line in lines[a:kept]), b - kept
 
 
 def footnote_lines(text, label):
@@ -4401,7 +4554,8 @@ def make_comment(comments, msg, text):
     if len(comments) >= MAX_COMMENTS:
         return None
     lines = text.split("\n")
-    first, end = footnote_lines(text, msg.get("fn")) or (msg["line"], msg["end"])
+    parts = [part for part in (footnote_lines(text, msg.get("fn")), footnote_lines(text, msg.get("to"))) if part]
+    first, end = (min(a for a, _ in parts), max(b for _, b in parts)) if parts else (msg["line"], msg["end"])
     a = min(first, len(lines) - 1)
     b = min(max(end, a + 1), len(lines))
     while b - a > 1 and not lines[b - 1].strip():
@@ -4411,12 +4565,12 @@ def make_comment(comments, msg, text):
     if not lines[a].strip():   # nothing but blank lines: the block above
         a = next((n for n in range(a, -1, -1) if lines[n].strip()), a)
         b = a + 1
-    kept, size = a, 0
-    while kept < b and (kept == a or size + len(lines[kept]) < SOURCE_CHARS):
-        size += len(lines[kept]) + 1
-        kept += 1
-    return Comment(max((c.id for c in comments), default=0) + 1, a, b, msg["quote"], msg["note"],
-                   "\n".join(lines[a:kept]), False, b - kept, *lines_around(lines, a, b), **passage_extras(msg))
+    source, more = passage_source(lines, a, b)
+    c = Comment(max((c.id for c in comments), default=0) + 1, a, b, msg["quote"], msg["note"], source, more=more,
+                **passage_extras(msg))
+    finder = PassageFinder(lines, [c])
+    c = finder.placed(c, a, b)
+    return c._replace(alike=finder.alike(c))
 
 
 def similarity(a, b):
@@ -4437,53 +4591,171 @@ def similarity(a, b):
     return best
 
 
+def common_lines(old, new, but=()):
+    """Length of the longest common subsequence of two short lists; the pairs of indexes in `but` don't count."""
+    row = [0] * (len(new) + 1)
+    for i, line in enumerate(old):
+        left = above = 0
+        for j, other in enumerate(new):
+            best = above + 1 if line == other and (i, j) not in but else max(left, row[j + 1])
+            above, row[j + 1], left = row[j + 1], max(best, left, row[j + 1]), max(best, left, row[j + 1])
+    return row[-1]
+
+
 class PassageFinder:
-    """Finds passages that aren't at their old line any more in a new version of the text."""
+    """Finds passages in a new version of the text. A comment on the wrong passage is worse than a stale one: whatever
+    fits two places isn't found. Lines are compared as plain_line()."""
     def __init__(self, lines, comments):
         self.lines = lines
+        self.keys = [line if line[:1].isalpha() and len(line) < 200 and not line[-1:].isspace()   # most of them, quickly:
+                     else plain_line(line)[:200].rstrip() for line in lines]                      # the user may be typing
         self.cached = {}
-        self.where = {}   # {line: its positions} for the lines that matter
+        self.where = {}   # {key: its lines} for the ones that matter
         for c in comments:
-            self.where.update((key, []) for key in (*self.keys(c.source), *self.keys(c.now), *c.before, *c.after))
-        for n, line in enumerate(lines):
-            at = self.where.get(line[:200].rstrip())   # line_key, inline: this loop runs while the user types
+            for key in (*self.wanted(c.source), *self.wanted(c.now), *c.before, *c.after):
+                self.where[key] = []
+        for n, key in enumerate(self.keys):
+            at = self.where.get(key)
             if at is not None:
                 at.append(n)
 
-    @staticmethod
-    def keys(source):
-        return [key for key in map(line_key, source.split("\n")[:AROUND * 100]) if key]
+    @functools.cached_property
+    def count(self):
+        return collections.Counter(self.keys)
+
+    @functools.cached_property
+    def everywhere(self):
+        out = collections.defaultdict(list)
+        for n, key in enumerate(self.keys):
+            out[key].append(n)
+        return out
 
     @staticmethod
-    def nearest(positions, line, count):
-        at = bisect.bisect_left(positions, line)
-        return positions[max(at - count // 2, 0):at + count // 2]
+    def plain(text):
+        return "\n".join(map(plain_line, text.split("\n")))
+
+    @staticmethod
+    def wanted(source):
+        """The keys of the lines of a passage, without the blank ones."""
+        return [key for key in (plain_line(line)[:200].rstrip() for line in source.split("\n")[:AROUND * 100]) if key]
+
+    def around(self, a, b, copies):
+        """The keys of the non-blank lines before a and from b on, nearest first."""
+        def collect(near):
+            out, sure, size = [], 0, 0
+            for key in near:
+                if key:
+                    out.append(key)
+                    size += len(key)
+                    if len(out) >= AROUND:
+                        if copies < 2 or len(out) >= AROUND_COPY or size > 4000:
+                            break
+                        sure = sure or sum(self.count[k] == 1 for k in out[:-1])
+                        sure += self.count[key] == 1
+                        if sure >= 2:
+                            break
+            return tuple(out)
+        far = 30 if copies < 2 else 4 * AROUND_COPY
+        return collect(reversed(self.keys[max(a - far, 0):a])), collect(self.keys[b:b + far])
+
+    def placed(self, c, a, b, trusted=True):
+        """The comment with its passage at the lines a..b."""
+        source, more = passage_source(self.lines, a, b)
+        same = not more and [line.rstrip() for line in source.split("\n")] == [line.rstrip() for line in c.source.split("\n")]
+        now = "" if c.more or same else source
+        c = c._replace(line=a, end=b, stale=False, now=now)
+        starts, copies = self.exact(c, now or c.source)
+        copy = bisect.bisect_left(starts, a)
+        if copies > len(starts):   # too many to compare them all
+            copy = bisect.bisect_left(self.rarest(now or c.source)[0], a)
+        if now and self.plain(now) != self.plain(c.source):   # equal ones elsewhere that weren't edited aren't this passage, either
+            copies += self.exact(c, c.source)[1]
+        copies += not copies   # nothing but blank lines
+        around = self.around(a, b, copies) if trusted else (c.before, c.after)
+        return c._replace(before=around[0], after=around[1], copy=copy, copies=copies)
+
+    def rarest(self, text):
+        """(the lines where the passage's most telling line is, which line of the passage that is) or None."""
+        found = [(self.where[key] if key in self.where else self.everywhere.get(key, []), k) for k, key in enumerate(
+            plain_line(line)[:200].rstrip() for line in text.split("\n")[:AROUND * 100]) if key]
+        return min(found, key=lambda place: len(place[0])) if found else None
+
+    def exact(self, c, text):
+        """(starts of the lines of `text`, how many there are): not all of the starts if there are very many."""
+        found = self.rarest(text)
+        if not found:
+            return [], 0
+        positions, k = found
+        many = len(positions) > 300
+        if many:
+            at = bisect.bisect_left(positions, c.line + k)
+            near = set(positions[max(at - 20, 0):at + 20])
+            for key in {*c.before, *c.after}:   # also where the lines around it went
+                if len(self.where[key]) == 1:
+                    at = bisect.bisect_left(positions, self.where[key][0])
+                    near.update(positions[max(at - 3, 0):at + 3])
+        else:
+            near = positions
+        source = [plain_line(line) for line in text.split("\n")]
+        starts = sorted(n - k for n in near if n >= k and self.same(n - k, source))
+        return starts, len(positions) if many else len(starts)
+
+    def same(self, a, source):
+        """Whether the lines from a on are `source`."""
+        return (a + len(source) <= len(self.lines) and all(self.keys[a + k] == line[:200].rstrip() and (
+            len(line) < 200 or plain_line(self.lines[a + k]) == line) for k, line in enumerate(source)))
 
     def words(self, n):
         if n not in self.cached:
-            self.cached[n] = PASSAGE_WORD_RE.findall(self.lines[n][:SOURCE_CHARS].casefold())
+            self.cached[n] = PASSAGE_WORD_RE.findall(self.lines[n][:LINE_CHARS].casefold())
         return self.cached[n]
 
-    def exact(self, c, spot, text):
-        """Starts of the lines of `text`, the nearest ones only if there are many, and whether that is all of them."""
-        source = [line.rstrip() for line in text.split("\n")]
-        places = [(self.where[line_key(line)], k) for k, line in enumerate(source[:AROUND * 100]) if line]
-        if not places:
-            return [], True
-        positions, k = min(places, key=lambda place: len(place[0]))   # the line that says most
-        near = self.nearest(positions, c.line + k, 50)
-        if spot:
-            near = {*near, *positions[bisect.bisect_left(positions, spot[0] + k):][:50]}
-        return [n - k for n in near if n >= k and same_lines(self.lines, n - k, source)], len(positions) <= len(near)
+    def unmoved(self, c, a, size):
+        """Whether all the lines that were around the passage are around a, in the same order."""
+        now = self.around(a, a + size, max(c.copies, 2))
+        return all(new[:len(old)] == old and (len(old) >= AROUND or len(new) == len(old))
+                   for old, new in zip((c.before, c.after), now))
+
+    def under_its_heading(self, c, text, a):
+        """Whether a is below the heading the passage was below, with the same lines in between, and there is only one
+        such heading."""
+        own = heading_level(text)
+        for old, new in zip(c.before, self.around(a, a, 2)[0]):
+            if old != new:
+                return False
+            if heading_level(old) and (not own or heading_level(old) < own):
+                return len(self.where[old]) == 1
+        return False
+
+    def fits(self, c, text, a, size):
+        """How many of the lines around the passage are around a, in order; -1 if they fit as well when the passage is
+        gone and this is one of its copies."""
+        passage = self.wanted(text)[:6]
+        above, below = c.before[::-1], c.after
+        def near(keys, count):
+            return [key for key in keys if key][:count + 4]
+        before = near(reversed(self.keys[max(a - 4 * len(above) - 40, 0):a]), len(above))[::-1]
+        after = near(self.keys[a + size:a + size + 4 * len(below) + 40], len(below))
+        if any(len(self.where[key]) == 1 for key in {*above} & {*after} | {*below} & {*before}):
+            return -1   # on the other side of a line that was next to it
+        same = common_lines(above, before) + common_lines(below, after)
+        without = common_lines([*above, *passage, *below], [*before, *passage, *after],
+                               {(len(above) + k, len(before) + k) for k in range(len(passage))})
+        return same if same + len(passage) > without else -1
 
     def spot(self, c):
-        """(first line, end, whether none of the lines around it is missing) of the lines between the ones that were
-        before and after the passage, or None."""
+        """(first line, end, whether these are the nearest lines) of the lines between the ones that were before and
+        after the passage, or None."""
+        def nearest(positions):
+            at = bisect.bisect_left(positions, c.line)
+            return positions[max(at - 3, 0):at + 3]
+
         limit = 3 * (c.source.count("\n") + 1 + c.more) + 60
-        starts = [(i, p) for i, key in enumerate(c.before) for p in self.nearest(self.where[key], c.line, 6)]
         best = None
-        for i, p in starts if c.before else [(0, -1)]:
-            for j, key in enumerate(c.after or [None]):
+        for i, p in [(i, p) for i, key in enumerate(c.before[:AROUND]) for p in nearest(self.where[key])] or [(0, -1)]:
+            if p < 0 and c.before:
+                break
+            for j, key in enumerate(c.after[:AROUND] or [None]):
                 if key is None:
                     q = len(self.lines)
                 else:
@@ -4494,16 +4766,26 @@ class PassageFinder:
                     best = min(best or rank, rank)
         return best and (*best[2:], not best[0])
 
+    def somebody_elses(self, c, n, known):
+        """Whether line n was next to the passage before, or is rather an edited version of a line that was."""
+        key = self.keys[n]
+        if key in {*c.before, *c.after} - set(self.wanted(c.source)):
+            return True
+        own = similarity(known, self.words(n))
+        return any(similarity(PASSAGE_WORD_RE.findall(other.casefold()), self.words(n)) > own
+                   for other in (*c.before[:AROUND], *c.after[:AROUND]) if not self.where[other])
+
     def close(self, c, a, b, least):
         """(similarity, first line, end) of the lines in a..b most like the passage, or None."""
         source = c.source.split("\n")
-        known = PASSAGE_WORD_RE.findall(c.source[:SOURCE_CHARS].casefold())
-        filled = [n for n in range(a, b) if self.lines[n].strip()]
+        known = PASSAGE_WORD_RE.findall(c.source.casefold())
+        filled = [n for n in range(a, b) if self.keys[n]]
         if not known or not filled:
             return None
         ranges = [(filled[0], filled[-1] + 1)]
+        few = len(filled) <= 40 and len(self.wanted(c.source)) == 1
         if not c.more:
-            if len(filled) <= 40 and len(self.keys(c.source)) == 1:
+            if few:
                 ranges += [(n, n + 1) for n in filled]
             have, total, start, top = set(known), 0, filled[0], 0
             for n in filled:   # the stretch with the most known and the fewest other words
@@ -4514,31 +4796,90 @@ class PassageFinder:
                     top, stretch = total, (start, n + 1)
             if top:
                 ranges.append(stretch)
-        others = {*c.before, *c.after} - set(self.keys(c.source))
+        others = {*c.before, *c.after} - set(self.wanted(c.source))
         best = None
         for first, end in dict.fromkeys(ranges):
-            if any(line_key(self.lines[n]) in others for n in range(first, end)):
+            if any(self.keys[n] in others for n in range(first, end)):
                 continue   # that line was there before, next to the passage
             stop = min(end, first + len(source)) if c.more else end
+            if few and end == first + 1 and c.copies < 2 and len(filled) > 1 and self.count[self.keys[first]] > 1:
+                continue   # a copy of another line
             alike = similarity(known, [word for n in range(first, stop) for word in self.words(n)])
             if alike >= least and (not best or alike > best[0]):
+                if few and any(self.keys[n] and self.somebody_elses(c, n, known) for n in range(first, end)):
+                    continue
                 best = alike, first, end
         return best
+
+    def wider_row(self, c, text):
+        """The line of a table row that got more cells, if the row next to it did as well and there is only one."""
+        if "\n" in text or text.lstrip()[:1] != "|":
+            return None
+
+        def cells(key):
+            return [cell for cell in key.split(" | ") if cell]
+
+        def grown(old, new):
+            rest = iter(cells(new))
+            return len(cells(old)) > 1 and len(cells(old)) < len(cells(new)) and all(cell in rest for cell in cells(old))
+
+        own = self.wanted(text)[0]
+        rows = min((self.cells.get(cell, []) for cell in cells(own)), key=len, default=[])
+        rows = [n for n in rows if grown(own, self.keys[n])] if len(rows) <= 50 and c.copies < 2 else ()
+        if len(rows) == 1:
+            n = rows[0]
+            for near, there in ((c.before, reversed(self.keys[max(n - 2, 0):n])), (c.after, self.keys[n + 1:n + 2])):
+                if any(old != "|---|" and grown(old, new) for old, new in zip(near, there)):
+                    return n
+        return None
+
+    @functools.cached_property
+    def cells(self):
+        """{table cell: the lines it is in}"""
+        out = collections.defaultdict(list)
+        for n, line in enumerate(self.lines):
+            if line.lstrip()[:1] == "|":
+                for cell in set(self.keys[n].split(" | ")):
+                    out[cell].append(n)
+        return out
+
+    @staticmethod
+    def telling(text):
+        """The longest words of a passage."""
+        return sorted(set(PASSAGE_WORD_RE.findall(text.casefold())), key=lambda word: (-len(word), word))[:12]
+
+    def alike(self, c):
+        """Whether there is something similar elsewhere in the text, so that by_words() could mistake it for the passage."""
+        words = PASSAGE_WORD_RE.findall(c.source.casefold())
+        if len(words) < 4 or c.more or c.copies > 1 or sum(map(len, self.lines)) > SEARCH_CHARS:
+            return True
+        votes = collections.Counter()
+        for word in self.telling(c.source):
+            votes.update(n for n, line in enumerate(self.folded) if word in line and not c.line <= n < c.end)
+        size = c.source.count("\n") + 2
+        for n, _ in votes.most_common(6):
+            first, end = (max(n - size, c.end), n + size) if n >= c.end else (max(n - size, 0), min(n + size, c.line))
+            if self.close(c._replace(before=(), after=()), first, min(end, len(self.lines)), CLOSE_LOOSE):
+                return True
+        return False
+
+    @functools.cached_property
+    def folded(self):
+        return [line.casefold() for line in self.lines]
 
     def by_words(self, wanted):
         """{comment id: (first line, end)} for passages that were edited and lost the lines around them as well."""
         seek, rare = {}, {}
         for c in wanted:
-            words = PASSAGE_WORD_RE.findall(c.source[:SOURCE_CHARS].casefold())
-            if len(words) >= 4 and not c.more:
-                seek[c.id] = sorted(set(words), key=lambda word: (-len(word), word))[:12]
+            if not c.alike:
+                seek[c.id] = self.telling(c.source)
                 rare.update((word, []) for word in seek[c.id])
         if not seek:
             return {}
         for n in range(len(self.lines)):
             for word in rare.keys() & self.words(n):
                 rare[word].append(n)
-        out = {}
+        out, least = {}, CLOSE_ALONE - 0.1
         for c in wanted:
             votes = collections.Counter()
             for word in seek.get(c.id, ()):
@@ -4550,10 +4891,9 @@ class PassageFinder:
                 if sum(bisect.bisect_left(rare[word], first) < bisect.bisect_left(rare[word], end)
                        for word in seek[c.id]) * 3 < len(seek[c.id]):
                     continue   # too few of the words are there, no need to compare
-                hit = self.close(c, first, end, CLOSE_ALONE - 0.1)
+                hit = self.close(c, first, end, least)
                 if hit:   # and the next best ones, before and after it
-                    found |= {hit, self.close(c, first, hit[1], CLOSE_ALONE - 0.1),
-                              self.close(c, hit[2], end, CLOSE_ALONE - 0.1)} - {None}
+                    found |= {hit, self.close(c, first, hit[1], least), self.close(c, hit[2], end, least)} - {None}
             found = sorted(found, reverse=True)
             if found and found[0][0] >= CLOSE_ALONE:
                 alike, a, b = found[0]
@@ -4561,79 +4901,101 @@ class PassageFinder:
                     out[c.id] = a, b   # nothing else is about as similar
         return out
 
+    def find_equal(self, c, text, spot):
+        """Where the lines of `text` are now: (first line, whether the lines around it are the ones to remember), None,
+        or () if they are somewhere, but maybe not as this passage."""
+        starts, copies = self.exact(c, text)
+        if not starts:
+            return None
+        size, whole = text.count("\n") + 1 + c.more, []
+        if copies == c.copies == len(starts) and self.unmoved(c, starts[c.copy], size):
+            return starts[c.copy], True   # all of them moved
+        for a in starts:
+            if self.unmoved(c, a, size):
+                whole.append(a)
+                if len(whole) > 1:
+                    return ()
+        if whole:
+            return whole[0], True
+        if copies == 1 and c.copies == 1:
+            a, letters = starts[0], len(" ".join(PASSAGE_WORD_RE.findall(text)))
+            near = self.around(a, a + size, 1)
+            fit = sum(key in new for old, new in zip((c.before, c.after), near) for key in old)
+            if letters >= SAYS_MUCH or fit * 2 >= len(c.before) + len(c.after) or spot and spot[0] <= a < spot[1]:
+                return a, True
+            if spot and (spot[2] or self.close(c, *spot[:2], CLOSE)):   # what it was between is still there, without it
+                return ()
+            return (a, False) if letters else ()
+        own = [a for a in starts if self.under_its_heading(c, text, a)]
+        if len(own) == 1:
+            return own[0], True
+        def nearness(a):
+            around = self.around(a, a + size, 1)
+            return -sum(key in new for old, new in zip((c.before, c.after), around) for key in old), abs(a - c.line)
+        good = [(fit, a) for a in sorted(starts, key=nearness)[:8] for fit in [self.fits(c, text, a, size)]
+                if fit > 0 and fit * 2 >= len(c.before) + len(c.after)]
+        good.sort(reverse=True)
+        return (good[0][1], True) if good and (len(good) == 1 or good[0][0] > good[1][0]) else ()
+
     def find(self, c):
-        """(first line, end, whether the lines around it can be trusted), None if the passage is gone or () if only
-        its words could still find it."""
-        def best_of(matches, size):
-            return max(((still_around(c, self.lines, a, a + size), -abs(a - c.line), a) for a in matches), default=None)
-
-        spot = self.spot(c)
-        total = len(c.before) + len(c.after)
-        if c.now:   # edited earlier, and only moved since
-            size = c.now.count("\n") + 1
-            best = best_of(self.exact(c, spot, c.now)[0], size)
-            if best and best[0] * 2 >= total:
-                return best[2], best[2] + size, True
-        matches, complete = self.exact(c, spot, c.source)
-        size = c.source.count("\n") + 1 + c.more
-        best = best_of(matches, size)
-        if spot and not any(spot[0] <= a < spot[1] for a in matches):
-            near = self.close(c, *spot[:2], CLOSE)
-            if near:   # edited where it stood; an equal passage elsewhere is another one
-                score = still_around(c, self.lines, *near[1:])
-                if not best or score > best[0] or score == best[0] and near[1] == c.line:
-                    return near[1], near[2], True
-        if best:
-            words = PASSAGE_WORD_RE.findall(c.source)
-            alone = complete and len(matches) == 1
-            sure = best[0] * 2 >= total or spot and spot[0] <= best[2] < spot[1]
-            # The lines around it are together, but it isn't there: a few equal words elsewhere are something else.
-            gone = spot and spot[2] and not (alone and (len(" ".join(words)) >= 20 or best[2] == c.line))
-            if sure or words and not gone:
-                return best[2], min(best[2] + size, len(self.lines)), sure or alone
-        return None if spot and spot[2] and not any(self.lines[n].strip() for n in range(*spot[:2])) else ()
-
-
-def same_lines(lines, a, source):
-    """Whether lines[a:] starts with `source`, not counting white space at the ends."""
-    return (a + len(source) <= len(lines)
-            and all(lines[a + k].rstrip() == line.rstrip() for k, line in enumerate(source)))
+        """(first line, end, whether the lines around it are the ones to remember), None if the passage is gone or ()
+        if only its words could still find it."""
+        spot, there, left = self.spot(c), False, 0
+        texts = [c.now or c.source]
+        if self.plain(texts[0]) != self.plain(c.source):
+            texts.append(c.source)
+        for text in texts:   # as it was edited earlier, or as it was when it was commented
+            hit = self.find_equal(c, text, spot)
+            if hit:
+                size = text.count("\n") + 1 + c.more
+                return hit[0], min(hit[0] + size, len(self.lines)), hit[1]
+            if hit is not None:
+                there = True
+                starts, copies = self.exact(c, text)
+                left += copies
+                if spot and any(spot[0] <= a < spot[1] for a in starts):
+                    return None
+        if spot and left < c.copies and (spot[2] or not c.alike or c.copies > 1):   # else it is still there, but where?
+            near = self.close(c, *spot[:2], CLOSE if spot[2] else CLOSE_LOOSE)
+            if near:   # edited where it stood
+                return near[1], near[2], True
+        if there:
+            return None
+        row = self.wider_row(c, c.now or c.source)
+        if row is not None:
+            return row, row + 1, True
+        return None if spot and spot[2] and not any(self.keys[n] for n in range(*spot[:2])) else ()
 
 
 def relocate_comments(comments, text):
     """The comments with their lines in a new version of the text. One whose passage is gone becomes stale, and
     normal again when the passage comes back. If nothing moved, the result equals `comments`."""
+    if not comments:
+        return []
     lines = text.split("\n")
     footnotes = functools.lru_cache(None)(lambda: definition_lines(text))
+    finder = PassageFinder(lines, comments)
 
     def moved(c, a, b, trusted=True):
-        around = lines_around(lines, a, b) if trusted else (c.before, c.after)
-        now = "" if c.more else "\n".join(lines[a:b])
-        same = same_lines(lines, a, c.source.split("\n")) and b - a == c.source.count("\n") + 1
         fn = c.fn
         if fn and DEFINITION_RE.match(c.source):   # not if its definition couldn't be found: that is where it is used
             fn = footnotes().get(a, "")   # [^1] became [^2], or ordinary text
-        return c._replace(line=a, end=b, stale=False, before=around[0], after=around[1], now="" if same else now, fn=fn)
+        return finder.placed(c._replace(fn=fn), a, b, trusted)
 
-    out, away = {}, []
+    out, lost = {}, []
     for c in comments:
-        source = (c.now or c.source).split("\n")
-        a, b = c.line, min(c.line + len(source) + c.more, len(lines))
-        if (c.source.strip() and same_lines(lines, a, source)
-                and still_around(c, lines, a, b) * 2 >= len(c.before + c.after)):
-            out[c.id] = moved(c, a, b)
-        else:
-            away.append(c)
-    if away:
-        finder, lost = PassageFinder(lines, away), []
-        for c in away:
-            place = finder.find(c)
-            if place:
-                out[c.id] = moved(c, *place)
-            elif place is not None and (not c.stale or len(text) <= SEARCH_CHARS):
-                lost.append(c)
-        for c, place in finder.by_words(lost).items() if lost else ():
-            out[c] = moved(next(k for k in lost if k.id == c), *place)
+        source = [plain_line(line) for line in (c.now or c.source).split("\n")]
+        if (c.source.strip() and finder.same(c.line, source) and c.line + len(source) + c.more <= len(lines)
+                and finder.unmoved(c, c.line, len(source) + c.more)):
+            out[c.id] = moved(c, c.line, c.line + len(source) + c.more)
+            continue
+        place = finder.find(c)
+        if place:
+            out[c.id] = moved(c, *place)
+        elif place is not None and (not c.stale or len(text) <= SEARCH_CHARS):
+            lost.append(c)
+    for c, place in finder.by_words(lost).items() if lost else ():
+        out[c] = moved(next(k for k in lost if k.id == c), *place)
     return [out.get(c.id) or c._replace(stale=True, now="") for c in comments]
 
 
@@ -4658,7 +5020,7 @@ def comments_prompt(name, comments, dirty=False):
     for n, c in enumerate(sorted(comments, key=lambda c: (c.line, c.end, c.id)), 1):
         number = "%d. " % n
         where = "Lines %d-%d" % (c.line + 1, c.end) if c.end - c.line > 1 else "Line %d" % (c.line + 1)
-        quote = ["> " + line for line in shorten(clean_passage(c.quote).strip("\n")).splitlines()]
+        quote = ["> " + line for line in shorten(INVISIBLE_RE.sub("", clean_passage(c.quote)).strip("\n")).splitlines()]
         note = clean_passage(c.note).splitlines()
         if note and note[0].lstrip().startswith(">"):
             note.insert(0, "Comment:")
@@ -4764,13 +5126,17 @@ class CommentStore:
 
         def around(key):
             value = raw.get(key)
-            return tuple(k for k in value[:AROUND] if isinstance(k, str)) if isinstance(value, list) else ()
+            return tuple(k[:200] for k in value[:AROUND_COPY] if isinstance(k, str)) if isinstance(value, list) else ()
+
+        def number(key, default):
+            return raw[key] if line_number(raw.get(key)) else default
 
         known = line_number(raw.get("id")) and raw["id"] < 10**9
         return Comment(raw["id"] if known else 0, raw["line"], raw["end"],
                        clean_passage(text("quote")), clean_passage(note).strip(), text("source"),
-                       raw.get("stale") is True, raw["more"] if line_number(raw.get("more")) else 0,
-                       around("before"), around("after"), text("now"), **passage_extras(raw))
+                       raw.get("stale") is True, number("more", 0), around("before"), around("after"), text("now"),
+                       copy=min(number("copy", 0), max(number("copies", 1), 1) - 1), copies=max(number("copies", 1), 1),
+                       alike=raw.get("alike") is not False, **passage_extras(raw))
 
     @staticmethod
     def entries(data, path):
@@ -6550,6 +6916,7 @@ class ReadingDoc:
     comment_text = None
     comment_views = {}   # {MDN.page: (comment_key, text)} for the last few versions the page was given
     comment_page = 0
+    left_draft = None    # Comment: the draft it had when it left its last document (see leave_draft)
     card_keys = False    # the card or the list of comments in the page takes the keys
     card_wanted = False  # opened with the keyboard: move the focus there
 
@@ -6617,7 +6984,7 @@ class ReadingDoc:
         self.leave_comments()
         self.comment_key = key
         self.comments = self.win.stored_comments(key)
-        self.draft = self.win.comment_drafts.pop(key, None)
+        self.draft = self.waiting_draft()
         self.comment_text = None
         self.move_comments(text)
         self.keep_places()
@@ -6626,10 +6993,34 @@ class ReadingDoc:
         """Another document comes into this tab, or it closes. The card opens again when this one does."""
         d, key = self.draft, self.comment_key
         if d and not untitled_key(key) and d.note.strip() and not any(c.id == d.id and c.note == d.note for c in self.comments):
-            self.win.comment_drafts[key] = d
+            self.leave_draft(key, d)
         if untitled_key(key):
             self.win.comment_memory.pop(key, None)
         self.comments, self.draft, self.comment_key = (), None, None
+
+    def leave_draft(self, key, draft):
+        """Keep a draft for the next tab with this document, in place of the one this tab left before if that is still
+        there. Other tabs can have left some as well."""
+        drafts = [d for d in self.win.comment_drafts.pop(key, ()) if d is not self.left_draft]
+        self.left_draft = draft
+        if draft or drafts:
+            self.win.comment_drafts[key] = drafts + [draft] * bool(draft)
+
+    def waiting_draft(self):
+        drafts = self.win.comment_drafts.get(self.comment_key)
+        draft = drafts.pop() if drafts else None
+        if not drafts:
+            self.win.comment_drafts.pop(self.comment_key, None)
+        return draft
+
+    def next_draft(self):
+        """The card is done: if another tab with this document left one, it is next."""
+        if not self.draft and self.comment_key in self.win.comment_drafts:
+            self.draft = self.waiting_draft()
+            text, self.comment_text = self.comment_text, None   # it knows the text of the other tab
+            self.move_comments(text)
+            self.js("MDN.closed=null;")
+            self.show_comments()
 
     def comments_lost(self):
         """No text to look for passages in: often a file that is just being written. The comments keep their places."""
@@ -6695,7 +7086,7 @@ class ReadingDoc:
         lost = self.comments_lost()
         shown = [c._replace(stale=c.stale or lost) for c in (*self.comments, *([self.draft] if self.draft else []))]
         draft = comment_fields(shown.pop()) if self.draft else None
-        return comment_script(shown, draft)
+        return "MDN.off=%s;%s" % (json.dumps(self.load_failed), comment_script(shown, draft))
 
     def show_comments(self):
         if self in self.win.docs and (self.reading_ready or self.large and self.shell_ready):   # else page_ready does it
@@ -6725,6 +7116,8 @@ class ReadingDoc:
             if draft and self.card_wanted:
                 self.card_wanted = False
                 self.focus_view()
+            if not draft:
+                self.next_draft()
         elif op == "delete":
             if here and self.draft and self.draft.id == msg["id"]:
                 self.draft = None
@@ -6740,26 +7133,26 @@ class ReadingDoc:
                 self.win.later(lambda: self.win.message(
                     "This document has %d comments, and mdview keeps no more than that per file. Remove some to add "
                     "this one." % MAX_COMMENTS))
+            else:
+                self.next_draft()
 
     def put_draft(self, key, draft):
         if key == self.comment_key:
             self.draft = draft
             if draft and draft.id and all(c.id != draft.id for c in self.comments):
                 self.draft = draft._replace(id=0)
-        elif draft and not untitled_key(key):
-            self.win.comment_drafts[key] = draft
-        else:
-            self.win.comment_drafts.pop(key, None)
+        elif not untitled_key(key):   # this tab has left the document in the meantime
+            self.leave_draft(key, draft)
 
     def card_comment(self, msg, key, text):
         """The comment a message is about: what the card shows, with its note."""
         here = key == self.comment_key
         known = self.comments if here else self.win.stored_comments(key)
-        draft = self.draft if here else self.win.comment_drafts.get(key)
+        draft = self.draft if here else self.left_draft
         c = next((c for c in known if msg.get("id") and c.id == msg["id"]), None)
         if c is None and draft and not msg.get("fresh") and msg.get("quote", draft.quote) == draft.quote:
             c = draft._replace(id=0)   # it was followed since the card was opened
-        if c is None and "quote" in msg:
+        if c is None and "quote" in msg and not (self.load_failed and text == self.comment_text):   # an error, no document
             c = make_comment([], msg, text)._replace(id=0)
             if here and text != self.comment_text and not self.comments_lost():
                 c, = relocate_comments([c], self.comment_text)
@@ -6779,9 +7172,11 @@ class ReadingDoc:
         self.move_comments(self.current_text())
         name = "%s: %s" % (self.repo.repo, self.repo_path) if self.repo else self.path or self.title()
         self.win.copy_text(comments_prompt(name, self.comments, self.dirty and not self.repo))
-        n = len(self.comments)
-        self.say("%d comment%s copied" % (n, "s" * (n > 1))
-                 + ", without the one you are writing" * bool(self.draft and self.draft.note.strip() and not self.draft.id))
+        n, d = len(self.comments), self.draft
+        was = next((c.note for c in self.comments if d and c.id == d.id), "")
+        missing = d and d.note.strip() != was and (", without the change you haven't saved" if was else
+                                                   ", without the one you are writing")
+        self.say("%d comment%s copied%s" % (n, "s" * (n > 1), missing or ""))
 
     def clear_comments(self):
         n = len(self.comments)
@@ -7215,7 +7610,7 @@ class ReadingWindow:
 
     comment_store = functools.cached_property(lambda self: CommentStore())
     comment_memory = functools.cached_property(lambda self: {})   # {key: comments} of documents that aren't files here
-    comment_drafts = functools.cached_property(lambda self: {})   # {key: draft} of documents no tab shows
+    comment_drafts = functools.cached_property(lambda self: {})   # {key: [draft, ...]} that tabs left behind
     comment_pending = functools.cached_property(lambda self: {})  # {path: changes} that couldn't be stored
     comment_trouble = False   # the user was told so
 

@@ -7,8 +7,8 @@ Each suite gets its own temporary folder, its own fake xdg-open/gio (a suite fai
 and its own log. The exit status is 0 only if every suite asked for ran and passed: a suite that can't run here
 counts as a failure, so leave it out by name instead.
 
-The GTK suite runs in parts, each in its own X server (Xvfb, or Xephyr, which shows a window meanwhile) if there is
-one: on the desktop, a locked screen or another window taking the focus makes the keyboard checks fail.
+The GTK suite runs in parts, each in its own invisible X server, so it needs Xvfb (sudo apt install xvfb). Nothing is
+opened on the desktop without being asked for: MDVIEW_TEST_WINDOWS=1 uses Xephyr, whose windows pop up meanwhile.
 
 The Qt suite needs PySide6. Point MDVIEW_QT_PYTHON at a Python that has it:
     python3 -m venv v && v/bin/pip install -c requirements-build.txt pyside6 markdown pygments
@@ -40,7 +40,7 @@ EXTRA_ENV = {**{"gtk" + part: {"MDVIEW_GTK_PART": part} for part in GTK_PARTS},
 
 X_SERVER = next(([path, *args] for path, args in [
     (shutil.which("Xvfb"), ["-screen", "0", "1600x1000x24"]),
-    (os.environ.get("DISPLAY") and shutil.which("Xephyr"), ["-screen", "1600x1000", "-ac"])] if path), None)
+    (os.environ.get("MDVIEW_TEST_WINDOWS") and shutil.which("Xephyr"), ["-screen", "1600x1000", "-ac"])] if path), None)
 
 
 def start_x():
@@ -57,8 +57,8 @@ def start_x():
 
 
 def cannot_run(name):
-    if name in GTK and not X_SERVER and not os.environ.get("DISPLAY"):
-        return "needs an X11 display"
+    if name in GTK and not X_SERVER:
+        return "needs Xvfb (sudo apt install xvfb), or see MDVIEW_TEST_WINDOWS above"
     if name in QT and subprocess.run([QT_PYTHON, "-c", "import PySide6"], capture_output=True).returncode:
         return "no PySide6 in " + QT_PYTHON + " (set MDVIEW_QT_PYTHON)"
     if name == "mobile" and not os.path.isdir(os.path.join(ROOT, "mobile", "node_modules")):
@@ -79,7 +79,7 @@ def start(name, logs, servers):
     env = dict(os.environ, TMPDIR=temp, RUNNER_TEMP=temp, **EXTRA_ENV.get(name, {}))
     env["PATH"] = os.path.join(temp, "mdview-fake-bin") + os.pathsep + env["PATH"]
     command = SUITES[name]
-    if name in GTK and X_SERVER:
+    if name in GTK:
         server, env["DISPLAY"] = start_x()
         servers.append(server)
         if shutil.which("dbus-run-session"):

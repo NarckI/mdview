@@ -137,15 +137,26 @@ Select a passage in the preview and click **Comment**, or press `Ctrl+Shift+M`. 
 to change or delete its comment. The bar at the bottom left lists all comments of the file, copies them as one prompt
 (`Ctrl+Shift+C`) and removes them (✕, after asking). The ☰ menu has the same actions.
 
-Comments follow their passage when you or another program edit the file. If a passage is gone or rewritten beyond
-recognition, its comment stays in the list as "passage changed", and the prompt says so. A comment you are still writing
-survives a reload, and following a link and coming back, but not closing mdview. The Markdown file itself is never
-changed, and prints and exports leave comments out. A file can have up to 200 comments.
+Comments follow their passage when you or another program edit the file: when lines above it change, when it is moved or
+edited a little, and when only the list markers, numbers, indentation or table layout change. If mdview isn't sure where a
+passage went, it doesn't guess. The comment stays in the list as "passage changed", and the prompt says so. That happens
+when a passage is gone or was rewritten, and also when it reads like others in the file (the same "Status: done" in
+several sections) and its surroundings changed too much to tell them apart. If the passage comes back, so does its mark.
+
+The quote has the text you can see: what raw HTML hides, and the inside of a closed `<details>`, is left out. Formulas and
+diagrams are quoted as their source. mdview can't notice every trick, such as text covered by a picture, so read the
+prompt before you use it on a file you don't trust.
+
+A comment you are still writing survives a reload, following a link and coming back, and closing its tab, but not closing
+mdview; the prompt doesn't include it until you save it. The Markdown file itself is never changed, and prints and exports
+leave comments out. A file can have up to 200 comments.
 
 **What is stored:** mdview saves your comments in `comments.json` in the [config folder](#preferences), readable only by
 your user (mode 0600 on Linux and macOS). For each comment it holds the path of the file, your text, the passage it is
-about and the start of the lines around it, so parts of your documents are in there as plain text. It stays when you use
-**Clear Recent** or turn off change marks, and when you delete the document. **Remove All Comments…** removes those of
+about (the first 8,000 characters or so, and 1,000 of a line) and the start of up to 20 lines on each side of it, so
+parts of your documents are in there as plain text. It stays when you use **Clear Recent** or turn off change marks, and
+when you delete the document. Comments belong to the path of a file: if you rename or move it outside mdview, they don't
+go with it, and are there again when it is back under the old name. **Remove All Comments…** removes those of
 the open file; delete `comments.json` to remove them all. If it is ever damaged, mdview starts a new one and keeps the old
 one next to it as `comments.json.bad`. Comments on files opened from GitHub are kept only until you close mdview, those on
 untitled documents until you close their tab; saving the document as a file stores them.

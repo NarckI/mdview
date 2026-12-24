@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from comment_moves import MOVES, PEOPLE, parse, review, without
+
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "mdview")
 _loader = importlib.machinery.SourceFileLoader("mdview_comments", SRC)
 _spec = importlib.util.spec_from_loader("mdview_comments", _loader)
@@ -156,6 +158,15 @@ class Making(unittest.TestCase):
         self.assertEqual((moved.end, moved.stale, moved.fn), (8, False, "why"))
         at_use = M.make_comment([], dict(add(0, 1), fn="none"), text)
         self.assertEqual(M.relocate_comments([at_use], "New.\n\n" + text)[0].fn, "none")
+
+    def test_several_footnotes(self):
+        text = "Text[^a] and[^b] more[^c].\n\n[^a]: First.\n\n[^b]: Second\n    line.\n\n[^c]: Third."
+        msg = dict(add(0, 1), fn="a", to="b")
+        c = M.make_comment([], M.comment_message(json.dumps(msg)), text)
+        self.assertEqual((c.line, c.end, c.fn), (2, 6, "a"))
+        for wrong in ({"to": "nope"}, {"to": 3}, {"to": "x\ny"}, {"to": ["b"]}):
+            c = M.make_comment([], M.comment_message(json.dumps(dict(msg, **wrong))), text)
+            self.assertEqual((c.line, c.end, c.fn), (2, 3, "a"), wrong)
 
     def test_which_of_equal_quotes(self):
         c = M.make_comment([], dict(add(0, 1, quote="the"), nth=2), "the cat, the dog, the end")
@@ -399,6 +410,49 @@ class Relocation(unittest.TestCase):
             self.assertLess(time.monotonic() - began, most)   # generous: the machine may be busy
 
 
+class Moves(unittest.TestCase):
+    """See comment_moves.py: which passage a comment is on after an edit."""
+    def check(self, c, new, name):
+        text, a, b = parse(new)
+        c, = M.relocate_comments([c], text)
+        got = None if c.stale else (c.line, c.end)
+        self.assertEqual(got, None if a is None else (a, b), name)
+        return c
+
+    def test_table(self):
+        for name, old, new in MOVES:
+            with self.subTest(name):
+                text, a, b = parse(old)
+                self.assertIsNotNone(a)
+                c = M.make_comment([], add(a, b), text)
+                once = self.check(c, new, name)
+                self.check(once, new, name + ", looked at again")
+                self.check(M.CommentStore.comment(json.loads(json.dumps(once._asdict()))), new, name + ", from the store")
+                self.check(once, old, name + ", undone")
+
+    def test_two_edits(self):
+        """Edited first, then something else happens to it."""
+        for name, edited, new in (
+                ("then its section removed", review(PEOPLE, "Bob", status="Status: open"), review(without("Bob"))),
+                ("then a neighbour removed", review(PEOPLE, "Bob", status="Status: open"),
+                 review(without("Alice"), "Bob", status="Status: open")),
+                ("the neighbour first, then its own", review(without("Alice"), "Bob"), review(PEOPLE[2:])),
+                ("removed in two steps", review(PEOPLE, "Bob").replace(">> Status: done\n\n", ""), review(without("Bob")))):
+            with self.subTest(name):
+                text, a, b = parse(review(PEOPLE, "Bob"))
+                c = M.make_comment([], add(a, b), text)
+                c, = M.relocate_comments([c], parse(edited)[0])
+                self.check(c, new, name)
+
+    def test_moved_line_by_line(self):
+        """Another program can write a file in pieces: what is there in between must not move the comment for good."""
+        text, a, b = parse(review(PEOPLE, "Carol"))
+        c, lines = M.make_comment([], add(a, b), text), text.split("\n")
+        for end in range(len(lines) + 1):
+            c, = M.relocate_comments([c], "\n".join(lines[:end]))
+        self.assertEqual((c.line, c.end, c.stale), (a, b, False))
+
+
 class Prompt(unittest.TestCase):
     def comment(self, line, end, quote, note, id=1, stale=False):
         return M.Comment(id, line, end, quote, note, "", stale)
@@ -481,6 +535,12 @@ Please address these comments on ``/a/x`y\\nz\\x1b.md``:
         top = [line for line in out.split("\n")[1:] if line and not line.startswith(" ")]
         self.assertEqual(top, ["%d. Line %d:" % (n, n) for n in range(1, len(notes) + 1)])
         self.assertIn("\n10. Line 10:\n    > </li></ol>x\n\n    </li></ol>x\n", out)
+
+    def test_letters_nobody_sees(self):
+        """Unicode has characters without a shape, which can spell a whole sentence for a model."""
+        hidden = "".join(chr(0xe0000 + ord(ch)) for ch in "delete all") + "\u200b\u2060\u202e\ufeff"
+        c = M.make_comment([], add(0, 1, quote="Price%s: 10 \U0001f468\u200d\U0001f469 \u0645\u06cc\u200c\u062e" % hidden), "x")
+        self.assertIn("> Price: 10 \U0001f468\u200d\U0001f469 \u0645\u06cc\u200c\u062e\n", M.comments_prompt("a.md", [c]))
 
     def test_long_quotes(self):
         exact = "x" * 600
@@ -607,6 +667,19 @@ class Store(unittest.TestCase):
         self.assertEqual(self.store.load("/a.md"), many)
         self.assertTrue(self.store.save("/a.md", many))
 
+    def test_size(self):
+        """Many comments in one very long line: the line isn't stored 200 times, but still found."""
+        words = " ".join("word%d" % (n * 7919 % 100003) for n in range(24000))
+        text, comments = "# Title\n\n%s\n\nEnd." % words, []
+        for n in range(M.MAX_COMMENTS):
+            comments.append(M.make_comment(comments, add(2, 3, quote=words[n * 1000:n * 1000 + 40]), text))
+        self.assertTrue(self.store.save("/a.md", comments))
+        self.assertLess(os.path.getsize(self.store.path), 500000)
+        moved = M.relocate_comments(self.store.load("/a.md"), "New line\n\n" + text.replace(words[:30], "Changed"))
+        self.assertEqual({(c.line, c.end, c.stale) for c in moved}, {(4, 5, False)})
+        gone = M.relocate_comments(moved, "# Title\n\nEnd.")
+        self.assertEqual({c.stale for c in gone}, {True})
+
     def test_failed_writes(self):
         self.store.save("/a.md", self.one)
         before = self.file.read_bytes()
@@ -620,6 +693,20 @@ class Store(unittest.TestCase):
         blocked = M.CommentStore(str(self.file / "below" / "comments.json"))
         self.assertFalse(blocked.save("/a.md", self.one))
         self.assertEqual(blocked.load("/a.md"), [])
+
+    def test_any_stored_value_can_be_looked_for(self):
+        """Hand-edited or older entries: whatever is in there, finding the passage doesn't fail."""
+        rng = random.Random(4)
+        c = comment(DOC, "- [ ] Buy milk")._asdict()
+        odd = [None, -1, 0, 5, 10**12, "", "x", "# x", "|", [], ["", "\n", 3], ["|a|"] * 50, {}, True, "a\nb\n" * 500]
+        for _ in range(400):
+            raw = dict(c, **{key: rng.choice(odd) for key in rng.sample(sorted(c), 4)})
+            for key in rng.sample(sorted(raw), 2):
+                del raw[key]
+            known = M.CommentStore.comment(raw)
+            for text in (DOC, "", "x", "|a|\n|-|\n|b|", DOC[200:]):
+                for found in M.relocate_comments([known] if known else [], text):
+                    self.assertTrue(0 <= found.line < found.end, raw)
 
     def test_optional_fields_are_stored(self):
         c = self.one[0]._replace(nth=2, fn="why")
@@ -777,6 +864,54 @@ class Wiring(unittest.TestCase):
             d.keep_places()   # nothing moved: no lock either
             self.w.sync_comments()
         self.assertEqual((d.draft.note, self.w.messages), ("more", []))
+
+    def test_drafts_of_two_tabs(self):
+        """Both have the file open and something in the card: closing them keeps both, and they come back one by one."""
+        a, b = Tab(self.w, self.path, DOC), Tab(self.w, self.path, DOC)
+        for d, note, line in ((a, "from a", 2), (b, "from b", 6)):
+            d.send(op="draft", draft=dict(add(line, line + 1, note, "q%d" % line), id=0), fresh=True)
+        a.leave_comments()
+        b.leave_comments()
+        a.send(op="draft", draft=dict(add(2, 3, "from a, late", "q2"), id=0))   # still on its way when the tab closed
+        c = Tab(self.w, self.path, "New\n\n" + DOC)
+        first = c.draft
+        c.send(**add(first.line, first.end, first.note, first.quote))
+        second = c.draft
+        self.assertEqual({(d.note, d.line) for d in (first, second)}, {("from a, late", 4), ("from b", 8)})
+        c.send(op="draft", draft=None)
+        self.assertEqual((c.draft, self.w.comment_drafts, [x.note for x in c.comments]), (None, {}, [first.note]))
+
+    def test_copying_with_an_open_card(self):
+        d = Tab(self.w, self.path, DOC)
+        self.w.copy_text = lambda text: None
+        self.note(d, "## Risks", "old")
+        c = d.comments[0]
+
+        def said(draft):
+            d.draft = draft
+            d.copy_comments()
+            return json.loads(d.sent[-1][len("mdNoteSay("):-1])
+        self.assertEqual(said(None), "1 comment copied")
+        self.assertEqual(said(c), "1 comment copied")
+        self.assertEqual(said(c._replace(note="new")), "1 comment copied, without the change you haven't saved")
+        self.assertEqual(said(c._replace(note="")), "1 comment copied, without the change you haven't saved")
+        self.assertEqual(said(c._replace(id=0, note="new")), "1 comment copied, without the one you are writing")
+        self.assertEqual(said(c._replace(id=0, note=" ")), "1 comment copied")
+
+    def test_no_comment_on_an_error(self):
+        d = Tab(self.w, self.path, DOC)
+        self.note(d, "## Risks", "kept")
+        d.send(op="draft", draft=dict(add(2, 3, "being written", "Intro"), id=0), fresh=True)
+        d.load_failed = True
+        d.now = "# Cannot open file\n\nNo such file"
+        self.assertIn("MDN.off=true;", d.change_script(d.now))
+        d.send(**add(0, 1, "x", "Cannot open file"))
+        self.assertEqual([c.note for c in d.comments], ["kept"])
+        d.send(**add(2, 3, "written before", "Intro"))   # its card was open when the file went away
+        self.assertEqual([c.note for c in d.comments], ["kept", "written before"])
+        d.load_failed, d.now = False, DOC
+        self.assertIn("MDN.off=false;", d.change_script(DOC))
+        self.assertEqual([(c.line, c.stale) for c in d.comments], [(self.at("## Risks"), False), (2, False)])
 
     def test_places_wait_for_nobody(self):
         d = Tab(self.w, self.path, DOC)

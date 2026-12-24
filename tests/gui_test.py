@@ -945,7 +945,7 @@ def clipboard():
 def comments_test(w):
     from types import SimpleNamespace
     from comment_checks import comment_checks
-    from comment_wiring_checks import comment_wiring_checks, comment_export_checks
+    from comment_wiring_checks import comment_wiring_checks, comment_export_checks, comment_hostile_checks, comment_visible_checks
 
     def close_window(other):
         other.hide()   # not destroy: that ends Gtk.main
@@ -958,6 +958,8 @@ def comments_test(w):
     comment_checks(w, D, check, until, js)
     comment_wiring_checks(w, M, D, check, until, js, ui)
     comment_export_checks(w, M, D, check, until, js)
+    comment_hostile_checks(w, M, D, check, until, js, ui)
+    comment_visible_checks(w, M, D, check, until, js, lambda d, z: d.view.set_zoom_level(z))
 
 
 def comment_keys_test(w):

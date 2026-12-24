@@ -308,6 +308,272 @@ def comment_wiring_checks(w, M, folder, check, until, js, ui):
     w.select(before)
 
 
+HIDDEN = [   # raw HTML with a SECRET that nobody sees between "Before" and "after"
+    '<span style="display:none">SECRET</span>', '<span hidden>SECRET</span>', '<span style="visibility:hidden">SECRET</span>',
+    '<span style="opacity:0">SECRET</span>', '<span style="font-size:0">SECRET</span>', '<span style="font-size:1px">SECRET</span>',
+    '<span style="color:transparent">SECRET</span>', '<span style="color:rgba(0,0,0,0.02)">SECRET</span>',
+    '<span style="color:#000;background:#000">SECRET</span>', '<span style="color:hsl(0 0% 40%);background:#666">SECRET</span>',
+    '<span style="position:absolute;left:-9999px">SECRET</span>', '<span style="position:absolute;top:-9999px">SECRET</span>',
+    '<span style="position:absolute;clip:rect(0,0,0,0)">SECRET</span>', '<span style="clip-path:inset(50%);display:inline-block">SECRET</span>',
+    '<span style="display:inline-block;width:1px;height:1px;overflow:hidden">SECRET</span>',
+    '<span style="display:inline-block;height:0;overflow:hidden">SECRET</span>',
+    '<span style="display:inline-block;transform:scale(0)">SECRET</span>', '<span style="filter:opacity(0)">SECRET</span>',
+    '<b style="display:none">x <i style="display:inline">SECRET</i></b>', '<datalist><option>SECRET</option></datalist>',
+    '<video>SECRET</video>', '<canvas>SECRET</canvas>', '<button>SECRET</button>',
+    '<span class="math-inline math-done" title="SECRET">10</span>', '<span class="math-inline">1<i hidden>0</i></span>',
+    '<span class="mermaid-block mermaid-done">x<i hidden>SECRET</i></span>',
+    '$10 % SECRET$', '$10\\phantom{SECRET}$', '$10\\phantom{\\text{СЕКРЕТ}}$', '$10\\def\\a{SECRET}$', '$10\\color{white}SECRET$',
+]
+VISIBLE = [   # looks a bit like it, but is seen
+    '<span style="color:#888">OPEN</span>', '<span style="color:#fff;background:#24292f">OPEN</span>', '<sub>OPEN</sub>',
+    '<span style="background:linear-gradient(red,blue);-webkit-background-clip:text;color:transparent">OPEN</span>',
+    '<span style="overflow:hidden;display:inline-block">OPEN</span>', '<span class="hidden">OPEN</span>', '`OPEN`',
+    '<span style="visibility:hidden"><b style="visibility:visible">OPEN</b></span>', '$OPEN_{ab}$', '==OPEN==',
+]
+HOSTILE = """# Hostile
+
+""" + "".join("Before %d %s after.\n\n" % (i, html) for i, html in enumerate(HIDDEN + VISIBLE)) + """Above the box.
+
+<details><summary>More</summary>
+
+Inside the box.
+
+</details>
+
+Below the box.[^one]
+
+Text between.[^two]
+
+[^one]: First note text.
+
+[^two]: Second note text
+    in two lines.
+"""
+
+
+FORMULAS = [r"x_{ab}^2 + \frac{ab}{cd}", r"\mathrm{d}x \, \text{if } x > 0", r"\begin{cases} ab & x \\[2pt] cd & y \end{cases}",
+            r"\operatorname{softmax}(z)", r"\begin{array}{cc} aa & bb \end{array}", r"\textcolor{red}{ab} + \color{blue} cd",
+            r"\sqrt[ab]{x} \hspace{1em} \mathbb{RR} \mathcal{LM}", r"\overset{ab}{=} \underbrace{cd}_{\text{sum of it}}",
+            r"5\% \quad 10\,\text{kg}", r"\text{слово 文字} = αβ", r"\lim_{xy \to \infty} \sin xy \tag{ab}"]
+ORDINARY = """# Ordinary :rocket: \U0001f680
+
+H<sub>2</sub>O, x<sup>2<sup>3</sup></sup>, <kbd>Ctrl</kbd>, ~~old~~, <small>small <small>print</small></small>, `code`, [link](x.md)[^n].
+
+> quote with **bold**
+
+[![Build](badge.svg)](https://example.com) \U0001f468\u200d\U0001f469\u200d\U0001f467 \u2705 text
+
+Nearly <span style="color:#111">black</span> letters.
+
+- [ ] open
+- [x] done
+
+| a | b |
+|---|---|
+| one | two |
+| three | four |
+
+```python
+# comment
+@deco
+def go(x: int) -> str:
+    'doc'
+    return f"{x}" + 'y' * 0x1F  # end
+```
+
+```diff
+- old
++ new
+@@ 1,2 @@
+```
+
+```html
+<!-- c --><a href="x" class='y'>&amp;</a> <script>let a = /r/g;</script>
+```
+
+""" + "".join("Formula %d: $%s$ end.\n\n" % x for x in enumerate(FORMULAS)) + "[^n]: The note.\n"
+
+
+def comment_visible_checks(w, M, folder, check, until, js, zoom):
+    """Ordinary text is never taken for hidden, whatever the theme, the zoom and the change marks. zoom(doc, factor)."""
+    on, path, old = Comments(M, check, until, js), Path(folder, "ordinary.md"), w.theme
+    path.write_text(ORDINARY)
+    w.open_path(str(path))
+    d = w.doc
+    on.ready(d)
+    until(lambda: js(d, "return !document.querySelector('.math-inline:not(.math-done)')"))
+    lost = ("MDN.styles = new Map(); var out = [], t = document.createTreeWalker(document.querySelector('article'), NodeFilter.SHOW_TEXT), n, p;"
+            " while ((n = t.nextNode())) { p = n.parentNode; if (/\\S/.test(n.nodeValue) && !p.closest('button, .katex')"
+            " && !(mdNoteSeen(p) && mdNoteLaid(n))) out.push(n.nodeValue); } return out")
+    w.set_theme("light")
+    until(lambda: js(d, "return mdDark()") is False)
+    js(d, "var p = [...document.querySelectorAll('article p')].find(p => p.textContent.startsWith('Nearly')), r = document.createRange();"
+          " r.selectNodeContents(p); window.T1 = mdNotePick(r); return 1")
+    for theme in ("dark", "light"):
+        w.set_theme(theme)
+        until(lambda: js(d, "return mdDark()") == (theme == "dark"))
+        got = js(d, "MDN.styles = new Map(); var m = mdNoteFind(T1); return [T1.quote, m.range && m.range.toString()]")
+        check(got == ["Nearly black letters."] * 2, "%s: a comment made in the light theme is found: %r" % (theme, got))
+        for factor in (1, 0.5, 2.5):
+            zoom(d, factor)
+            for marks in ("[]", "[[0, 1000]]"):
+                until(lambda: js(d, "mdChanges(%s); return document.querySelectorAll('.mdnew').length > 0" % marks) is (marks != "[]"), 3)
+                got = js(d, lost)
+                got = [x for x in got if (x, theme) != ("black", "dark")]   # that one can't be read
+                check(got == [], "all text counts as seen: %s, zoom %s, change marks %s: %r" % (theme, factor, marks, got))
+        zoom(d, 1)
+        got = js(d, "return [...document.querySelectorAll('article .math-inline')].map(mdNoteSource)")
+        check(got == ["$%s$" % x for x in FORMULAS], "%s: formulas are quoted as their source: %r" % (theme, got))
+        js(d, "mdFind('one', 'i', 100); return 1")
+        check(set(js(d, lost)) <= {"black"}, "%s: also what the search has marked" % theme)
+        js(d, "mdFind('', '', 100); return 1")
+    w.set_theme(old)
+    w.close_doc(d)
+
+
+def comment_hostile_checks(w, M, folder, check, until, js, ui):
+    """Documents that hide text or get in the way of the page's script, and the moments in which something can get lost."""
+    before, on = w.doc, Comments(M, check, until, js)
+    path, other = Path(folder, "hostile.md"), Path(folder, "hostile other.md")
+    path.write_text(HOSTILE)
+    other.write_text("# Other\n\nAnother file.\n")
+    w.open_path(str(path))
+    d = w.doc
+    on.ready(d)
+    until(lambda: js(d, "return !document.querySelector('article > p > .math-inline:not(.math-done)')"))
+
+    # ---- a quote has what is seen, and its passage is found again
+    pick = ("var ps = [...document.querySelectorAll('article p')], a = ps.find(p => p.textContent.startsWith(%s)), b = ps.find(p =>"
+            " p.textContent.startsWith(%s)), r = document.createRange(), c, m; r.setStart(a, 0); r.setEnd(b, b.childNodes.length);"
+            " c = mdNotePick(r); m = c && mdNoteFind(c); return [c && c.quote, !!(m && m.range), c && c.nth]")
+    for i, html in enumerate(HIDDEN + VISIBLE):
+        name = json.dumps("Before %d " % i)
+        quote, found, nth = js(d, pick % (name, name))
+        seen = "OPEN" in quote if i >= len(HIDDEN) else not re.search("SECRET|СЕКРЕТ", quote)
+        check(seen and quote.startswith("Before %d" % i) and quote.endswith("after.") and not nth,
+              "%s: %s -> %r" % ("seen" if i >= len(HIDDEN) else "hidden", html, quote))
+        check(found or re.search("-9999|1px;h|height:0|scale", html), "found again: " + html)   # else its block is outlined
+    box = [pick % (json.dumps("Above the box"), json.dumps("Below the box")), "document.querySelector('details').open = %s;"]
+    check(js(d, box[0])[:2] == ["Above the box.\nMore\nBelow the box.1", True], "a closed <details> isn't quoted: %r" % js(d, box[0]))
+    check(js(d, box[1] % "true" + box[0])[:2] == ["Above the box.\nMore\nInside the box.\nBelow the box.1", True], "an open one is")
+    js(d, box[1] % "true" + "return 1")
+    on.add(d, "Inside the box", "What is in it?")
+    marked = "mdNotePaint(); return MDN.marks.filter(m => m.range).map(m => m.range.toString())"
+    check(js(d, marked) == ["Inside the box"] and js(d, box[1] % "false" + marked) == ["Inside the box"],
+          "the mark in a <details> stays when it is closed")
+
+    # ---- two footnotes
+    js(d, "var a = document.getElementById('fn:one').querySelector('p').firstChild, b = document.getElementById('fn:two').querySelector('p').firstChild;"
+          " getSelection().setBaseAndExtent(a, 0, b, 11); return 1")
+    d.new_comment()
+    on.ask(d, CARD, "")
+    on.type(d, "Both?")
+    on.save(d)
+    c, lines = d.comments[-1], HOSTILE.split("\n")
+    check((c.line, c.end) == (lines.index("[^one]: First note text."), len(lines) - 1) and "Second note" in c.quote,
+          "a comment on two footnotes has the lines of both: %r" % (c,))
+    check(any("Second note" in text for text in js(d, marked)), "and is marked")
+
+    # ---- names that hide the browser's own
+    names = js(d, "return Object.keys(DOM)")
+    form = "<form>%s</form>" % "".join('<input name="%s">' % name for name in names if name not in ("tagName", "querySelectorAll"))
+    images = "".join('<img name="%s">' % name for name in ("body", "createRange", "activeElement", "createTextNode", "compareDocumentPosition"))
+    text = "# Names\n\n<div>Hello big %s world.</div>\n\n%s\n\nMore text here.\n" % (form, images)
+    other.write_text(text)
+    d = w.open_path(str(other)) or w.doc
+    on.ready(d)
+    check(js(d, "return document.querySelector('form').nextSibling.nodeName + document.body.nodeName") == "INPUTIMG", "the names are taken")
+    check(on.add(d, "Hello big", "one") and on.add(d, "world", "two") and on.add(d, "More text", "three"), "comments work all the same")
+    check(sorted(js(d, marked)) == ["Hello big", "More text", "world"], "and are marked: %r" % js(d, marked))
+    js(d, "var a = document.querySelector('article'); getSelection().selectAllChildren(a); return 1")
+    check("world" in js(d, "return mdNotePick(mdNoteSelected()).quote"), "the whole document can be selected")
+    js(d, "mdNoteShow(MDN.list[1].id, true); mdNoteList(true); mdNoteClose(true); mdNoteList(false); return 1")
+    w.close_doc(d)
+
+    # ---- the last words before the tab closes or shows another file
+    path.write_text(PLAN)
+    other.write_text("# Other\n\nAnother file.\n")
+    w.open_path(str(before.path)) if before.path else None
+    d = next(x for x in w.docs if x.path == str(path))
+    w.select(d)
+    d.load(str(path))
+    on.ready(d)
+    until(lambda: js(d, "return document.querySelector('article').textContent.includes('buy milk')"))
+    on.write(d, "buy milk", "first")
+    now = "MDN.card.text.value = %s; MDN.card.text.dispatchEvent(new Event('input')); return 1"
+    js(d, now % json.dumps("first and the last words"))
+    d.navigate(str(other))
+    on.ready(d)
+    d.navigate(str(path))
+    on.ready(d)
+    check(on.ask(d, CARD, "first and the last words"), "following a link right after typing loses nothing")
+    js(d, now % json.dumps("even more words"))
+    w.open_path(str(other))
+    w.close_doc(d)
+
+    # ---- the same file in two tabs, both with a draft
+    e = w.doc
+    on.ready(e)
+    d = w.open_path(str(path)) or w.doc
+    on.ready(d)
+    check(on.ask(d, CARD, "even more words"), "closing the tab right after typing loses nothing")
+    e.navigate(str(path))
+    on.ready(e)
+    on.write(e, "call the bank", "from the second tab")
+    w.open_path(str(before.path) if before.path else str(Path(folder, "hostile.md")))
+    w.close_doc(d)
+    w.close_doc(e)
+    d = w.open_path(str(path)) or w.doc
+    on.ready(d)
+    check(on.ask(d, CARD, "from the second tab"), "one of two drafts comes back first")
+    js(d, "MDN.card.save.click(); return 1")
+    check(on.ask(d, CARD, "even more words"), "when it is saved, the other one opens")
+    on.save(d)
+    check(until(lambda: {"from the second tab", "even more words"} <= {note for _, note, _ in on.stored(path)}) and not w.comment_drafts,
+          "both can be saved: %r" % on.stored(path))
+
+    # ---- copying while a comment is being edited
+    n = len(d.comments)
+    js(d, "mdNoteShow(MDN.list[MDN.list.length - 1].id, false); return 1")
+    until(lambda: d.draft and d.draft.id)
+    on.type(d, "changed, not saved")
+    d.copy_comments()
+    check(on.ask(d, "return MDN.toast.textContent", "%d comments copied, without the change you haven't saved" % n)
+          and "changed, not saved" not in ui.clipboard(), "copying says that the open change isn't in it")
+    js(d, "mdNoteClose(true); return 1")
+    until(lambda: d.draft is None)
+    d.copy_comments()
+    check(on.ask(d, "return MDN.toast.textContent", "%d comments copied" % n), "and doesn't when there is none")
+
+    # ---- a file that can't be opened
+    was = on.stored(path)
+    path.unlink()
+    d.load(str(path))
+    until(lambda: "Cannot open" in js(d, "return document.querySelector('article').textContent"))
+    on.select(d, "Cannot open")
+    d.new_comment()
+    check(on.ask(d, "return MDN.toast.textContent", "This file could not be opened, so there is nothing to comment on")
+          and js(d, CARD) is None, "no comments on the page that says so")
+    js(d, "mdNotePost({op: 'add', line: 0, end: 1, quote: 'Cannot open file', note: 'x'}); return 1")
+    until(lambda: False, 0.5)
+    check(on.stored(path) == was and len(js(d, SHOWN)) == n, "not even if the page asks: %r" % on.stored(path))
+    path.write_text(PLAN)
+    d.load(str(path))
+    check(until(lambda: "buy milk" in js(d, "return document.querySelector('article').textContent"))
+          and on.ask(d, SHOWN, [list(c) for c in was]), "the comments are back with the file")
+    on.select(d, "Nobody knows")
+    d.new_comment()
+    check(on.ask(d, CARD, ""), "and new ones can be made")
+    js(d, "mdNoteClose(true); return 1")
+    until(lambda: d.draft is None)
+    d.win.change_comments(d.comment_key, ("delete", {c.id for c in d.comments}), d)
+    if before in w.docs:
+        w.select(before)
+    for x in [x for x in w.docs if x.path in (str(path), str(other))]:
+        if len(w.docs) > 1:
+            w.close_doc(x)
+
+
 def pdf_content(path):
     """What a PDF draws, without its dates and ids."""
     out = []

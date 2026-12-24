@@ -186,7 +186,9 @@ def comment_checks(w, folder, check, until, js):
     check(ask("!T.ui('.md-note-card') && document.activeElement === T.ui('.md-note-bar button') && T.draft === null"),
           "Esc closes the card, drops the draft and gives the focus back")
 
-    redraw = "var a = document.querySelector('article'); a.innerHTML = a.innerHTML; MD.anchors = null; mdTag(MD.tree, MD.total); return 1"
+    redraw = ("var a = document.querySelector('article'); a.querySelectorAll('.math-done').forEach(e => { e.textContent = e.title;"
+              " e.removeAttribute('title'); e.classList.remove('math-done'); });"   # as Python sends it: not drawn yet
+              " a.innerHTML = a.innerHTML; MD.anchors = null; mdTag(MD.tree, MD.total); return 1")
     js(d, "scrollTo(0, 0); T.pick(T.el('p', 'Second'), 'short'); mdCommentNew(); T.type('half a thought');"
           "T.ui('textarea').setSelectionRange(4, 6); return 1")
     check(ask("T.draft && T.draft.note", "half a thought"), "a draft is posted while typing")

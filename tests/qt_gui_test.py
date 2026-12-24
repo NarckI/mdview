@@ -106,7 +106,8 @@ def clipboard():
 def comments_test(w):
     from types import SimpleNamespace
     from comment_checks import comment_checks
-    from comment_wiring_checks import comment_wiring_checks, comment_export_checks, comment_key_checks
+    from comment_wiring_checks import (comment_wiring_checks, comment_export_checks, comment_hostile_checks,
+                                       comment_visible_checks, comment_key_checks)
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QKeySequence
     from PySide6.QtTest import QTest
@@ -135,6 +136,8 @@ def comments_test(w):
     comment_checks(w, D, check, until, js)
     comment_wiring_checks(w, M, D, check, until, js, ui)
     comment_export_checks(w, M, D, check, until, js)
+    comment_hostile_checks(w, M, D, check, until, js, ui)
+    comment_visible_checks(w, M, D, check, until, js, lambda d, z: d.view.setZoomFactor(z))
     w.activateWindow()
     pump(0.1)
     comment_key_checks(w, M, D, check, until, js, press, w.findbar.isVisible, clipboard)
