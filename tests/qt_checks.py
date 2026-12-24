@@ -173,6 +173,25 @@ def download_checks(w, M, D, check, until, pump):
     server.server_close()
 
 
+def restart_checks(w, M, D, check):
+    """Restarting on an update. If it fails, edits the user chose to discard are still there and must not look saved."""
+    from unittest.mock import patch
+    from PySide6.QtGui import QTextCursor
+    path = os.path.join(D, "restart.md")
+    with open(path, "w") as f:
+        f.write("# Restart\n")
+    d, messages = w.open_path(path), []
+    QTextCursor(d.editor.document()).insertText("mine ")
+    w.history_store.remember(path, 1, 0.5)
+    with (patch.object(M.os, "execv", side_effect=OSError("no Python")), patch.object(w, "confirm_all", lambda: True),
+          patch.object(w, "message", messages.append), patch.dict(os.environ)):
+        type(w).restart_into(w, "new-mdview")   # qt_gui_test.py has put its own in the window
+    check(len(messages) == 1 and d.dirty and d.text().startswith("mine"), "a restart that fails leaves unsaved edits marked as unsaved")
+    check(path in M.ReadingHistory().positions, "restarting stores the reading places first")
+    d.editor.document().setModified(False)
+    w.close_doc(d)
+
+
 def cancelled_start_checks(M, D, check):
     """mdview FILE.docx, and then Cancel in the dialog that asks where to save the Markdown."""
     from unittest.mock import patch
@@ -190,3 +209,4 @@ def qt_checks(w, M, D, check, until, js, pump):
     crash_checks(w, D, check, until, js, pump)
     download_checks(w, M, D, check, until, pump)
     cancelled_start_checks(M, D, check)
+    restart_checks(w, M, D, check)
