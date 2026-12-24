@@ -159,3 +159,33 @@ def find_after_link_checks(w, folder, check, until, js, find):
     w.close_find()
     w.close_doc(d)
     w.select(before)
+
+
+def restart_checks(w, M, folder, check, start=None):
+    """An update restarts mdview: its tabs come back with the same one selected. start(args) opens the new window (Qt)."""
+    folder = Path(folder, "restart-tabs")
+    folder.mkdir()
+    before = w.doc
+    docs = []
+    for name in ("a.md", "b.md", "c.md"):
+        (folder / name).write_text("# %s\n" % name)
+        docs.append(w.open_path(str(folder / name)))
+    w.select(docs[1])
+    with patch.object(M.os, "execv") as execv, patch.object(w, "confirm_all", lambda: True), patch.dict(os.environ):
+        type(w).restart_into(w, "new-mdview")   # the suites put their own in the window
+        args = execv.call_args.args[1]
+        paths = [a for a in args[2:] if a != "--qt"]
+        index = os.environ.get("MDVIEW_ACTIVE")
+        check(args[1] == "new-mdview" and index and paths[int(index)] == docs[1].path, "a restart says which tab was selected")
+        w.select(docs[2])
+        w.select_restarted()
+        check("MDVIEW_ACTIVE" not in os.environ, "that is used once")
+        if start:
+            os.environ["MDVIEW_ACTIVE"] = "1"
+            other = start(["mdview"] + [d.path for d in docs])
+            check([d.path for d in other.docs] == [d.path for d in docs] and other.doc.path == docs[1].path,
+                  "the new window selects that tab, not the last one")
+            other.close()
+    for d in docs:
+        w.close_doc(d)
+    w.select(before)

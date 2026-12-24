@@ -99,7 +99,8 @@ def new_reading_test(w):
     same_file_link_checks(w, D, check, until, js, insert_top)
     wiki_checks(w, D, check, until, js)
     folder_watch_checks(w, D, check, lambda node: node.setExpanded(False))
-    from tabs_checks import find_after_link_checks
+    from tabs_checks import find_after_link_checks, restart_checks
+    restart_checks(w, M, D, check, M.run_qt)
     find_after_link_checks(w, D, check, until, js, w.find_entry.setText)
 
 

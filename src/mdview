@@ -9186,6 +9186,23 @@ class ReadingWindow:
         h.active = self.doc.path if self.doc and self.doc.path in h.tabs else None
         self.flush_history()
 
+    def restart_files(self):
+        """An update restarts mdview, which ends this process: the files to open again."""
+        docs = [d for d in self.ordered_docs() if d is not None and d.path]
+        self.save_session()   # reading places, comments that couldn't be stored before
+        os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
+        os.environ["MDVIEW_RESTARTED"] = "1"
+        return [d.path for d in docs]
+
+    def select_restarted(self):
+        """After such a restart: go back to the tab that was open."""
+        try:
+            index = int(os.environ.pop("MDVIEW_ACTIVE", ""))
+        except ValueError:
+            return
+        if 0 <= index < len(self.docs):
+            self.select(self.docs[index])
+
     def restore_session(self):
         h = self.history_store
         if not self.settings["restore_tabs"] or not h.tabs:
@@ -11670,14 +11687,10 @@ def run(argv, server=None):
             """Start mdview again from `src` with the open files, replacing this process."""
             if not self.confirm_all():
                 return
-            docs = [self.doc_for(self.notebook.get_nth_page(i)) for i in range(self.notebook.get_n_pages())]
-            docs = [d for d in docs if d is not None and d.path]
-            self.save_session()   # this process ends here: reading places, comments that couldn't be stored before
-            os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
-            os.environ["MDVIEW_RESTARTED"] = "1"
+            paths = self.restart_files()
             try:
                 py = sys.executable or "python3"
-                os.execv(py, [py, src] + [d.path for d in docs])
+                os.execv(py, [py, src] + paths)
             except OSError as e:
                 self.message(f"Could not restart: {e}")
 
@@ -11766,12 +11779,7 @@ def run(argv, server=None):
         return
     if os.environ.pop("MDVIEW_START_EDIT", "") == "1":
         w.set_editing(True)
-    try:   # after an in-app update: go back to the tab that was open
-        idx = int(os.environ.pop("MDVIEW_ACTIVE", ""))
-        if 0 <= idx < len(w.docs):
-            w.notebook.set_current_page(idx)
-    except ValueError:
-        pass
+    w.select_restarted()
     Gtk.main()
 
 
@@ -14341,10 +14349,7 @@ def run_qt(argv, single=False):
             """Linux: start mdview again from `src` with the open files, replacing this process."""
             if not self.confirm_all():
                 return
-            docs = [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
-            paths = [d.path for d in docs if d is not None and d.path]
-            self.save_session()   # this process ends here: reading places, comments that couldn't be stored before
-            os.environ["MDVIEW_RESTARTED"] = "1"
+            paths = self.restart_files()
             try:
                 py = sys.executable or "python3"
                 os.execv(py, [py, src, "--qt"] + paths)
@@ -14571,6 +14576,7 @@ def run_qt(argv, single=False):
         w.new_blank()
     if os.environ.pop("MDVIEW_START_EDIT", "") == "1" and w.docs:
         w.set_editing(True)
+    w.select_restarted()
     w.refresh_palette()
     if smoke:
         smoke_test(w)
