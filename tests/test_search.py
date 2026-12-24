@@ -129,7 +129,7 @@ class SearchFolder(unittest.TestCase):
             job, found = self.search()
             item = next(M.FolderSearch(self.root, "needle").results())
         self.assertEqual((len(found), job.matches, job.lines, job.stopped), (6, 30, 12, ""))
-        self.assertEqual([r[0] for r in job.rows(item)], ["0.md (5)", "1: needle", "2: needle", "Only the first 2 lines are listed"])
+        self.assertEqual([r[0] for r in job.rows(item)], ["0.md (5)", "    1: needle", "    2: needle", "    Only the first 2 lines are listed"])
         with patch.object(M, "SEARCH_LINES", 12):
             job, found = self.search()
         self.assertEqual((job.lines, found[-1], job.stopped), (12, ("2.md", 5), "Stopped at 12 lines"))
@@ -175,7 +175,7 @@ class SearchFolder(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(job.done)
         self.assertEqual([r[:2] for r in job.rows(job.found[0])],
-                         [("a.md (1) · sub", os.path.join("sub", "a.md")), ("1: needle", "1: needle")])
+                         [("a.md (1) · sub", os.path.join("sub", "a.md")), ("    1: needle", "needle")])
         with patch.object(M, "decode_doc", side_effect=ValueError("odd")), patch.object(M, "log_error") as log:
             job = M.FolderSearch(self.root, "needle")
             job.start()

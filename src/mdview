@@ -1362,7 +1362,7 @@ function mdFindLine(place) {
     });
   }
   if (best >= 0) mdFindGo(best);
-  else { mdScroll(place[0], place[1]); mdFindPost(); }
+  else { mdScroll(place[0], mdSynced() ? 0 : place[1]); mdFindPost(); }
 }
 function mdFindGo(i, scroll) {
   var n = MDF.marks.length; if (!n) { mdFindPost(); return; }
@@ -4179,6 +4179,7 @@ def zoom_tip(settings, mac=False):
 
 # toolbar buttons whose tooltip names a shortcut: (window attribute, text, action id, other way to do it)
 KEY_TIPS = [("folder_btn", "Toggle folder sidebar", "sidebar", ""),
+            ("text_btn", "Search in the text of all files", "search_folder", ""),
             ("outline_btn", "Toggle outline", "outline", ""),
             ("new_btn", "New blank Markdown file in a new tab", "new", ""),
             ("open_btn", "Open a file in a new tab", "open", ""),
@@ -8667,7 +8668,8 @@ def short_line(line, start, end, before=16, size=200):
 def search_text(text, query, limit=None):
     """(number of matches, [FoundLine] of the first `limit` lines with one, whether there are more such lines).
     Case doesn't matter, and "STRASSE" finds "Straße"."""
-    needle, folded = query.casefold(), text.casefold()
+    # in pieces, as the window can't do anything while Python works on one of these
+    needle, folded = query.casefold(), "".join(text[i:i + 100_000].casefold() for i in range(0, len(text), 100_000))
     at = folded.find(needle) if needle else -1
     if at < 0:
         return 0, [], False
@@ -8789,13 +8791,14 @@ class FolderSearch:
         return (found if self.matches else "No matches") + skipped
 
     def rows(self, item):
-        """What the list shows for a FoundFile: [(label, tooltip, FoundLine or None)], the file first."""
+        """What the list shows for a FoundFile: [(label, tooltip, FoundLine or None)], the file first. The list is flat:
+        the trees of both toolkits get slow with thousands of branches."""
         name = os.path.relpath(item.path, self.root).encode("utf-8", "replace").decode()
         folder, base = os.path.split(name)
         out = [("%s (%s)%s" % (base, format(item.count, ","), " · " + folder if folder else ""), name, item.lines[0])]
-        out += [("%d: %s" % (r.line + 1, r.text),) * 2 + (r,) for r in item.lines]
+        out += [("    %d: %s" % (r.line + 1, r.text), r.text, r) for r in item.lines]
         if item.more:
-            out.append(("Only the first %s listed" % amount(len(item.lines), "line is", "lines are"), "", None))
+            out.append(("    Only the first %s listed" % amount(len(item.lines), "line is", "lines are"), "", None))
         return out
 
 
@@ -8809,7 +8812,7 @@ class ReadingWindow:
     search_on = False     # the sidebar searches in the text of the files, else it shows their names
     search = None         # FolderSearch: where the list of results comes from
     search_root = None    # the folder the sidebar had
-    search_rows = ()      # [(path, FoundLine)] by the number of a row; None for a note
+    search_rows = ()      # [(path, FoundLine)] for every row of the list; None for a note
 
     github = repo_tree = None
     github_generation = 0
@@ -9098,10 +9101,9 @@ class ReadingWindow:
         finished, end = job.done, time.monotonic() + 0.008   # a little at a time, so the window stays smooth
         while job.found and time.monotonic() < end:
             item = job.found.popleft()
-            rows = job.rows(item)
-            first = len(self.search_rows)
-            self.search_rows += [found and (item.path, found) for _, _, found in rows]
-            self.add_results([row[:2] for row in rows], first)
+            for n, (label, tip, found) in enumerate(job.rows(item)):
+                self.search_rows.append(found and (item.path, found))
+                self.add_result(label, tip, n == 0)
         finished = finished and not job.found
         self.search_note(job.status(finished), "Skipped: files that can't be read, are larger than %d MB or aren't text"
                          % (SEARCH_BYTES // 1_000_000) if finished and job.skipped else "")
@@ -9109,7 +9111,7 @@ class ReadingWindow:
             self.search_wait(30)
         elif job.stopped:
             self.search_rows.append(None)
-            self.add_results([(job.stopped, "")], len(self.search_rows) - 1)
+            self.add_result(job.stopped, "", False)
 
     def search_key(self, key, in_box):
         """A key in the search box or in the list of results. True: that was all."""
@@ -11010,16 +11012,15 @@ def run(argv, server=None):
             scroll = self.folder_scroll = Gtk.ScrolledWindow()
             scroll.add(tree)
             panel.pack_start(scroll, True, True, 0)
-            # label, tooltip, number of the row, weight
-            results = self.search_tree = Gtk.TreeView(model=Gtk.TreeStore(str, str, int, int))
+            results = self.search_list = Gtk.TreeView(model=Gtk.ListStore(str, str, int))   # label, tooltip, weight
             results.get_accessible().set_name("Search results")
             results.set_headers_visible(False)
             results.set_activate_on_single_click(True)
             results.set_enable_search(False)
             results.set_tooltip_column(1)
             cell = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END, ypad=4)
-            results.append_column(Gtk.TreeViewColumn("Result", cell, text=0, weight=3))
-            results.connect("row-activated", lambda v, index, col: self.open_result(v.get_model()[index][2]))
+            results.append_column(Gtk.TreeViewColumn("Result", cell, text=0, weight=2))
+            results.connect("row-activated", lambda v, index, col: self.open_result(index.get_indices()[0]))
             results.connect("key-press-event", lambda v, ev: self.search_key(event_key(ev), False))
             self.search_scroll = Gtk.ScrolledWindow()
             self.search_scroll.add(results)
@@ -11072,28 +11073,22 @@ def run(argv, server=None):
             self.search_timer = 0 if ms is None else GLib.timeout_add(ms, step)
 
         def clear_results(self):
-            self.search_tree.get_model().clear()
+            self.search_list.get_model().clear()
 
-        def add_results(self, rows, number):
-            """rows: [(label, tooltip)], the first is the parent of the others. Their numbers count up from number."""
-            tree, model, parent = self.search_tree, self.search_tree.get_model(), None
-            for n, (label, tip) in enumerate(rows, number):
-                node = model.append(parent, [label, GLib.markup_escape_text(tip) or None, n,
-                                             Pango.Weight.BOLD if n == number and len(rows) > 1 else Pango.Weight.NORMAL])
-                parent = parent or node
-            tree.expand_row(model.get_path(parent), False)
+        def add_result(self, label, tip, bold):
+            self.search_list.get_model().append([label, GLib.markup_escape_text(tip) or None,
+                                                 Pango.Weight.BOLD if bold else Pango.Weight.NORMAL])
 
         def current_result(self):
-            model, node = self.search_tree.get_selection().get_selected()
-            return model[node][2] if node else -1
+            model, node = self.search_list.get_selection().get_selected()
+            return model.get_path(node).get_indices()[0] if node else -1
 
         def focus_results(self):
-            tree, model = self.search_tree, self.search_tree.get_model()
-            if not len(model):
+            if not self.search_rows:
                 return
             if self.current_result() < 0:   # the first line, not the file above it
-                tree.set_cursor(Gtk.TreePath([0, 0] if model.iter_has_child(model.get_iter_first()) else [0]))
-            tree.grab_focus()
+                self.search_list.set_cursor(min(1, len(self.search_rows) - 1))
+            self.search_list.grab_focus()
 
         def later(self, fn):
             GLib.idle_add(fn)
@@ -11482,7 +11477,7 @@ def run(argv, server=None):
             if (self.doc and self.doc.card_keys and self.doc.view.is_focus() and not self.switching
                     and (key == Gdk.KEY_Escape or event_key(ev) in TYPING_KEYS)):
                 return False   # to the comment being written in the page
-            if key == Gdk.KEY_Escape and not self.switching and self.get_focus() in (self.search_entry, self.search_tree):
+            if key == Gdk.KEY_Escape and not self.switching and self.get_focus() in (self.search_entry, self.search_list):
                 return False   # see search_key
             if key == Gdk.KEY_Escape and self.findbar.get_visible() and not self.switching:
                 self.close_find()
@@ -12214,7 +12209,7 @@ def run_qt(argv, single=False):
                                          QWebEngineUrlRequestInterceptor)
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QTreeWidget, QTreeWidgetItem,
+                                   QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem,
                                    QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
                                    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
                                    QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
@@ -13482,6 +13477,8 @@ def run_qt(argv, single=False):
                 button.setToolTip(tip)
                 modes.addButton(button)
                 top.addWidget(button)
+            for button in (self.names_btn, self.text_btn, refresh):   # some styles make them wide, and the sidebar with them
+                button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 12)
             self.text_btn.toggled.connect(self.on_search_mode)
             top.addStretch(1)
             top.addWidget(refresh)
@@ -13505,13 +13502,14 @@ def run_qt(argv, single=False):
             tree.itemClicked.connect(self.activate_folder_row)
             tree.itemActivated.connect(self.activate_folder_row)
             layout.addWidget(tree)
-            results = self.search_tree = QTreeWidget()
+            results = self.search_list = QListWidget()
             results.setAccessibleName("Search results")
-            results.setHeaderHidden(True)
             results.setTabKeyNavigation(False)
-            results.setUniformRowHeights(True)   # much faster with thousands of rows
-            results.itemClicked.connect(lambda item: self.open_result(item.data(0, Qt.ItemDataRole.UserRole)))
-            results.itemActivated.connect(lambda item: self.open_result(item.data(0, Qt.ItemDataRole.UserRole)))
+            results.setTextElideMode(Qt.TextElideMode.ElideRight)
+            results.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            results.setUniformItemSizes(True)   # much faster with thousands of rows
+            results.itemClicked.connect(lambda item: self.open_result(results.row(item)))
+            results.itemActivated.connect(lambda item: self.open_result(results.row(item)))
             layout.addWidget(results)
             self.search_timer = QTimer(self, singleShot=True)
             self.search_timer.timeout.connect(self.search_step)
@@ -13538,7 +13536,7 @@ def run_qt(argv, single=False):
             self.text_btn.setEnabled(not self.repo_tree)
             self.text_btn.setToolTip("Not for GitHub repositories" if self.repo_tree else
                                      with_key("Search in the text of all files", self.settings, "search_folder", MAC))
-            for widget, shown in ((self.search_entry, on), (self.search_label, on), (self.search_tree, on),
+            for widget, shown in ((self.search_entry, on), (self.search_label, on), (self.search_list, on),
                                   (self.folder_filter, not on), (self.folder_tree, not on)):
                 widget.setVisible(shown)
 
@@ -13564,35 +13562,27 @@ def run_qt(argv, single=False):
                 self.search_timer.start(ms)
 
         def clear_results(self):
-            self.search_tree.clear()
+            self.search_list.clear()
 
-        def add_results(self, rows, number):
-            """rows: [(label, tooltip)], the first is the parent of the others. Their numbers count up from number."""
-            items = []
-            for n, (label, tip) in enumerate(rows, number):
-                item = QTreeWidgetItem([label])
-                item.setData(0, Qt.ItemDataRole.UserRole, n)
-                item.setToolTip(0, "<span>%s</span>" % htmlmod.escape(tip) if tip else "")   # else Qt guesses if it is HTML
-                items.append(item)
-            if len(items) > 1:
-                font = self.search_tree.font()
+        def add_result(self, label, tip, bold):
+            item = QListWidgetItem(label)
+            if tip:
+                item.setToolTip("<span>%s</span>" % htmlmod.escape(tip))   # else Qt guesses if it is HTML
+            if bold:
+                font = self.search_list.font()
                 font.setBold(True)
-                items[0].setFont(0, font)
-            items[0].addChildren(items[1:])
-            self.search_tree.addTopLevelItem(items[0])
-            items[0].setExpanded(True)
+                item.setFont(font)
+            self.search_list.addItem(item)
 
         def current_result(self):
-            item = self.search_tree.currentItem()
-            return item.data(0, Qt.ItemDataRole.UserRole) if item else -1
+            return self.search_list.currentRow()
 
         def focus_results(self):
-            first = self.search_tree.topLevelItem(0)
-            if first is None:
+            if not self.search_rows:
                 return
-            if self.search_tree.currentItem() is None:   # the first line, not the file above it
-                self.search_tree.setCurrentItem(first.child(0) or first)
-            self.search_tree.setFocus()
+            if self.current_result() < 0:   # the first line, not the file above it
+                self.search_list.setCurrentRow(min(1, len(self.search_rows) - 1))
+            self.search_list.setFocus()
 
         def later(self, fn):
             RELAY.call.emit(fn)
@@ -14430,7 +14420,7 @@ def run_qt(argv, single=False):
             return self.findbar
 
         def eventFilter(self, obj, ev):   # keys in the Find / Replace boxes and the search in the folder
-            if ev.type() == QEvent.Type.KeyPress and obj in (self.search_entry, self.search_tree):
+            if ev.type() == QEvent.Type.KeyPress and obj in (self.search_entry, self.search_list):
                 return self.search_key(qt_event_key(ev), obj is self.search_entry)
             if ev.type() == QEvent.Type.KeyPress and obj in (self.find_entry, self.replace_entry):
                 k = ev.key()

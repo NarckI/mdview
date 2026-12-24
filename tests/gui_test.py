@@ -683,12 +683,7 @@ def folder_test(w):
 def search_test(w):
     from types import SimpleNamespace
     from search_checks import search_checks
-    tree = w.search_tree
-
-    def nodes():
-        for top in tree.get_model():
-            yield top
-            yield from top.iterchildren()
+    found = w.search_list
 
     def selected(d):
         return d.buffer.get_text(*d.buffer.get_selection_bounds(), True) if d.buffer.get_has_selection() else ""
@@ -697,10 +692,11 @@ def search_test(w):
         w.folder_check = 0
         w.poll()
 
-    ui = SimpleNamespace(rows=lambda: [(row[0], row[2]) for row in nodes()], look=look, selected=selected,
-                         activate=lambda n: tree.row_activated(next(r.path for r in nodes() if r[2] == n), tree.get_column(0)),
+    ui = SimpleNamespace(rows=lambda: [row[0] for row in found.get_model()], look=look, selected=selected,
+                         activate=lambda n: found.row_activated(Gtk.TreePath([n]), found.get_column(0)),
                          insert=lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
-                         enabled=lambda x: x.get_sensitive(), clean=lambda d: setattr(d, "dirty", False))
+                         enabled=lambda x: x.get_sensitive(), refresh=lambda: w.folder_refresh.clicked(),
+                         clean=lambda d: setattr(d, "dirty", False))
     search_checks(w, M, D, check, until, js, ui)
 
 

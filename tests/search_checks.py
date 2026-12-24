@@ -10,8 +10,12 @@ var r = m.getBoundingClientRect(), b = m.closest('p,li,td,pre,h1,h2') || m.paren
 return [b.textContent.trim().slice(0, 40), r.top >= 0 && r.bottom <= innerHeight, document.querySelectorAll('mark.mdfind').length]"""
 
 
+def labels_of(ui):
+    return [label.strip() for label in ui.rows()]
+
+
 def number_of(ui, start):
-    return next(n for label, n in ui.rows() if label.startswith(start))
+    return next(n for n, label in enumerate(ui.rows()) if label.strip().startswith(start))
 
 
 def finished(w):
@@ -41,7 +45,8 @@ def make_folder(folder):
 
 
 def search_checks(w, M, folder, check, until, js, ui):
-    """ui: rows() = [(label, number)] in the list, activate(number), insert(doc, text) at the top, look() at the disk now."""
+    """ui: rows() = the labels in the list, activate(number), insert(doc, text) at the top, look() at the disk now,
+    refresh() = the button."""
     root = make_folder(folder)
     was_open, last, before = w.folder_visible, w.settings["last_folder"], list(w.docs)
     long, top = str(root / "notes" / "long.md"), str(root / "top.md")
@@ -58,7 +63,7 @@ def search_checks(w, M, folder, check, until, js, ui):
     w.set_search_text("n")
     check(until(lambda: ui_note(w) == "Type at least 2 characters") and w.search is None, "one letter doesn't search")
     check(seek(w, until, "needle"), "the search ends")
-    labels = [label for label, _ in ui.rows()]
+    labels = labels_of(ui)
     check(labels[:3] == ["long.md (2) · notes", "123: …60 with a needle and words.", "203: …100 with a NEEDLE and words."]
           and labels[3] == "top.md (4)" and len(labels) == 8, "results are grouped by file, with line numbers: %s" % labels)
     check(ui_note(w) == "6 matches in 2 files", "the number of matches is shown: " + ui_note(w))
@@ -90,13 +95,13 @@ def search_checks(w, M, folder, check, until, js, ui):
     # the tree of names is as it was, and watching the folder leaves the results alone
     (root / "added.md").write_text("needle")
     ui.look()
-    check(str(root / "added.md") in w.folder_nodes and [label for label, _ in ui.rows()] == labels, "watching the folder keeps the results")
+    check(str(root / "added.md") in w.folder_nodes and labels_of(ui) == labels, "watching the folder keeps the results")
     w.set_search(False)
     check(set(state[0]) <= set(w.tree_state()[0]) and w.tree_state()[1] == top, "Names shows the tree as it was: %s" % (w.tree_state(),))
     w.toggle_folder()
     w.set_search(True)
     w.toggle_folder()
-    check(w.search_on and [label for label, _ in ui.rows()] == labels, "hiding and showing the sidebar keeps the results")
+    check(w.search_on and labels_of(ui) == labels, "hiding and showing the sidebar keeps the results")
 
     # lines that moved since the search
     text = Path(long).read_text()
@@ -118,12 +123,22 @@ def search_checks(w, M, folder, check, until, js, ui):
     until(lambda: False, 0.6)
     check(abs(d.top_line() - 126) < 40, "and stays in view when the preview follows: %s" % d.top_line())
     ui.insert(d, "unsaved word\n\n")
-    check(seek(w, until, "unsaved word") and [label for label, _ in ui.rows()] == ["long.md (1) · notes", "1: unsaved word"], "unsaved text is searched")
+    check(seek(w, until, "unsaved word") and labels_of(ui) == ["long.md (1) · notes", "1: unsaved word"], "unsaved text is searched")
     w.set_editing(False)
-    check(seek(w, until, "strasse") and [label for label, _ in ui.rows()][1:] == ["3: Straße"], "STRASSE finds Straße")
+    check(seek(w, until, "strasse") and labels_of(ui)[1:] == ["3: Straße"], "STRASSE finds Straße")
     ui.activate(number_of(ui, "3:"))
     s = w.doc
     check(until(lambda: js(s, CURRENT) == ["Straße", True, 1]), "and marks it: %s" % js(s, CURRENT))
+
+    # closed before the page was there: no marks without a find bar
+    w.close_doc(s)
+    ui.activate(number_of(ui, "3:"))
+    s = w.doc
+    w.close_find()
+    check(until(lambda: s.reading_ready) and js(s, "return document.querySelectorAll('mark.mdfind').length") == 0, "a find bar closed meanwhile stays closed")
+    (root / "notes" / "deep" / "two.md").write_text("Strasse")
+    ui.refresh()
+    check(until(lambda: len(ui.rows()) == 4), "Refresh searches again")
 
     # a large file is laid out in pieces: the place is reached after the last one
     size = 1_300_000
@@ -131,7 +146,7 @@ def search_checks(w, M, folder, check, until, js, ui):
     paragraphs[-300] += "rare"
     (root / "large.md").write_text("\n\n".join(paragraphs))
     check(seek(w, until, "word rare"), "the large file is searched")
-    ui.activate(ui.rows()[-1][1])
+    ui.activate(len(ui.rows()) - 1)
     big = w.doc
     want = "Line %d " % (len(paragraphs) - 300)
     check(big.large and until(lambda: not big.streaming and (js(big, CURRENT) or [""])[0].startswith(want) and js(big, CURRENT)[1], 60),
@@ -178,21 +193,21 @@ def search_key_checks(w, folder, check, until, press, focused, name):
     w.open_folder(str(root))
     press(w.folder_tree, "Ctrl+Shift+G")
     check(w.search_on and until(lambda: focused(w.search_entry)), "the shortcut goes to the search box")
-    check(all(name(x) for x in (w.search_entry, w.search_tree, w.names_btn, w.text_btn)), "the search has accessible names")
+    check(all(name(x) for x in (w.search_entry, w.search_list, w.names_btn, w.text_btn)), "the search has accessible names")
     w.set_search_text("needle")
     press(w.search_entry, "Return")
     check(w.search is not None and not w.search.cancelled, "Return doesn't wait for the timer")
     until(lambda: finished(w))
     press(w.search_entry, "Down")
-    check(until(lambda: focused(w.search_tree)) and w.current_result() == 1, "Down goes to the first line found: %d" % w.current_result())
-    press(w.search_tree, "Down")
-    press(w.search_tree, "Return")
+    check(until(lambda: focused(w.search_list)) and w.current_result() == 1, "Down goes to the first line found: %d" % w.current_result())
+    press(w.search_list, "Down")
+    press(w.search_list, "Return")
     d = w.doc
     check(d.path == str(root / "a.md") and w.current_result() == 2, "Enter opens the line")
     until(lambda: d.reading_ready)
     until(lambda: False, 0.3)
-    check(focused(w.search_tree), "the list keeps the focus")
-    press(w.search_tree, "Esc")
+    check(focused(w.search_list), "the list keeps the focus")
+    press(w.search_list, "Esc")
     check(until(lambda: focused(w.search_entry)) and w.search_box() == "needle", "Esc goes from the list to the box")
     press(w.search_entry, "Esc")
     check(until(lambda: w.search_box() == "" and w.search is None) and w.search_on, "Esc clears the text")
