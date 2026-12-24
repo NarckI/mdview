@@ -171,6 +171,29 @@ def comments_test(w):
     comment_key_checks(w, M, D, check, until, js, press, w.findbar.isVisible, clipboard)
 
 
+def checkbox_test(w):
+    from checkbox_checks import checkbox_checks
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    names = {"Tab": Qt.Key.Key_Tab, " ": Qt.Key.Key_Space, "Z": Qt.Key.Key_Z}
+
+    def key(d, k):
+        *mods, name = k.split("+")
+        mask = Qt.KeyboardModifier.NoModifier
+        for m in mods:
+            mask |= {"Ctrl": Qt.KeyboardModifier.ControlModifier, "Shift": Qt.KeyboardModifier.ShiftModifier}[m]
+        QTest.keyClick(d.view.focusProxy(), names[name], mask)
+        pump(0.05)
+
+    def click(d, x, y):
+        QTest.mouseClick(d.view.focusProxy(), Qt.MouseButton.LeftButton, pos=QPoint(round(x), round(y)))
+        pump(0.02)
+
+    w.activateWindow()
+    checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
+                    lambda d: d.editor.undo())
+
+
 def finish():
     print("\n%d failure(s)" % len(fails))
     for d in w.docs:
@@ -180,12 +203,13 @@ def finish():
 
 
 # Without MDVIEW_QT_PART everything runs in one window. run_all.py runs the parts at the same time:
-# 2 = new_reading_test and comments_test, 1 = the rest.
+# 2 = new_reading_test, comments_test, page_race_test and checkbox_test, 1 = the rest.
 PART = os.environ.get("MDVIEW_QT_PART")
 if PART == "2":
     new_reading_test(w)
     comments_test(w)
     page_race_test(w)
+    checkbox_test(w)
     finish()
 
 
@@ -949,6 +973,7 @@ if not PART:
     new_reading_test(w)
     comments_test(w)
     page_race_test(w)
+    checkbox_test(w)
 from qt_checks import qt_checks
 qt_checks(w, M, D, check, until, js, pump)
 from github_checks import github_checks

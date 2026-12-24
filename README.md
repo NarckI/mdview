@@ -72,6 +72,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Toggle the heading outline with `Ctrl+Shift+O`. Click a heading to jump in the preview and editor. The panel remembers its visibility.
 - Reopen files from ☰ → Recent (up to 10 paths, with Clear Recent). Desktop and Android remember your reading position for up to 200 files.
+- Tick the boxes of task lists (`- [ ]`) right in the preview (desktop), with a click or with `Tab` and `Space`. It is an
+  edit like any other: the tab shows unsaved changes, `Ctrl+Z` takes it back and `Ctrl+S` saves it. Boxes in raw HTML and
+  in files opened from GitHub can't be ticked.
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`, Save As with `Ctrl+Shift+S`)
 - Find and replace (`Ctrl+F`, `Ctrl+H`, `F3` / `Shift+F3`)
 - Safe saves: the file is replaced in one step (a crash mid-save can't leave it half written), and its
@@ -357,7 +360,7 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+Shift+O` | Toggle outline |
 | `Ctrl+S` | Save |
 | `Ctrl+Shift+S` | Save As… |
-| `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo / redo (while the editor has focus) |
+| `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo / redo (while the editor has focus, or in the preview for ticked boxes) |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
 | `F10` | Open the ☰ menu (arrow keys to navigate, Esc to close) |
@@ -400,6 +403,7 @@ on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. `seen`,
   a table cell splits the cell, as on GitHub
 - Mermaid diagrams are drawn in strict mode: `click` callbacks and links inside diagrams don't work. Text inside a
   diagram's shapes is only found by the preview search where Mermaid draws it as HTML (most flowchart labels)
+- In a file over ~1 MB, task boxes inside footnotes can't be ticked in the preview.
 - Undo histories are kept for up to 20 files until the window is closed (not across restarts), and not for
   files in large-file mode
 

@@ -179,11 +179,16 @@ def tree_differs(text):
     return None if fits(a, b) else (a, b)
 
 
+def whole_html(text):
+    return M.render_body(text, tasks=text.count("\n") + 1)
+
+
 def pieces_html(chunks, refs):
+    """The pieces as one body, with the lines of the task boxes counted from the start of the text."""
     item = M.chunk_renderer(chunks, refs, True)
     out, line = [], 0
     for k, chunk in enumerate(chunks):
-        out.append(item(k, line)[0])
+        out.append(re.sub(r'(?<= data-mdtask=")\d+', lambda m: str(int(m.group()) + line), item(k, line)[0]))
         line += chunk.count("\n") + 1
     return "\n".join(out)
 
@@ -233,7 +238,7 @@ def pieces_differ(rnd, text, size):
     if spilled(text):
         return None
     old = M.split_chunks(text, size)
-    if "\n".join(old) != text or squeeze(pieces_html(old, M.doc_refs(text))) != squeeze(M.render_body(text)):
+    if "\n".join(old) != text or squeeze(pieces_html(old, M.doc_refs(text))) != squeeze(whole_html(text)):
         return "split", text, old
     trees, line = [], 0
     for k, chunk in enumerate(old):
@@ -246,7 +251,7 @@ def pieces_differ(rnd, text, size):
         return None
     p, q, mid = M.chunk_diff(old, new, size)
     final = old[:p] + mid + old[len(old) - q:]
-    if "\n".join(final) != new or squeeze(pieces_html(final, M.doc_refs(new))) != squeeze(M.render_body(new)):
+    if "\n".join(final) != new or squeeze(pieces_html(final, M.doc_refs(new))) != squeeze(whole_html(new)):
         return "edit", text, new, (p, q, len(old)), final
     return None
 
@@ -298,7 +303,7 @@ class Pieces(unittest.TestCase):
         p, q, mid = M.chunk_diff(chunks, new, size)
         final = chunks[:p] + mid + chunks[len(chunks) - q:]
         self.assertEqual("\n".join(final), new)
-        self.assertEqual(squeeze(pieces_html(final, M.doc_refs(new))), squeeze(M.render_body(new)))
+        self.assertEqual(squeeze(pieces_html(final, M.doc_refs(new))), squeeze(whole_html(new)))
         return p, q, len(chunks)
 
     def test_no_cut_in_code(self):
