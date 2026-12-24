@@ -983,6 +983,13 @@ def page_test(w):
     def live(d, text):
         d.buffer.set_text(text); d.live_preview()
     page_checks(w, M, D, check, until, js, live)
+    p = os.path.join(D, "blank.md"); open(p, "w").write("# B\n\n<a href=\"https://ok.invalid/\" target=\"_blank\">x</a>\n")
+    opened = []
+    w.open_uri = opened.append
+    w.open_path(p); until(lambda: w.doc.reading_ready)
+    js(w.doc, "document.querySelector('article a').click(); return 1")
+    check(until(lambda: opened, 5) and opened == ["https://ok.invalid/"], "page: a target=_blank link opens: %r" % opened)
+    del w.open_uri
     for d in w.docs: d.dirty = False
 
 

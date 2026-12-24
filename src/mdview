@@ -6986,6 +6986,7 @@ class ReadingDoc:
     reading_line = 0
     pending_place = None
     reading_ready = updating_preview = False
+    late_scroll = False   # the editor was scrolled while the preview still had the lines from before an edit
 
     repo = repo_path = None
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
@@ -7483,6 +7484,16 @@ class ReadingDoc:
         else:
             self.pending_place = place
 
+    def scroll_preview(self, line, ratio):
+        self.js("mdScroll(%f,%f)" % (line, ratio))
+        self.late_scroll = bool(self.updating_preview or self.preview_busy())
+
+    def catch_up_scroll(self):
+        """The preview shows the edited text now: go to where the editor was scrolled in the meantime."""
+        if self.late_scroll:
+            self.late_scroll = False
+            self.sync_from_editor()
+
     def record_scroll(self, line, ratio):
         if not self.reading_ready or self not in self.win.docs:
             return
@@ -7526,6 +7537,7 @@ class ReadingDoc:
             for at, count, items in ops:
                 self.heading_parts[at:at + count] = [heading_rows(*item[:2]) for item in items]
             self.chunk_headings(starts)
+            self.catch_up_scroll()
         return False
 
     def chunk_headings(self, starts):
@@ -7552,6 +7564,7 @@ class ReadingDoc:
             """ % json.dumps(list(self.repo_images.items()))
         self.js("var a=mdArticle(); if(a){mdSet(a,%s);%s}"
                 % (json.dumps(body), tag))
+        self.catch_up_scroll()
 
 
 def comment_key(path):
@@ -8885,6 +8898,9 @@ def run(argv, server=None):
             frac = min(1.0, max(0.0, (y - ly) / lh)) if lh > 0 else 0.0
             return it.get_line() + frac
 
+        def sync_from_editor(self):
+            self.on_editor_scroll(self.editor_sw.get_vadjustment())
+
         def on_editor_scroll(self, adj):
             if self.ready and not self.hl_id and self.buffer.get_char_count() > HL_MAX_CHARS:
                 self.hl_id = GLib.timeout_add(60, self.run_highlight)   # colour what scrolls into view
@@ -8893,7 +8909,7 @@ def run(argv, server=None):
             self.lock, self.lock_until = "editor", time.monotonic() + 0.25
             rng = adj.get_upper() - adj.get_page_size()
             ratio = min(1.0, max(0.0, adj.get_value() / rng)) if rng > 0 else 0.0
-            self.view.run_javascript("mdScroll(%f,%f)" % (self.top_line(), ratio), None, None, None)
+            self.scroll_preview(self.top_line(), ratio)
 
         def on_copy(self, ucm, result):   # copy button on a code block
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
@@ -8955,6 +8971,7 @@ def run(argv, server=None):
                 ly, lh = self.editor.get_line_yrange(iter_at_line(self.buffer, min(ln, last)))
                 w = max(0.0, min(1.0, (ratio - 0.9) * 10 + 1e-9))   # glide to the true end of the editor
                 y = (ly + frac * lh) * (1 - w) + y * w
+            self.late_scroll = False
             self.lock, self.lock_until = "preview", time.monotonic() + 0.25
             adj.set_value(max(0.0, min(rng, y)))
 
@@ -11571,6 +11588,9 @@ def run_qt(argv, single=False):
             frac = min(1.0, max(0.0, -g.top() / g.height())) if g.height() > 0 else 0.0
             return b.blockNumber() + frac
 
+        def sync_from_editor(self):
+            self.on_editor_scroll(self.editor.verticalScrollBar().value())
+
         def on_editor_scroll(self, value):
             if self.ready and not self.hl_timer.isActive() and self.editor.document().characterCount() > HL_MAX_CHARS:
                 self.hl_timer.start(60)   # colour what scrolls into view
@@ -11579,7 +11599,7 @@ def run_qt(argv, single=False):
             self.lock, self.lock_until = "editor", time.monotonic() + 0.25
             sb = self.editor.verticalScrollBar()
             ratio = min(1.0, max(0.0, sb.value() / sb.maximum())) if sb.maximum() > 0 else 0.0
-            self.js("mdScroll(%f,%f)" % (self.top_line(), ratio))
+            self.scroll_preview(self.top_line(), ratio)
 
         def focus_view(self):
             self.view.setFocus()
@@ -11637,6 +11657,7 @@ def run_qt(argv, single=False):
                 ly, lh = b.firstLineNumber(), max(1, b.lineCount())
                 w = max(0.0, min(1.0, (ratio - 0.9) * 10 + 1e-9))   # glide to the true end of the editor
                 y = (ly + frac * lh) * (1 - w) + y * w
+            self.late_scroll = False
             self.lock, self.lock_until = "preview", time.monotonic() + 0.25
             sb.setValue(int(round(max(0.0, min(rng, y)))))
 

@@ -24,6 +24,7 @@ def page_checks(w, M, folder, check, until, js, live):
     sync_checks(w, open_md, check, js)
     find_checks(w, open_md, check, until, js)
     theme_checks(w, folder, check, until, js)
+    late_scroll_checks(w, open_md, check, until, js)
 
 
 def size_checks(w, open_md, check, js):
@@ -161,6 +162,35 @@ def find_checks(w, open_md, check, until, js):
     js(d, "document.documentElement.setAttribute('data-theme', mdDark() ? 'light' : 'dark'); return 1")
     until(lambda: js(d, live)[2] != was[2] and js(d, live)[1], 10)
     check(js(d, live)[:2] == was[:2] == [1, True], "page: matches in a diagram are marked again when it is redrawn: %r %r" % (was, js(d, live)))
+
+
+def late_scroll_checks(w, open_md, check, until, js):
+    """Scrolling the editor just after an edit, before the preview has it. Once 62 px off in large files on a busy computer."""
+    text = "# Late\n\n" + "\n\n".join("## Part %d\n\ntext" % i for i in range(200))
+    d = open_md("page-late.md", text)
+    w.set_editing(True)
+    until(lambda: False, .8)
+    line = text.split("\n").index("## Part 100") + 20
+    if hasattr(d, "buffer"):   # GTK
+        d.buffer.insert(d.buffer.get_start_iter(), "new\n\n" * 10)
+        place = d.buffer.get_iter_at_line(line)
+        until(lambda: False, .1)   # GTK lays the lines out
+        d.editor_sw.get_vadjustment().set_value(d.editor.get_line_yrange(place[1] if isinstance(place, tuple) else place)[0])
+    else:
+        from PySide6.QtGui import QTextCursor
+        QTextCursor(d.editor.document()).insertText("new\n\n" * 10)
+        d.editor.verticalScrollBar().setValue(line)
+    early = d.preview_busy()
+    until(lambda: js(d, "return document.querySelector('article').textContent.indexOf('new')") == 0 and not d.preview_busy(), 10)
+    until(lambda: False, .5)
+    y = js(d, "return [...document.querySelectorAll('h2')].find(h => h.textContent === 'Part 100').getBoundingClientRect().top")
+    check(early and abs(d.top_line() - line) < 1 and abs(y) < 40,
+          "page: the preview follows an editor scroll from before its update (%s px, line %s of %s)" % (y, d.top_line(), line))
+    if hasattr(d, "buffer"):
+        d.dirty = False
+    else:
+        d.editor.document().setModified(False)
+    w.set_editing(False)
 
 
 def theme_checks(w, folder, check, until, js):
