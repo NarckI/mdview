@@ -11140,7 +11140,7 @@ def run_qt(argv, single=False):
             """Show `text` rendered as a whole page."""
             body = render_body(text, show_front=self.win.settings["show_front"])
             html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self, body)
-            self.pending_text, self.pending_body = text, None
+            self.pending_text, self.pending_body, self.page_lost = text, None, False
             if QUrl.toPercentEncoding(html).size() > HTML_LIMIT:
                 self.pending_body = body
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
@@ -11409,7 +11409,7 @@ def run_qt(argv, single=False):
             self.chunks, self.refs = [], doc_refs(text)
             self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
-            self.pending_text = None
+            self.pending_text, self.page_lost = None, False
             self.reading_ready = self.updating_preview = False
             self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1

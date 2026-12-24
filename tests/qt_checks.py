@@ -65,6 +65,12 @@ def crash_checks(w, D, check, until, js, pump):
     w.reload()
     check(until(lambda: title() == "Crash", 15), "Reload shows it again")
     w.close_doc(d)
+    with open(path, "w") as f:
+        f.write("\n\n".join("## Part %d\n\n%s" % (i, "lorem ipsum " * 80) for i in range(1100)))
+    d = w.open_path(path)
+    parts = lambda: d.reading_ready and js(d, "return document.querySelectorAll('h2').length")
+    check(d.large and until(lambda: parts() == 1100, 40) and crash() and until(lambda: parts() == 1100, 40), "also a large file")
+    w.close_doc(d)
 
 
 def character_checks(w, D, check):
