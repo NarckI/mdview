@@ -94,8 +94,82 @@ def character_checks(w, D, check):
     w.close_doc(d)
 
 
-def qt_checks(w, D, check, until, js, pump):
+def download_checks(w, M, D, check, until, pump):
+    """An update that can't be written left its progress window open for good, and the update button did nothing."""
+    import builtins
+    import errno
+    import http.server
+    import threading
+    from unittest.mock import patch
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "4000000")
+            self.end_headers()
+            try:
+                for _ in range(40):
+                    self.wfile.write(b"x" * 100000)
+                    if go.wait(0.05):
+                        break
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    class FullDisk:
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self):
+            self.f.close()
+
+    def full_open(path, mode="r", *a, **k):
+        f = builtins.open(path, mode, *a, **k)
+        return FullDisk(f) if str(path).endswith(".part") and "w" in mode else f
+
+    go, messages, started = threading.Event(), [], []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    rel = {"version": "99.0.0", "download": "http://127.0.0.1:%d/" % server.server_port, "name": "full.exe",
+           "size": None, "sha256": None, "page": "", "notes": ""}
+    part = os.path.join(M.cache_home(), "updates", "full.exe.part")
+    with patch.object(w, "message", messages.append), patch.object(w, "run_installer", lambda *a: started.append(a)):
+        with patch.object(M, "open", full_open, create=True):
+            w.install_release(rel)
+            check(until(lambda: not w.installing, 5) and len(messages) == 1 and "No space" in messages[0] and not started
+                  and not os.path.exists(part), "update: a full disk is reported: %r" % messages)
+        w.installing = None
+        messages.clear()
+        w.install_release(rel)
+        until(lambda: os.path.exists(part) and os.path.getsize(part), 5)
+        w.installing.canceled.emit()
+        check(until(lambda: not w.installing, 5) and not messages and not started and not os.path.exists(part),
+              "update: Cancel stops the download without a message: %r" % messages)
+        go.set()
+        blob = os.path.join(D, "blob.exe")
+        with open(blob, "wb") as f:
+            f.write(b"x")
+        from PySide6.QtCore import QUrl
+        real = os.replace
+        with patch.object(M.os, "replace", lambda a, b: real(a, b) if not str(a).endswith(".part") else busy()):
+            def busy():
+                raise PermissionError(13, "The file is in use")
+            w.install_release(dict(rel, download=QUrl.fromLocalFile(blob).toString()))
+            check(until(lambda: not w.installing, 5) and len(messages) == 1 and "in use" in messages[0] and not started,
+                  "update: a file that can't be renamed is reported: %r" % messages)
+        w.installing = None
+    server.shutdown()
+    server.server_close()
+
+
+def qt_checks(w, M, D, check, until, js, pump):
     character_checks(w, D, check)
     page_size_checks(w, D, check, until, js)
     loading_checks(w, D, check, until, js, pump)
     crash_checks(w, D, check, until, js, pump)
+    download_checks(w, M, D, check, until, pump)
