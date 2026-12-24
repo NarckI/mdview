@@ -57,9 +57,9 @@ class SearchText(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 5)
 
 
-class FindAgain(unittest.TestCase):
+class LocateLine(unittest.TestCase):
     def again(self, before, after, number=0, query="fish"):
-        row = M.find_again(after, query, M.search_text(before, query)[1][number])
+        row = M.locate_line(after, query, M.search_text(before, query)[1][number])
         return row and row.line
 
     def test_same_moved_changed_and_gone(self):
@@ -120,7 +120,7 @@ class SearchFolder(unittest.TestCase):
         with patch.object(M, "SEARCH_BYTES", 100):
             job, found = self.search()
         self.assertEqual((found, job.skipped), ([("sub/a.md", 1)], 4))
-        self.assertEqual(job.status(True), "1 match in 1 file (4 files skipped)")
+        self.assertEqual(job.status(True), "1 match in 1 file (4 skipped)")
 
     def test_limits_are_said(self):
         for i in range(6):
