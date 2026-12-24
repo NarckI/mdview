@@ -125,9 +125,10 @@ def tab_checks(w, M, folder, check, until, js, insert, undo):
               "exporting over a PDF keeps its permissions and the link to it")
         target.write_bytes(b"old")
         target.chmod(0o444)
-        w.write_pdf(d, str(target))
-        until(lambda: not w.print_job)
-        check(target.read_bytes() == b"old", "exporting doesn't replace a read-only PDF")
+        with patch.object(w, "message") as message:   # the real one waits for a click
+            w.write_pdf(d, str(target))
+            until(lambda: not w.print_job)
+        check(target.read_bytes() == b"old" and message.called, "exporting doesn't replace a read-only PDF, and says so")
         plain, page = Path(folder, "plain.pdf"), Path(folder, "plain.html")
         w.write_pdf(d, str(plain))
         until(lambda: not w.print_job)
