@@ -463,6 +463,10 @@ def doc_files_test(w):
 
     from save_as_checks import save_as_checks
     save_as_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"))
+    from files_checks import files_checks
+    from unittest.mock import patch
+    files_checks(M, w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"), lambda path: patch.multiple(
+        Gtk.FileChooserDialog, run=lambda dlg: Gtk.ResponseType.OK, get_filename=lambda dlg: path, create=True))
     from single_window_checks import single_window_checks
     single_window_checks(w, M, SRC, "gtk", D, check, until)
     from disk_change_checks import disk_change_checks

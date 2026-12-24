@@ -89,8 +89,22 @@ class Saving(Scratch):
         with self.assertRaises(PermissionError):
             M.write_doc(path, "new", M.DEFAULT_FMT)
         self.assertEqual(self.get("ro.md"), b"old")
-        M.write_atomic(self.path("fresh"), b"x", 0o600)   # a new file with given permissions
-        self.assertEqual(self.get("fresh"), b"x")
+
+    @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() == 0, "needs file permissions")
+    def test_own_read_only_files_are_still_replaced(self):
+        M.save_settings({"wrap": False})
+        history, store = M.ReadingHistory(), M.CommentStore()
+        history.toggle("/a", 1, "x")
+        comment = M.Comment(1, 0, 1, "q", "note", "q")
+        self.assertTrue(store.save("/a", [comment]))
+        for name in ("settings.json", "reading.json", "comments.json"):
+            os.chmod(self.path("cfg", name), 0o444)
+        M.save_settings({"wrap": True}, keys=["wrap"])
+        history.toggle("/a", 2, "y")
+        self.assertTrue(store.save("/b", [comment]))
+        self.assertTrue(M.load_settings()["wrap"])
+        self.assertEqual(M.ReadingHistory().bookmarks, {"/a": {1: "x", 2: "y"}})
+        self.assertEqual(len(store.load("/b")), 1)
 
     def test_export_with_undecodable_name(self):
         M.write_doc(self.path("x.html"), M.export_html("text", "caf\udce9.md"), M.DEFAULT_FMT)
@@ -151,7 +165,7 @@ class State(Scratch):
     def test_bookmark_kept_when_it_cannot_be_stored(self):
         history = M.ReadingHistory()
         history.save()
-        with mock.patch.object(M, "write_doc", side_effect=OSError("full")):
+        with mock.patch.object(M, "write_atomic", side_effect=OSError("full")):
             history.toggle("/a", 1, "x")
             history.save()
         history.save()

@@ -3432,7 +3432,14 @@ def write_doc(path, text, fmt):
     if fmt["bom"]:
         data = DOC_BOMS[encoding] + data
 
+    check_writable(path)
     write_atomic(path, data)
+
+
+def check_writable(path):
+    """Refuse a read-only file: write_atomic replaces it, which only needs access to its folder."""
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "The file is read-only", os.fspath(path))
 
 
 def write_atomic(path, data, mode=None):
@@ -3440,8 +3447,6 @@ def write_atomic(path, data, mode=None):
     path = os.path.realpath(path)   # replace the target, preserving the link
     try:
         mode = mode or os.stat(path).st_mode
-        if os.path.exists(path) and not os.access(path, os.W_OK):   # replacing it only needs access to the folder
-            raise PermissionError(errno.EACCES, "The file is read-only", path)
     except FileNotFoundError:
         mask = os.umask(0)
         os.umask(mask)
@@ -5585,6 +5590,7 @@ def write_docx_export(win, doc, dest):
             return win.message("Choose a different name to avoid overwriting the source file.")
         text = doc.text() if doc.ready else doc.text_cache
         base = os.path.dirname(doc.path) if doc.path else start_dir()
+        check_writable(dest)
         write_atomic(dest, export_docx(text, doc.title(), None if getattr(doc, "repo", None) else base, win.settings["show_front"]))
     except Exception as exc:
         win.message(f"Could not export Word document: {exc}")
@@ -6724,7 +6730,7 @@ class ReadingHistory:
                         bookmarks={p: list(m.items()) for p, m in self.bookmarks.items()})
             try:
                 os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                write_doc(self.path, json.dumps(data), DEFAULT_FMT)
+                write_atomic(self.path, json.dumps(data).encode("ascii"))
                 self.unsaved = False
             except OSError:
                 self.unsaved = True
@@ -9460,6 +9466,7 @@ def run(argv, server=None):
         def reset_shortcuts(self):
             self.capturing = None
             self.set_setting("shortcuts", {})
+            save_settings(self.settings, keys=["shortcuts"])   # also if another window changed them
             if getattr(self, "keys_win", None):
                 self.keys_status.set_text("All shortcuts are back to their defaults.")
 
@@ -12609,6 +12616,7 @@ def run_qt(argv, single=False):
 
         def reset_shortcuts(self):
             self.set_setting("shortcuts", {})
+            save_settings(self.settings, keys=["shortcuts"])   # also if another window changed them
             if getattr(self, "keys_win", None):
                 self.keys_status.setText("All shortcuts are back to their defaults.")
 
@@ -13663,6 +13671,7 @@ def export_docx_cli(args):
         if not opts.force and os.path.lexists(dest):
             raise FileExistsError(f"{dest} exists (use --force to overwrite)")
         text, _ = read_doc(opts.source)
+        check_writable(dest)
         write_atomic(dest, export_docx(text, os.path.basename(opts.source), os.path.dirname(opts.source),
                                        load_settings()["show_front"]))
         return 0
