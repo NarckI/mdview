@@ -895,6 +895,8 @@ folder_test(w)
 if not PART:
     new_reading_test(w)
     comments_test(w)
+from qt_checks import qt_checks
+qt_checks(w, D, check, until, js)
 from github_checks import github_checks
 github_checks(M, w, D, check, until, js, clipboard)
 

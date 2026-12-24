@@ -2881,8 +2881,9 @@ def document_head(title, attr, csp):
             f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
 
 
-def render(text, title="Markdown", theme="auto", width="normal", doc=None):
-    body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
+def render(text, title="Markdown", theme="auto", width="normal", doc=None, body=None):
+    if body is None:
+        body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
     nonce, head = page_head(title, page_attrs(theme, width), getattr(doc, "repo", None))
     return (f"{head}<body><article>{body}</article>"
             f"<script nonce='{nonce}'>{JS}{tag_call(text, body, doc)}</script></body></html>")
@@ -10736,7 +10737,9 @@ def run_qt(argv, single=False):
               "  if (!m || own.indexOf(m[1].toLowerCase()) >= 0) return;"
               "  e.preventDefault(); console.log('" + TAG + "link:' + a.href); }, true); })();")
     ASTRAL = re.compile("[\U00010000-\U0010ffff]")
-    HTML_LIMIT = 1800000   # setHtml() refuses pages over 2 MB: bigger ones get their body by script
+    # setHtml() turns the page into a percent-encoded data: URL, and one over 2 MB is never shown. Encoded, a "<" or
+    # a space counts three times and a CJK character nine times. Bigger pages get their body by script.
+    HTML_LIMIT = 2000000
 
     class OffMap:
         """Python string offsets <-> Qt (UTF-16) positions, which differ after emoji and other
@@ -11113,10 +11116,11 @@ def run_qt(argv, single=False):
 
         def load_html(self, text, title):
             """Show `text` rendered as a whole page."""
-            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self)
+            body = render_body(text, show_front=self.win.settings["show_front"])
+            html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self, body)
             self.pending_text = None
-            if len(html) > HTML_LIMIT:
-                self.pending_text = text
+            if QUrl.toPercentEncoding(html).size() > HTML_LIMIT:
+                self.pending_text, self.pending_body = text, body
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
             self.reading_ready = self.updating_preview = False
@@ -11445,7 +11449,8 @@ def run_qt(argv, single=False):
                 return
             if self.pending_text is not None:
                 text, self.pending_text = self.pending_text, None
-                self.live_preview(text)
+                body, self.pending_body = self.pending_body, None
+                self.live_html(text, body)
             if not self.large:
                 self.page_ready()
             if self.large and not self.shell_ready:
