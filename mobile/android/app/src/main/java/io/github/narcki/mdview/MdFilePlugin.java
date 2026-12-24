@@ -462,7 +462,7 @@ public class MdFilePlugin extends Plugin {
     private void created(PluginCall call, ActivityResult result) {
         if (call == null) return;
         Uri uri = resultUri(result);
-        if (uri == null) { call.reject("cancelled"); return; }
+        if (uri == null) { copyText().delete(); call.reject("cancelled"); return; }
         persist(uri, result.getData().getFlags());
         io.execute(() -> {
             try {
