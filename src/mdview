@@ -7868,6 +7868,10 @@ class ReadingDoc:
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
     disk_newer = False   # another program changed the file while this tab has unsaved edits (tab shows a warning)
 
+    news = False         # its file changed while another tab was selected (tab shows a hollow dot)
+    version = None       # hash of the text its file had when it was last loaded or saved (None: no text)
+    looked_at = frozenset()   # the versions the user has seen (see look)
+
     changes = None       # Changes: what is marked in this tab, for the text on screen
     disk = None          # Changes without marks: the version of the file last loaded or saved (None: not tracked)
     held = None          # marks put aside while the file is empty or unreadable
@@ -7889,6 +7893,8 @@ class ReadingDoc:
     def open_changes(self, text):
         """Another file was loaded: mark what changed since it was last read, and get its comments."""
         self.open_comments(text, comment_key(self.path))
+        self.version, self.looked_at = None, frozenset()
+        self.new_version(text, True)
         self.first_changes(text)
 
     def first_changes(self, text):
@@ -7900,6 +7906,7 @@ class ReadingDoc:
 
     def reload_changes(self, text):
         """The file changed on disk, or the user asked to load it again."""
+        self.new_version(text, self is self.win.doc)
         self.move_comments(text)
         if not self.load_failed:
             self.win.adopt_comments(self)   # a document that had no file until now
@@ -7915,6 +7922,26 @@ class ReadingDoc:
         kept = track_changes(self.changes or self.held, text, False)
         self.changes = news._replace(new=news.new | kept.new, cut=news.cut | kept.cut)
         self.disk, self.held = track_changes(None, text), None
+
+    def new_version(self, text, seen):
+        """The tab has `text` from its file now. seen: the user has it on screen, or it is their own."""
+        if self.load_failed:   # says nothing about the text
+            return
+        self.version = hash(text) if text.strip() else None
+        if seen:
+            self.look()
+        else:   # back to what the user saw before isn't news, as after a moment without text
+            self.news = self.version not in self.looked_at
+
+    def look(self):
+        """The user sees this tab."""
+        self.news = False
+        if not self.load_failed:
+            # A file without text is often one that is just being written: what was there before still counts, too.
+            self.looked_at = (self.looked_at if self.version is None else frozenset()) | {self.version}
+
+    def tab_mark(self):
+        return "⚠ " if self.disk_newer else "● " if self.dirty else "○ " if self.news else ""
 
     def saved_changes(self, text):
         if self.win.settings["mark_changes"]:
@@ -8160,7 +8187,9 @@ class ReadingDoc:
             return False
 
     def disk_note(self):
-        return "\nChanged on disk; this tab has unsaved edits" if self.disk_newer else ""
+        """What the mark on the tab says, for its tooltip and for screen readers."""
+        return ("Changed on disk; this tab has unsaved edits" if self.disk_newer else
+                "Changed on disk since you last looked at it" if self.news and not self.dirty else "")
 
     def check_disk(self):
         """Regular check: load a file another program changed, or only warn if this tab has unsaved edits."""
@@ -8227,6 +8256,7 @@ class ReadingDoc:
             self.win.message(f"Could not save: {e}")
             return
         self.path, self.load_failed, self.disk_newer = dest, False, False
+        self.new_version(text, True)
         if changed:
             self.shown = dest
             self.pending_place = None
@@ -8356,7 +8386,8 @@ class ReadingDoc:
         if not self.repo:
             text = self.current_text()
             self.js("mdChanges(%s);%smdMarkComments()" % (json.dumps(change_ranges(self.changes, text)), self.comment_state(text)))
-        if self.pending_place:
+        self.win.find_again(self)
+        if self.pending_place:   # after the search, which scrolls to its first match
             self.go_to_place(self.pending_place)
 
     def go_to_place(self, place):
@@ -8730,6 +8761,11 @@ class ReadingWindow:
         if self.folder_visible and 100 <= width <= 10000 and width != self.settings["folder_width"]:
             self.settings["folder_width"] = width
             self.width_changed = True
+
+    def keep_setting(self, key):
+        """The user chose what this window has already. Another window may have stored something else since."""
+        if load_settings()[key] != self.settings[key]:
+            save_settings(self.settings, keys=[key])
 
     def save_folder_width(self):
         # Use the existing window timer to avoid writing on every pixel of a drag.
@@ -9155,6 +9191,23 @@ class ReadingWindow:
         h.active = self.doc.path if self.doc and self.doc.path in h.tabs else None
         self.flush_history()
 
+    def restart_files(self):
+        """An update restarts mdview, which ends this process: the files to open again."""
+        docs = [d for d in self.ordered_docs() if d is not None and d.path]
+        self.save_session()   # reading places, comments that couldn't be stored before
+        os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
+        os.environ["MDVIEW_RESTARTED"] = "1"
+        return [d.path for d in docs]
+
+    def select_restarted(self):
+        """After such a restart: go back to the tab that was open."""
+        try:
+            index = int(os.environ.pop("MDVIEW_ACTIVE", ""))
+        except ValueError:
+            return
+        if 0 <= index < len(self.docs):
+            self.select(self.docs[index])
+
     def restore_session(self):
         h = self.history_store
         if not self.settings["restore_tabs"] or not h.tabs:
@@ -9169,6 +9222,13 @@ class ReadingWindow:
                 self.select(d)
                 break
         return bool(self.docs)
+
+    def find_again(self, d):
+        """The page of d was made anew, perhaps for another document: the matches in it and their number are gone."""
+        if self.editing():
+            self.on_doc_edited(d)
+        elif d is self.doc:
+            self.refresh_find_context()
 
     def refresh_outline(self):
         self.section = -1
@@ -10115,7 +10175,7 @@ def run(argv, server=None):
         def set_setting(self, key, value):
             """Change one preference, save it and apply it to every open tab."""
             if self.settings.get(key) == value:
-                return
+                return self.keep_setting(key)
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
             save_settings(self.settings, keys=[key])
@@ -10184,6 +10244,9 @@ def run(argv, server=None):
                     c.append(o, labels[o])
                 c.set_active_id(current)
                 c.connect("changed", lambda c: on_change(c.get_active_id()))
+                menu = c.get_popup_accessible().get_widget()
+                if isinstance(menu, Gtk.Menu):   # says so too if the same one is chosen again (see keep_setting)
+                    menu.connect("menu-activate", lambda *a: on_change(c.get_active_id()))
                 return c
 
             def check(label, key, tip=""):
@@ -10554,10 +10617,13 @@ def run(argv, server=None):
 
         def refresh_tab(self, d):
             name = d.title() + (" (GitHub)" if d.repo else "")
-            mark = "⚠ " if d.disk_newer else "● " if d.dirty else ""
+            mark, note = d.tab_mark(), d.disk_note()
             if d.tab_label is not None:
                 d.tab_label.set_text(mark + name)
-                d.tab_box.set_tooltip_text((d.path or name) + format_suffix(d.fmt) + d.disk_note())
+                d.tab_box.set_tooltip_text((d.path or name) + format_suffix(d.fmt) + (note and "\n" + note))
+                i = self.notebook.page_num(d.paned)
+                if i >= 0:   # a name once given stays, so always give one
+                    self.notebook.get_accessible().ref_accessible_child(i).set_name(name + ", " + note if note else mark + name)
             if d is self.doc:
                 self.set_title(f"{mark}{name} - mdview")
 
@@ -10801,6 +10867,7 @@ def run(argv, server=None):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            d.look()
             self.tab_folder(d)
             self.refresh_outline()
             self.touch(d)
@@ -11001,7 +11068,7 @@ def run(argv, server=None):
                     where = "~" + where[len(home):]
                 lbl = Gtk.Label()
                 lbl.set_xalign(0)
-                lbl.set_markup("%s%s   <small>%s</small>" % ("● " if d.dirty else "",
+                lbl.set_markup("%s%s   <small>%s</small>" % (d.tab_mark(),
                                                             htmlmod.escape(name, quote=False),
                                                             htmlmod.escape(where, quote=False)))
                 if i == self.sw_i:
@@ -11628,14 +11695,10 @@ def run(argv, server=None):
             """Start mdview again from `src` with the open files, replacing this process."""
             if not self.confirm_all():
                 return
-            docs = [self.doc_for(self.notebook.get_nth_page(i)) for i in range(self.notebook.get_n_pages())]
-            docs = [d for d in docs if d is not None and d.path]
-            self.save_session()   # this process ends here: reading places, comments that couldn't be stored before
-            os.environ["MDVIEW_ACTIVE"] = str(docs.index(self.doc)) if self.doc in docs else "0"
-            os.environ["MDVIEW_RESTARTED"] = "1"
+            paths = self.restart_files()
             try:
                 py = sys.executable or "python3"
-                os.execv(py, [py, src] + [d.path for d in docs])
+                os.execv(py, [py, src] + paths)
             except OSError as e:
                 self.message(f"Could not restart: {e}")
 
@@ -11724,12 +11787,7 @@ def run(argv, server=None):
         return
     if os.environ.pop("MDVIEW_START_EDIT", "") == "1":
         w.set_editing(True)
-    try:   # after an in-app update: go back to the tab that was open
-        idx = int(os.environ.pop("MDVIEW_ACTIVE", ""))
-        if 0 <= idx < len(w.docs):
-            w.notebook.set_current_page(idx)
-    except ValueError:
-        pass
+    w.select_restarted()
     Gtk.main()
 
 
@@ -12939,11 +12997,12 @@ def run_qt(argv, single=False):
         # ---------- tabs ----------
         def refresh_tab(self, d):
             name = d.title() + (" (GitHub)" if d.repo else "")
-            mark = "⚠ " if d.disk_newer else "● " if d.dirty else ""
+            mark, note = d.tab_mark(), d.disk_note()
             i = self.tabs.indexOf(d.splitter)
             if i >= 0:
                 self.tabs.setTabText(i, (mark + name).replace("&", "&&"))
-                self.tabs.setTabToolTip(i, (d.path or name) + format_suffix(d.fmt) + d.disk_note())
+                self.tabs.setTabToolTip(i, (d.path or name) + format_suffix(d.fmt) + (note and "\n" + note))
+                self.tabs.tabBar().setAccessibleTabName(i, note and name + ", " + note)
             if d is self.doc:
                 self.setWindowTitle(f"{mark}{name} - mdview")
 
@@ -13140,6 +13199,7 @@ def run_qt(argv, single=False):
             if self.doc is not None:
                 self.clear_matches(self.doc)
             self.doc = d
+            d.look()
             self.tab_folder(d)
             self.refresh_outline()
             self.touch(d)
@@ -13350,7 +13410,7 @@ def run_qt(argv, single=False):
         def set_setting(self, key, value):
             """Change one preference, save it and apply it to every open tab."""
             if self.settings.get(key) == value:
-                return
+                return self.keep_setting(key)
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
             save_settings(self.settings, keys=[key])
@@ -13398,6 +13458,7 @@ def run_qt(argv, single=False):
                     c.addItem(labels[o], o)
                 c.setCurrentIndex(options.index(current))
                 c.currentIndexChanged.connect(lambda i: on_change(c.itemData(i)))
+                c.activated.connect(lambda i: on_change(c.itemData(i)))   # the same one again, too (see keep_setting)
                 return c
 
             def check(label, key, tip=""):
@@ -13682,7 +13743,7 @@ def run_qt(argv, single=False):
                     where = "~" + where[len(home):]
                 style = "background:#0969da;" if i == self.sw_i else ""
                 rows.append("<tr><td style='padding:4px 14px;%s'>%s%s &nbsp; <small>%s</small></td></tr>"
-                            % (style, "● " if d.dirty else "", htmlmod.escape(d.title()), htmlmod.escape(where)))
+                            % (style, d.tab_mark(), htmlmod.escape(d.title()), htmlmod.escape(where)))
             self.switcher.setText("<table cellspacing='2'>%s</table>" % "".join(rows))
             self.switcher.adjustSize()
             par = self.switcher.parentWidget()
@@ -14297,10 +14358,7 @@ def run_qt(argv, single=False):
             """Linux: start mdview again from `src` with the open files, replacing this process."""
             if not self.confirm_all():
                 return
-            docs = [self.doc_for(self.tabs.widget(i)) for i in range(self.tabs.count())]
-            paths = [d.path for d in docs if d is not None and d.path]
-            self.save_session()   # this process ends here: reading places, comments that couldn't be stored before
-            os.environ["MDVIEW_RESTARTED"] = "1"
+            paths = self.restart_files()
             try:
                 py = sys.executable or "python3"
                 os.execv(py, [py, src, "--qt"] + paths)
@@ -14527,6 +14585,7 @@ def run_qt(argv, single=False):
         w.new_blank()
     if os.environ.pop("MDVIEW_START_EDIT", "") == "1" and w.docs:
         w.set_editing(True)
+    w.select_restarted()
     w.refresh_palette()
     if smoke:
         smoke_test(w)

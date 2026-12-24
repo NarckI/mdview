@@ -99,6 +99,22 @@ def new_reading_test(w):
     same_file_link_checks(w, D, check, until, js, insert_top)
     wiki_checks(w, D, check, until, js)
     folder_watch_checks(w, D, check, lambda node: node.setExpanded(False))
+    from tabs_checks import find_after_link_checks, restart_checks, same_setting_checks
+
+    def pick_again(value):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QComboBox
+        combo = next(c for c in w.prefs.findChildren(QComboBox) if c.currentData() == value)
+        combo.showPopup()
+        until(lambda: combo.view().isVisible())
+        QTest.keyClick(combo.view(), Qt.Key.Key_Return)
+        pump(0.2)
+        w.prefs.close()
+        until(lambda: w.prefs is None)
+    same_setting_checks(w, M, check, pick_again)
+    restart_checks(w, M, D, check, M.run_qt)
+    find_after_link_checks(w, D, check, until, js, w.find_entry.setText)
 
 
 def page_race_test(w):
@@ -801,6 +817,11 @@ single_window_checks(w, M, SRC, "qt", D, check, until)
 from disk_change_checks import disk_change_checks
 disk_change_checks(w, D, check, lambda d: d.editor.insertPlainText("more"),
                    lambda d: w.tabs.tabText(w.tabs.indexOf(d.splitter)))
+from tabs_checks import news_checks
+news_checks(w, D, check, lambda d: d.editor.insertPlainText("more"),
+            lambda d: (w.tabs.tabText(w.tabs.indexOf(d.splitter)), w.tabs.tabToolTip(w.tabs.indexOf(d.splitter)),
+                       w.tabs.tabBar().accessibleTabName(w.tabs.indexOf(d.splitter))),
+            lambda: w.switcher.text().replace("</tr>", "\n"))
 
 # The path becomes writable again before the next poll. Never save the error page.
 bad = os.path.join(D, "unreadable.md")
