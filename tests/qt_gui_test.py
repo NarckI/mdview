@@ -906,6 +906,34 @@ def folder_test(w):
     w.close_doc(doc)
 
 
+def search_test(w):
+    from types import SimpleNamespace
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
+    from search_checks import search_checks, search_key_checks
+    found = w.search_list
+
+    def look():
+        w.folder_check = 0
+        w.poll()
+
+    def press(widget, k):
+        combination = QKeySequence(k)[0]
+        QTest.keyClick(widget, combination.key(), combination.keyboardModifiers())
+        pump(0.05)
+
+    ui = SimpleNamespace(rows=lambda: [found.item(n).text() for n in range(found.count())], look=look,
+                         selected=lambda d: d.editor.textCursor().selectedText(),
+                         activate=lambda n: found.itemActivated.emit(found.item(n)),
+                         insert=lambda d, text: QTextCursor(d.editor.document()).insertText(text),
+                         enabled=lambda x: x.isEnabled(), refresh=lambda: w.folder_refresh.click(),
+                         clean=lambda d: d.editor.document().setModified(False))
+    search_checks(w, M, D, check, until, js, ui)
+    w.activateWindow()
+    pump(0.1)
+    search_key_checks(w, D, check, until, press, lambda x: x.hasFocus(), lambda x: x.accessibleName())
+
+
 def reading_test(w):
     path = os.path.join(D, "reading.md")
     with open(path, "w") as f:
@@ -969,6 +997,7 @@ cancel = patch.object(QPrintDialog, "exec", return_value=0)
 print_checks(w, D, check, until, js, cancel)
 reading_test(w)
 folder_test(w)
+search_test(w)
 if not PART:
     new_reading_test(w)
     comments_test(w)

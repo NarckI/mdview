@@ -31,6 +31,13 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   `.md`, `.markdown` and `.txt` files and their folders, skipping dotfiles, hidden dot folders,
   symbolic links and `node_modules`. Each expansion checks at most 5,000 entries including searches
   inside subfolders. A note appears when the list may be incomplete.
+- Choose **☰ → Search in Folder…** (`Ctrl+Shift+G`), or **Text** above the sidebar, to search the text of all these files
+  (desktop). Results appear while you type, grouped by file. Click a line or press Enter to open the file there, with the
+  matches marked. The down arrow goes from the box to the results. `Esc` clears the text, and then goes back to **Names**.
+  Upper and lower case are the same. Tabs with unsaved edits are searched as you see them. Files over 10 MB and files that
+  aren't text are skipped. A search lists up to 100 lines per file and 10,000 in all, and says so when it stops early.
+  It searches the Markdown source, so a match in a link address, for example, can't be marked in the preview.
+  It doesn't work for GitHub repositories, whose files would all have to be downloaded.
 - **Print…** and **Export PDF…** use the live desktop preview, including rendered math and Mermaid diagrams.
   Both use light colours on paper, even in dark mode.
 - Choose **Export Word (.docx)…** from the desktop ☰ menu to save an editable Word copy, including
@@ -363,6 +370,7 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo / redo (while the editor has focus, or in the preview for ticked boxes) |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `F3` / `Shift+F3` | Next / previous match |
+| `Ctrl+Shift+G` (`Cmd+Option+G` on macOS) | Search in the text of all files in the open folder |
 | `F10` | Open the ☰ menu (arrow keys to navigate, Esc to close) |
 | `Ctrl+Shift+D` | Toggle bookmark |
 | `F8` / `Shift+F8` | Next / previous change since you last read the file |
