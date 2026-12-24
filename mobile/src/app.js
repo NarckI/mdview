@@ -6,7 +6,7 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, replacer, parseRelease, newer } from "./render.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 
@@ -26,6 +26,14 @@ const el = {
   fmt: $("#fmt"), drawer: $("#drawer"), scrim: $("#scrim"), recent: $("#recent"), wrecent: $("#w-recent"),
   dialog: $("#dialog"), toast: $("#toast"),
 };
+// A heading like "Outline" or "Images" gives an id the page itself uses (its styles and code would take the heading
+// for a part of the app) or that DOMPurify drops because it hides a property. Those ids get a prefix.
+const DOC_ID = "doc:", APP_IDS = new Set(["katex-css", ...Array.from(document.querySelectorAll("[id]"), e => e.id)]);
+const form = document.createElement("form");
+DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
+  const v = data.attrValue;
+  if ((data.attrName === "id" || data.attrName === "name") && (APP_IDS.has(v) || v in document || v in form)) data.attrValue = DOC_ID + v;
+});
 
 // ---------- settings ----------
 const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, showFront: true, openInEdit: false, checkUpdates: true };
@@ -337,8 +345,10 @@ async function locateDoc(picked) {
 
 function jumpTo(fragment) {
   restoring = null;
-  const target = document.getElementById(fragment);
-  if (target && el.article.contains(target)) alignPreview(target);
+  const names = [fragment, DOC_ID + fragment];
+  const target = fragment && [...el.article.querySelectorAll("[id], a[name]")]
+    .find(e => names.includes(e.id) || names.includes(e.getAttribute("name")));
+  if (target) alignPreview(target);
 }
 
 async function openPath(folder, href, fragment) {
@@ -449,7 +459,8 @@ function render(force) {
     b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
     box.appendChild(b);
   }
-  if (findState.open && findState.q) runFind(true);
+  // In the editor a search selects its match, and the next key typed would replace it.
+  if (findState.open && findState.q && doc.mode === "view") runFind(true);
 }
 // Math: render.js leaves the TeX in .math-inline / .math-display / .math-block elements (after DOMPurify);
 // KaTeX draws them here. Its stylesheet and fonts (www/katex, copied by build.mjs) load with the first formula.
@@ -614,6 +625,8 @@ function snapshotHtml() {
     img.removeAttribute("data-rel-src");
   }
   for (const node of copy.querySelectorAll("button.btn-copy, .mermaid-msg, script")) node.remove();
+  for (const attr of ["id", "name"]) for (const node of copy.querySelectorAll(`[${attr}^="${DOC_ID}"]`))
+    node.setAttribute(attr, node.getAttribute(attr).slice(DOC_ID.length));
   for (const mark of copy.querySelectorAll("mark.mdfind")) mark.replaceWith(...mark.childNodes);
   for (const block of copy.querySelectorAll(".mermaid-block")) {
     if (!block.querySelector("svg")) block.classList.remove("mermaid-done");
@@ -632,19 +645,21 @@ async function shareDoc() {
   const choice = await ask("Share…", doc.name, ["Markdown (.md)", "HTML (.html)", "Plain text", "Cancel"]);
   if (choice < 0 || choice > 2) return;
   try {
+    const html = choice === 1 ? await onPaper(snapshotHtml) : null;
+    if (choice === 1 && !html) return toast("Document changed. Try sharing again.");
     await MdFile.share({
       name: shareName(doc.name, [".md", ".html", ".txt"][choice]),
       mime: ["text/markdown", "text/html", "text/plain"][choice],
-      text: choice === 1 ? snapshotHtml() : text(),
+      text: html ?? text(),
       asFile: choice !== 2,
     });
   } catch (e) { if (e.name !== "AbortError") toast(msg(e)); }
 }
 
-async function printDoc() {
-  closeDrawer();
+// Draws the document in the light theme, with its images and diagrams, for work. Null: it changed meanwhile.
+async function onPaper(work) {
   const root = document.documentElement;
-  if (!doc.open || root.classList.contains("printing")) return;
+  if (root.classList.contains("printing")) return null;
   const theme = root.getAttribute("data-theme");
   root.classList.add("printing");
   try {
@@ -656,15 +671,21 @@ async function printDoc() {
     const article = el.article.firstChild;
     const cancelled = () => !doc.open || el.article.firstChild !== article;
     await waitForLayout(cancelled, true);
-    if (cancelled()) return toast("Document changed. Try printing again.");
-    await MdFile.print({ name: doc.name });
-  } catch (e) {
-    toast(msg(e));
+    return cancelled() ? null : await work();
   } finally {
     root.classList.remove("printing");
     if (theme === null) root.removeAttribute("data-theme");
     else if (root.dataset.theme !== theme) root.dataset.theme = theme;
   }
+}
+
+async function printDoc() {
+  closeDrawer();
+  if (!doc.open || document.documentElement.classList.contains("printing")) return;
+  try {
+    if (!await onPaper(async () => { await MdFile.print({ name: doc.name }); return true; }))
+      toast("Document changed. Try printing again.");
+  } catch (e) { toast(msg(e)); }
 }
 
 for (const pane of [el.preview, el.editor]) {
@@ -794,6 +815,10 @@ function setMode(mode, { keepPlace = true } = {}) {
   el.mode.setAttribute("aria-label", mode === "edit" ? "Preview" : "Edit");
   el.fmt.hidden = mode !== "edit";
   if (mode === "view" || split) render();
+  if (from !== mode && findState.open) {   // the matches belong to the other pane
+    if (mode === "view") el.frow.hidden = true; else clearMarks();
+    refreshMatches(true);
+  }
   if (line !== null) {
     requestAnimationFrame(() => {
       if (mode === "view") scrollPreviewToLine(line);
@@ -1068,6 +1093,7 @@ async function reloadDoc(disk) {
   el.preview.scrollTop = top;
   restoring = null;
 }
+const openUrl = url => MdFile.openUrl({ url }).catch(e => toast(msg(e)));
 function msg(e) { return (e && (e.message || e.errorMessage)) || String(e); }
 
 // ---------- find and replace ----------
@@ -1148,7 +1174,7 @@ function runFind(fromStart) {
     findState.matches = r.matches;
     res = { n: r.matches.length, more: r.more, error: r.error };
   }
-  if (res.error) { el.fcount.textContent = res.error; el.fcount.classList.add("err"); return; }
+  if (res.error) { findState.cur = -1; el.fcount.textContent = res.error; el.fcount.classList.add("err"); return; }
   el.fcount.classList.remove("err");
   if (!res.n) { findState.cur = -1; el.fcount.textContent = findState.q ? "No results" : ""; return; }
   let c = 0;
@@ -1164,11 +1190,12 @@ function runFind(fromStart) {
   goFind(c, res.more);
 }
 // The text changed: the old match positions no longer fit.
-function refreshMatches() {
-  if (!findState.open || !findState.q || doc.mode === "view") return;
-  const r = findAll(text(), findState.q, findState);
-  findState.matches = r.matches; findState.cur = -1;
-  el.fcount.textContent = r.matches.length ? `${r.matches.length} found` : "No results";
+function refreshMatches(preview = false) {
+  if (!findState.open || !findState.q || (doc.mode === "view" && !preview)) return;
+  const n = doc.mode === "view" ? findInPreview().n
+    : (findState.matches = findAll(text(), findState.q, findState).matches).length;
+  findState.cur = -1;
+  el.fcount.textContent = n ? `${n} found` : "No results";
 }
 function goFind(i, more) {
   const n = doc.mode === "view" ? findState.marks.length : findState.matches.length;
@@ -1191,7 +1218,7 @@ function goFind(i, more) {
 function replaceOne() {
   if (doc.mode !== "edit" || findState.cur < 0) return;
   const [a, b] = findState.matches[findState.cur];
-  const rep = expandReplacement(text().slice(a, b));
+  const rep = replacement(text())(a, b);
   el.editor.focus();
   el.editor.setSelectionRange(a, b);
   insertText(rep);
@@ -1200,30 +1227,35 @@ function replaceOne() {
 }
 function replaceAll() {
   if (doc.mode !== "edit" || !findState.matches.length) return;
-  const t = text();
-  let out = "", last = 0;
-  for (const [a, b] of findState.matches) { out += t.slice(last, a) + expandReplacement(t.slice(a, b)); last = b; }
-  out += t.slice(last);
-  const n = findState.matches.length, top = el.editor.scrollTop, caret = el.editor.selectionStart;
+  const { regex, caseSensitive } = findState;
+  const t = text(), { matches } = findAll(t, findState.q, { regex, caseSensitive, limit: Infinity });   // not only those listed
+  const first = matches[0][0], end = matches[matches.length - 1][1], replace = replacement(t);
+  let out = "", last = first;
+  for (const [a, b] of matches) { out += t.slice(last, a) + replace(a, b); last = b; }
+  const top = el.editor.scrollTop, length = t.length - (end - first) + out.length;
+  const caret = Math.min(el.editor.selectionStart, length);
   el.editor.focus();
-  el.editor.select();
+  el.editor.setSelectionRange(first, end);
   insertText(out);   // one undo step
-  el.editor.setSelectionRange(Math.min(caret, out.length), Math.min(caret, out.length));
+  el.editor.setSelectionRange(caret, caret);
   el.editor.scrollTop = top;
   runFind(false);
-  toast(`Replaced ${n}`);
+  toast(`Replaced ${matches.length}`);
 }
-function expandReplacement(matched) {
-  const rep = el.fr.value;
-  if (!findState.regex) return rep;
-  const r = findAll(matched, findState.q, { regex: true, caseSensitive: findState.caseSensitive });
-  return r.re ? matched.replace(new RegExp(r.re.source, r.re.flags.replace("g", "")), rep) : rep;
+function replacement(t) {
+  const rep = el.fr.value, { regex, caseSensitive } = findState;
+  if (!regex) return () => rep;
+  const expand = replacer(t, findAll(t, findState.q, { regex, caseSensitive, limit: 1 }).re, rep);
+  return (a, b) => expand(a) ?? t.slice(a, b);
 }
 
 // ---------- editor helpers ----------
 function insertText(s) {
-  // execCommand keeps the textarea's own undo history; fall back to setRangeText.
-  if (!document.execCommand("insertText", false, s)) {
+  // execCommand keeps the textarea's own undo history; fall back to setRangeText. Its time grows with the square of
+  // the number of lines (2,000 lines: seconds, 6,000: minutes), so a long text goes in without undo.
+  let lines = 0;
+  for (let i = s.indexOf("\n"); i >= 0 && lines <= 500; i = s.indexOf("\n", i + 1)) lines++;
+  if (lines > 500 || !document.execCommand("insertText", false, s)) {
     el.editor.setRangeText(s, el.editor.selectionStart, el.editor.selectionEnd, "end");
     el.editor.dispatchEvent(new Event("input"));
   }
@@ -1314,8 +1346,8 @@ async function showUpdate() {
   const notes = latest.notes ? latest.notes.slice(0, 1500) : "";
   const c = await ask(`mdview ${latest.version} is available`, `You have ${VERSION}.` + (notes ? "\n\n" + notes : ""),
     latest.download ? ["Later", "Release page", "Download"] : ["Later", "Release page"], { pre: true });
-  if (c === 2) MdFile.openUrl({ url: latest.download });
-  else if (c === 1) MdFile.openUrl({ url: latest.page });
+  if (c === 2) openUrl(latest.download);
+  else if (c === 1) openUrl(latest.page);
 }
 function maybeCheck() {
   if (!settings.checkUpdates) return;
@@ -1373,8 +1405,8 @@ function toast(s) {
 function about() {
   ask("mdview " + VERSION, "Markdown viewer and editor.\nAlso on Linux, Windows and macOS.\n\nMIT license. " + REPO,
     ["Close", "Report an issue", "Website"], { pre: true }).then((c) => {
-    if (c === 2) MdFile.openUrl({ url: REPO });
-    else if (c === 1) MdFile.openUrl({ url: REPO + "/issues" });
+    if (c === 2) openUrl(REPO);
+    else if (c === 1) openUrl(REPO + "/issues");
   });
 }
 
@@ -1437,7 +1469,7 @@ function wire() {
   $("#d-saveas").onclick = () => { closeDrawer(); once(saveAs); };
   $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
   $("#d-replace").onclick = () => { closeDrawer(); if (doc.open) { if (doc.mode !== "edit") setMode("edit"); openFind(true); } };
-  $("#d-privacy").onclick = () => { closeDrawer(); MdFile.openUrl({ url: REPO + "/blob/main/PRIVACY.md" }); };
+  $("#d-privacy").onclick = () => { closeDrawer(); openUrl(REPO + "/blob/main/PRIVACY.md"); };
   $("#d-about").onclick = () => { closeDrawer(); about(); };
   for (const b of document.querySelectorAll("[data-theme-set]")) b.onclick = () => { setSetting("theme", b.dataset.themeSet); syncSettingsUi(); };
   $("#s-size-dn").onclick = () => { setSetting("textSize", Math.max(60, settings.textSize - 10)); syncSettingsUi(); };
@@ -1474,7 +1506,7 @@ function wire() {
   el.fq.addEventListener("input", () => runFind(true));
   el.fq.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); goFind(findState.cur + (e.shiftKey ? -1 : 1)); } });
   $("#f-next").onclick = () => goFind(findState.cur + 1);
-  $("#f-prev").onclick = () => goFind(findState.cur - 1);
+  $("#f-prev").onclick = () => goFind(Math.max(findState.cur, 0) - 1);
   $("#f-close").onclick = closeFind;
   $("#f-case").onclick = (e) => { findState.caseSensitive = !findState.caseSensitive; e.currentTarget.classList.toggle("on", findState.caseSensitive); runFind(true); };
   $("#f-regex").onclick = (e) => { findState.regex = !findState.regex; e.currentTarget.classList.toggle("on", findState.regex); runFind(true); };
@@ -1491,13 +1523,13 @@ function wire() {
       }, () => toast("Could not copy"));
       return;
     }
-    const a = e.target.closest("a"); if (!a) return;
+    const a = e.target.closest("a, area"); if (!a) return;
     const h = (a.getAttribute("href") || "").trim();
     e.preventDefault();
     if (h.startsWith("#")) {
       try { jumpTo(decodeURIComponent(h.slice(1))); } catch { toast("Invalid link"); }
     } else if (/^(https?|mailto|tel):/i.test(h)) {
-      MdFile.openUrl({ url: h });
+      openUrl(h);
     } else if (h && !/^(?:[a-z][a-z0-9+.-]*:|[/?])/i.test(h)) {
       followLink(h);
     }

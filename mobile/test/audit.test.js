@@ -1,7 +1,7 @@
 // Found in the audit of 2026-12-24: odd documents and searches that crashed or froze the app.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renderBody, findAll } from "../src/render.js";
+import { renderBody, findAll, replacer } from "../src/render.js";
 import { newlineOf, withNewline } from "../src/diskcheck.js";
 
 test("footnote labels named like object properties render", () => {
@@ -28,4 +28,13 @@ test("the line ending most lines have is kept", () => {
   assert.equal(newlineOf("a\rb"), "\r");
   assert.equal(newlineOf(undefined), "\n");
   assert.equal(withNewline("a\nb\n", "\r\n"), "a\r\nb\r\n");
+});
+
+test("a regex replacement sees the text around the match", () => {
+  const one = (text, q, rep, at) => replacer(text, findAll(text, q, { regex: true }).re, rep)(at);
+  assert.equal(one("foobar", "foo(?=bar)", "[$&]", 0), "[foo]");
+  assert.equal(one("a foo", "(?<=a )(f)(o+)", "$2$1$$ $3 $10", 2), "oof$ $3 f0");
+  assert.equal(one("k=v", "(?<key>\\w)=(?<val>\\w)", "$<val>:$<key>", 0), "v:k");
+  for (const [text, q, rep] of [["ab ab", "(a)(b)?", "$2-$1-$0-$01"], ["x1y", "\\d", "$`|$'"], ["aa", "a", "$<n>$"]])
+    assert.equal(one(text, q, rep, text.search(q)) + "", text.replace(new RegExp(q, "u"), rep).slice(text.search(q)).slice(0, one(text, q, rep, text.search(q)).length));
 });

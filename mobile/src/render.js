@@ -312,6 +312,23 @@ export function findAll(text, query, { regex = false, caseSensitive = false, lim
   return { matches, re };
 }
 
+// What a regex replacement gives for the match at a position: like String.replace, but the pattern still sees the
+// text around the match (lookahead, lookbehind, \b, ^).
+export function replacer(text, re, replacement) {
+  const at = new RegExp(re.source, re.flags.replace("g", "y"));
+  return (start) => {
+    at.lastIndex = start;
+    const m = at.exec(text);
+    if (!m) return null;
+    return replacement.replace(/\$(?:([$&`'])|<([^>]*)>|(\d\d?))/g, (all, sign, name, digits) => {
+      if (sign) return sign === "$" ? "$" : sign === "&" ? m[0] : sign === "`" ? text.slice(0, start) : text.slice(start + m[0].length);
+      if (name !== undefined) return m.groups ? m.groups[name] ?? "" : all;
+      for (const n of [digits, digits[0]]) if (+n > 0 && +n < m.length) return (m[+n] ?? "") + digits.slice(n.length);
+      return all;
+    });
+  };
+}
+
 export function recentPositions(records, place) {
   return [place, ...records.filter(p => p.uri !== place.uri)].slice(0, 200);
 }
