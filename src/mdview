@@ -10,6 +10,7 @@ import functools
 import hashlib
 import html as htmlmod
 import io
+import itertools
 import json
 import os
 import platform
@@ -1625,22 +1626,23 @@ def add_heading_ids(body):
 
     def repl(m):
         level, inner = m.group(1), m.group(2)
-        slug = gh_slug(inner)
-        n = seen.get(slug, 0)
-        seen[slug] = n + 1
-        if n:
-            slug = f"{slug}-{n}"
+        base = slug = gh_slug(inner)
+        while slug in seen:   # also when a heading really is called "foo-1"
+            seen[base] += 1
+            slug = f"{base}-{seen[base]}"
+        seen[slug] = 0
         return f'<h{level} id="{slug}">{inner}</h{level}>'
 
     return re.sub(r"<h([1-6])>(.*?)</h\1>", repl, body, flags=re.S)
 
 
-def wikilinks_to_anchors(text):
-    """Turn Obsidian [[#Heading|label]] links into normal [label](#slug) links."""
-    def repl(m):
-        target, label = m.group(1), m.group(2) or m.group(1)
-        return f"[{label}](#{gh_slug(target)})"
-    return re.sub(r"\[\[#([^\]|]+)(?:\|([^\]]*))?\]\]", repl, text)
+ANCHOR_PIPE = "\x1aP\x1a"
+
+
+def protect_anchor_pipes(text):
+    """The "|" of Obsidian [[#Heading|label]] links as ANCHOR_PIPE, or a table would cut the link in two there.
+    render_body puts the ones that weren't links (in code) back."""
+    return re.sub(r"\[\[#[^\[\]]*\]\]", lambda m: re.sub(r"(?<!\\)\|", ANCHOR_PIPE, m.group()), text)
 
 
 # [[Note]], [[folder/Note#Heading]], [[Note|label]] (in a table: [[Note\|label]]). Not ![[embeds]], [[1]](url),
@@ -1815,19 +1817,35 @@ def gfm_extension():
             title.text = ALERT_ICONS[kind] + " " + kind.title()
             quote.insert(0, title)
 
-    class WikiLink(InlineProcessor):
+    class LinkTarget(InlineProcessor):
         ANCESTOR_EXCLUDES = ("a",)
 
+        def written(self, target):
+            """Without the placeholders that code spans and math have become by now."""
+            return math_source(self.unescape(target), self.md.math_sources)
+
+    class WikiLink(LinkTarget):
         def handleMatch(self, m, data):
-            href, label = wiki_href(m.group(1), m.group(2))
+            href, label = wiki_href(self.written(m.group(1)))[0], wiki_href(m.group(1), m.group(2))[1]
             if not href or m.group(1).lower() in self.md.references or inside_markup(data, m.start(0), m.end(0)):
                 return None, None, None
             a = ET_.Element("a", {"href": href})
             a.text = AtomicString(label)
             return a, m.start(0), m.end(0)
 
+    class AnchorLink(LinkTarget):
+        def handleMatch(self, m, data):
+            target, _, label = m.group(1).replace(ANCHOR_PIPE, "|").partition("|")
+            target = target.rstrip("\\")
+            if not target or inside_markup(data, m.start(0), m.end(0)):
+                return None, None, None
+            a = ET_.Element("a", {"href": "#" + gh_slug(self.written(target))})
+            a.text = label or target
+            return a, m.start(0), m.end(0)
+
     class GFM(Extension):
         def extendMarkdown(self, md):
+            md.inlinePatterns.register(AnchorLink(r"(?<![!\\])\[\[#([^\[\]]+)\]\]", md), "wiki_anchor", 186)
             # after code spans (190), so `[[x]]` stays code; before escapes (180), which would take the "\|" of a table
             md.inlinePatterns.register(WikiLink(WIKI_RE, md), "wiki", 185)
             md.parser.blockprocessors.register(AlertQuote(md.parser), "quote", 20)
@@ -1839,7 +1857,7 @@ def gfm_extension():
     return _gfm_ext
 
 
-TASK_RE = re.compile(r"<li>(<p>)?\[([ xX])\][ \t]")
+TASK_RE = re.compile(r"<li>(\n?<p>)?\[([ xX])\][ \t]")
 
 
 def task_boxes(body):
@@ -1860,6 +1878,8 @@ def _math_spans(s, items):
     no space just inside the dollars, no digit or letter right after and must close on the same line,
     so "$5 and $10" stays text."""
     out, i, n = [], 0, len(s)
+    line_end = part_end = -1        # of the line and the paragraph i is in
+    dead = ticks_dead = 0           # no "$" before this place can open $...$; no more ticks than this can open $`...`$
 
     def token(kind, tex, src):
         items.append((kind, tex, src))
@@ -1867,8 +1887,11 @@ def _math_spans(s, items):
 
     while i < n:
         c = s[i]
+        if i > part_end:
+            part_end, ticks_dead = s.find("\n\n", i), 0
+            part_end = n if part_end < 0 else part_end
         if c == "\\" and s.startswith("$", i + 1):
-            out.append("&#36;")
+            out.append(token("dollar", "$", "\\$"))   # code shows the backslash too
             i += 2
             continue
         if c == "\\":
@@ -1886,7 +1909,7 @@ def _math_spans(s, items):
             while j < n and s[j] == "`":
                 j += 1
             ticks = s[i:j]
-            close = re.compile(r"(?<!`)%s(?!`)" % ticks).search(s, j)
+            close = re.compile(r"(?<!`)%s(?!`)" % ticks).search(s, j, part_end)
             if close is None:
                 out.append(ticks)
                 i = j
@@ -1908,28 +1931,33 @@ def _math_spans(s, items):
             i += 2
             continue
         if s.startswith("$`", i):   # $`a^2`$
-            m = re.compile(r"\$(`+)(.+?)(?<!`)\1\$", re.S).match(s, i)
-            if m and "\n\n" not in m.group(2):
+            ticks = re.compile("`+").match(s, i + 1).end() - i - 1
+            m = re.compile(r"\$(`+)(.+?)(?<!`)\1\$", re.S).match(s, i, part_end) if ticks > ticks_dead else None
+            if m:
                 out.append(token("inline", m.group(2).strip(), m.group()))
                 i = m.end()
                 continue
+            ticks_dead = max(ticks, ticks_dead)
         prev = s[i - 1] if i else " "
-        if prev.isalnum() or i + 1 >= n or s[i + 1].isspace():
+        if prev.isalnum() or i + 1 >= n or s[i + 1].isspace() or i < dead:
             out.append(c)
             i += 1
             continue
+        if i > line_end:
+            line_end = s.find("\n", i)
+            line_end = n if line_end < 0 else line_end
         j = i + 1
         while True:
-            j = s.find("$", j)
-            if j < 0 or "\n" in s[i:j]:   # $...$ stays on one line: a stray $ can't pair with one lines later
-                j = -1
+            j = s.find("$", j, line_end)   # $...$ stays on one line: a stray $ can't pair with one lines later
+            if j < 0:
+                dead = line_end
                 break
             if s[j - 1] == "\\":
                 j += 1
                 continue
             if s[j - 1].isspace() or (j + 1 < n and (s[j + 1].isalnum() or s[j + 1] == "$")):
                 if j + 1 < n and s[j + 1].isdigit():   # "$5 and $10": the second $ opens nothing either
-                    j = -1
+                    dead, j = j, -1
                     break
                 j += 1
                 continue
@@ -1945,8 +1973,8 @@ def _math_spans(s, items):
 
 def math_extract(text):
     """(text with math replaced by MATH_TOKENs, [(kind, tex, source)]). kind: inline, display,
-    block (a ```math fence) or mermaid (a ```mermaid fence: a diagram, not math, but it goes the
-    same way). Math must be taken out before Markdown runs, or its _ and * would become emphasis;
+    block (a ```math fence), mermaid (a ```mermaid fence: a diagram, not math, but it goes the
+    same way) or dollar (\\$, a plain dollar sign). Math must be taken out before Markdown runs, or its _ and * would become emphasis;
     math_restore puts it back as elements the page renders with KaTeX / mermaid."""
     if "$" not in text and "math" not in text and "mermaid" not in text:
         return text, []
@@ -1981,19 +2009,31 @@ def math_extract(text):
     return "\n".join(out), items
 
 
+def math_source(text, sources):
+    """Text with its MATH_TOKENs as they were written. A token that isn't ours stays: a file can hold any character."""
+    return MATH_TOKEN_RE.sub(lambda m: sources[int(m.group(1))] if int(m.group(1)) < len(sources) else m.group(), text)
+
+
 def math_restore(body, items):
     """Put the math math_extract took out back into the HTML: as KaTeX placeholders (the source shown
     until the page renders them), or as the plain source where it ended up inside code or a link."""
     if not items:
         return body
 
+    in_code = [htmlmod.escape(source, False) for _, _, source in items]
+    in_tag = ["&#36;" if item[0] == "dollar" else source for item, source in zip(items, in_code)]
+
     def plain(m):
-        return MATH_TOKEN_RE.sub(lambda t: htmlmod.escape(items[int(t.group(1))][2], False), m.group())
+        return math_source(m.group(), in_code if m.group(1) else in_tag)
     body = re.sub(r"<(pre|code)\b.*?</\1>|<[^<>]*>", plain, body, flags=re.S)
 
     def elem(m):
         alone = m.group(1) is not None
+        if int(m.group(1) or m.group(2)) >= len(items):
+            return m.group()
         kind, tex, _ = items[int(m.group(1) or m.group(2))]
+        if kind == "dollar":
+            return "<p>&#36;</p>" if alone else "&#36;"
         tex = htmlmod.escape(tex, False)
         if kind == "mermaid":   # the page draws it (mdMermaid); a fence that ended up mid-paragraph stays code
             return ('<div class="mermaid-block">%s</div>' if alone else "<code>%s</code>") % tex
@@ -2069,8 +2109,7 @@ def render_body(text, front=True, show_front=True, notes=None):
         rest = text.split("\n", fm[1])
         body = render_body(rest[fm[1]] if len(rest) > fm[1] else "", False, notes=notes)
         return (front_table(fm[0]) if show_front else "") + body
-    text = wikilinks_to_anchors(text)
-    text, maths = math_extract(text)
+    text, maths = math_extract(protect_anchor_pipes(text))
     exts = ["fenced_code", "tables", "sane_lists", "footnotes", gfm_extension()]
     try:
         import pygments  # noqa: F401
@@ -2083,6 +2122,7 @@ def render_body(text, front=True, show_front=True, notes=None):
         exts[exts.index("footnotes")] = extension
     md = markdown.Markdown(extensions=exts,
                            extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
+    md.math_sources = [source for _, _, source in maths]
     if notes:
         # Use the native inline processor for escaping, numbering and duplicate IDs.
         extension.footnotes.update(dict.fromkeys(notes.labels, ""))
@@ -2092,7 +2132,7 @@ def render_body(text, front=True, show_front=True, notes=None):
         if not notes.tail:
             md.treeprocessors.deregister("footnote")
     body = md.convert(text)
-    return task_boxes(add_heading_ids(math_restore(body, maths)))
+    return task_boxes(add_heading_ids(math_restore(body, maths).replace(ANCHOR_PIPE, "|")))
 
 
 def page_attrs(theme, width="normal"):
@@ -3122,6 +3162,7 @@ def render_chunk(chunk, refs, line, show_front=True, notes=None):
 
 NOTE_DEF = re.compile(r"^ {0,3}\[\^([^\]]+)\]:")
 NOTE_MARK = re.compile(r"\[\^([^\]\n]+)\]")
+NOTE_CODE_RE = re.compile(r"(?<!\\)((?:\\\\)*)(`+)(?!`).+?(?<!`)\2(?!`)", re.S)
 
 
 @functools.lru_cache(maxsize=64)
@@ -3132,6 +3173,17 @@ def scan_notes(chunk, first):
     fm = front_matter(chunk) if first else None
     lines = chunk.split("\n")
     defs, marks, fence = [], [], None
+    para = []   # the lines of one paragraph or list item: a code span can cross them
+
+    def flush():
+        part = "\n".join(para)
+        para.clear()
+        if "[^" in part:
+            if "`" in part:
+                part = NOTE_CODE_RE.sub("", part)
+            marks.extend(NOTE_MARK.findall(re.sub(r"\\[\\\[]", "", part)))
+
+    blank, in_list, in_code = True, False, False
     i = fm[1] if fm else 0
     while i < len(lines):
         line = lines[i]
@@ -3142,10 +3194,13 @@ def scan_notes(chunk, first):
             continue
         m = FENCE_RE.match(line)
         if m:
-            fence = m.group(1)
+            flush()
+            fence, blank, in_list, in_code = m.group(1), True, False, False
             continue
         m = NOTE_DEF.match(line)
         if m:
+            flush()
+            blank, in_list, in_code = True, False, False
             start = i - 1
             while i < len(lines):
                 if NOTE_DEF.match(lines[i]):
@@ -3160,9 +3215,19 @@ def scan_notes(chunk, first):
                 i += 1
             defs.append((m[1], "\n".join(lines[start:i])))
             lines[start:i] = [""] * (i - start)
-        elif "[^" in line and not line.expandtabs(4).startswith("    "):
-            line = re.sub(r"(`+).*?\1", "", line)
-            marks.extend(NOTE_MARK.findall(line.replace(r"\[", "")))
+        elif not line.strip():
+            flush()
+            blank = True
+        else:   # indented lines are code, unless they belong to a list or go on with a paragraph
+            indented, item = INDENT_RE.match(line), MARKER_RE.match(line)
+            in_code = bool(indented and (in_code or blank and not in_list))
+            if not in_code:
+                in_list = bool(item or in_list and (indented or not blank))
+                if item:
+                    flush()
+                para.append(line)
+            blank = False
+    flush()
     return "\n".join(lines) if defs else chunk, defs, marks
 
 
@@ -3208,11 +3273,12 @@ def chunk_renderer(chunks, refs, show_front):
 
 def split_chunks(text, size=None):
     """Cut a big document into ~size-character pieces at blank lines between top-level blocks
-    (never inside a fenced code block or a list/quote). "\n".join(pieces) == text."""
+    (never inside a fenced code block, raw HTML, a comment or a list/quote). "\n".join(pieces) == text."""
     size = size or CHUNK_CHARS
     lines = text.split("\n")
     fm = front_matter(text)
     chunks, cur, n, fence = [], [], 0, None
+    whole, depths, comments = 0, {}, True    # whole: no cut before this line
     for i, ln in enumerate(lines):
         if fm and i < fm[1]:
             cur.append(ln)
@@ -3224,9 +3290,16 @@ def split_chunks(text, size=None):
                 fence = m.group(1)
             elif ln.rstrip(" ") == fence:
                 fence = None
+        elif fence is None and i >= whole and ln.lstrip(" ").startswith("<") and not INDENT_RE.match(ln):
+            tag = HTML_BLOCK_RE.match(ln)
+            if tag and tag.group(1).lower() in BLOCK_TAGS:
+                whole = _html_end(lines, i, tag.group(1).lower(), depths)
+            elif comments and ln.lstrip(" ").startswith("<!--"):
+                end = next((j for j in range(i, len(lines)) if "-->" in lines[j]), None)
+                whole, comments = end or 0, end is not None
         cur.append(ln)
         n += len(ln) + 1
-        if n >= size and fence is None and not ln.strip():
+        if n >= size and fence is None and i >= whole and not ln.strip():
             nxt = next((x for x in lines[i + 1:i + 60] if x.strip()), "")
             if nxt and not nxt[0].isspace() and not (UL_RE.match(nxt) or OL_RE.match(nxt) or QUOTE_RE.match(nxt)):
                 chunks.append("\n".join(cur))
@@ -3754,7 +3827,7 @@ def diagnostics_text(ui, toolkit=""):
 
 
 # ---------- source <-> preview line mapping (for scroll sync) ----------
-FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+FENCE_RE = re.compile(r"^(`{3,}(?![^\n]*`)|~{3,})")   # ```x``` at the start of a line is a code span
 ATX_RE = re.compile(r"^#{1,6}")
 SETEXT_RE = re.compile(r"^(?:=+|-+)[ ]*$")
 HR_RE = re.compile(r"^ {0,3}(?:(?:-[ ]*){3,}|(?:\*[ ]*){3,}|(?:_[ ]*){3,})$")
@@ -3786,9 +3859,12 @@ KEY_WORD_RE = re.compile(r"[^\W_]+")
 def block_key(line):
     """First few words of a paragraph or heading line, as they will read in the preview. Used to
     check that a rendered element really is the block it is paired with."""
-    fn = re.search(r"[^\W_]*\[\^[^\]\s]+\]", line)   # a footnote mark renders as a number glued to the word
+    fn = re.search(r"\[\^[^\]\s]+\]", line)   # a footnote mark renders as a number glued to the word
     if fn:
-        line = line[:fn.start()]
+        end = fn.start()
+        while end and line[end - 1].isalnum():
+            end -= 1
+        line = line[:end]
     if "$" in line:   # math renders as symbols: only the words before it can be compared
         line = line[:line.index("$")]
     parts = CODE_SPAN_RE.split(line)    # [text, ticks, code, text, ...]: code is shown as written
@@ -3804,21 +3880,23 @@ def _deindent(ln):
     return ln[min(4, len(ln) - len(ln.lstrip(" "))):]
 
 
-def _html_end(lines, i, tag):
+def _html_end(lines, i, tag, depths):
     """Last line of a raw HTML block that opens with <tag> on line i (Python-Markdown keeps the
-    block raw until the matching closing tag, even across blank lines)."""
+    block raw until the matching closing tag, even across blank lines). depths: an empty dict for these lines."""
     n = len(lines)
     if tag in VOID_TAGS:
         return i
-    opener = re.compile(r"<%s(?=[\s/>])" % re.escape(tag), re.I)
-    closer = re.compile(r"</%s\s*>" % re.escape(tag), re.I)
-    depth = 0
-    for j in range(i, n):
-        depth += len(opener.findall(lines[j])) - len(closer.findall(lines[j]))
-        if j == i and re.search(r"<%s\b[^>]*/>" % re.escape(tag), lines[j], re.I):
-            depth -= 1
-        if depth <= 0:
-            return j
+    if tag not in depths:   # how many are open after each line, and the fewest from there on (many may never be closed)
+        opener = re.compile(r"<%s(?=[\s/>])" % re.escape(tag), re.I)
+        closer = re.compile(r"</%s\s*>" % re.escape(tag), re.I)
+        after = list(itertools.accumulate(len(opener.findall(x)) - len(closer.findall(x)) for x in lines))
+        depths[tag] = after, list(itertools.accumulate(reversed(after), min))[::-1]
+    after, fewest = depths[tag]
+    before = after[i - 1] if i else 0
+    if re.search(r"<%s\b[^>]*/>" % re.escape(tag), lines[i], re.I):
+        before += 1
+    if fewest[i] <= before:
+        return next(j for j in range(i, n) if after[j] <= before)
     j = i   # never closed: fall back to the end of the paragraph
     while j + 1 < n and lines[j + 1].strip():
         j += 1
@@ -3836,6 +3914,7 @@ def _scan(lines, base, top, item=False):
     out = []
     n = len(lines)
     last = None          # the node a following block may merge into (quote, list, code)
+    depths = {}          # see _html_end
     conts = []           # (node, [start, content lines]) whose children are scanned at the end
     i = 0
 
@@ -3909,7 +3988,7 @@ def _scan(lines, base, top, item=False):
             if m and m.group(1).lower() in BLOCK_TAGS:
                 add(i, "html")
                 last = None
-                i = _html_end(lines, i, m.group(1).lower()) + 1
+                i = _html_end(lines, i, m.group(1).lower(), depths) + 1
                 continue
         if ATX_RE.match(ln):
             add(i, "h", block_key(ln.strip().strip("#")))
@@ -5360,8 +5439,8 @@ PALETTE = {
 }
 # Inline patterns run over a whole paragraph (re.S), so emphasis and code spans may cross lines.
 CODE_RE = re.compile(r"(`+).+?\1", re.S)
-BOLD_RE = re.compile(r"(\*\*|__)(?=\S).+?(?<=\S)\1", re.S)
-ITALIC_RE = re.compile(r"(?<![*\w])\*(?=[^\s*]).+?(?<=[^\s*])\*(?!\*)|(?<![_\w])_(?=[^\s_]).+?(?<=[^\s_])_(?![_\w])", re.S)
+BOLD_RE = re.compile(r"(\*\*|__)(?=\S).{1,3000}?(?<=\S)\1", re.S)   # bounded, or a long line full of stray marks takes seconds
+ITALIC_RE = re.compile(r"(?<![*\w])\*(?=[^\s*]).{1,3000}?(?<=[^\s*])\*(?!\*)|(?<![_\w])_(?=[^\s_]).{1,3000}?(?<=[^\s_])_(?![_\w])", re.S)
 PARA_MAX_LINES = 60       # longer runs of lines are coloured in pieces (bounds the regex work)
 LINK_RE = re.compile(r"!?\[[^\]\n]*\](?:\([^)\n]*\)|\[[^\]\n]*\])?|\[\[[^\]\n]+\]\]|<https?://[^>\s]+>|https?://[^\s)>]+")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
