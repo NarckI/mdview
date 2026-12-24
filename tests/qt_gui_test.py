@@ -914,5 +914,8 @@ if not PART:
     comments_test(w)
 from github_checks import github_checks
 github_checks(M, w, D, check, until, js, clipboard)
+from page_checks import page_checks, page_frame_checks
+page_checks(w, M, D, check, until, js, lambda d, text: d.live_preview(text))
+page_frame_checks(w, D, check, until, js, clipboard)
 
 finish()

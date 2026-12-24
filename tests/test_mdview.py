@@ -1104,7 +1104,8 @@ class PageSafety(unittest.TestCase):
         html = M.render(self.HOSTILE, "t")
         allowed, tags = self.nonces(html)
         self.assertEqual(tags, [allowed], "only our own script carries the nonce")
-        self.assertIn("<script>document.title='x'</script>", html, "the document's script stays (blocked by the policy)")
+        self.assertNotIn("<script>document.title='x'</script>", html, "the document's script is only data in the page")
+        self.assertIn("\\u003cscript>document.title='x'\\u003c/script>", html, "the script stays (blocked by the policy)")
         self.assertGreaterEqual(len(allowed), 20)
         self.assertNotEqual(allowed, self.nonces(M.render(self.HOSTILE, "t"))[0], "a new nonce for every page")
 
