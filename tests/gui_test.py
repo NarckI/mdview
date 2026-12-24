@@ -977,10 +977,19 @@ def comment_keys_test(w):
     comment_key_checks(w, M, D, check, until, js, key, w.findbar.get_visible, clipboard)
 
 
+def page_test(w):
+    from page_checks import page_checks
+
+    def live(d, text):
+        d.buffer.set_text(text); d.live_preview()
+    page_checks(w, M, D, check, until, js, live)
+    for d in w.docs: d.dirty = False
+
+
 # (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
 # parts at the same time, each in its own process. keyboard_checks and comment_keys_test need the focus and
 # doc_files_test opens real windows that would take it, so those stay in one part.
-SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test),
+SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test), (3, page_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
             (3, new_reading_test), (2, github_test), (1, comment_keys_test), (4, comments_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")

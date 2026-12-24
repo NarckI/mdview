@@ -2938,6 +2938,13 @@ def render_shell(title, theme, width="normal"):
             f"<script nonce='{nonce}'>{JS}mdStatus('Large file: rendering...');</script></body></html>")
 
 
+def data_url_size(html):
+    """How long Qt's setHtml() makes a page: it percent-encodes it, so "<" takes 3 bytes and a Chinese character 9."""
+    data = html.encode("utf-8", "replace")
+    plain = len(re.findall(rb"[A-Za-z0-9_.~-]", data))
+    return plain + 3 * (len(data) - plain)
+
+
 def doc_refs(text):
     """The link reference definitions of a document, appended to every chunk so that reference
     links still resolve when a large file is rendered piece by piece."""
@@ -10720,8 +10727,10 @@ def run_qt(argv, single=False):
     MAC = sys.platform == "darwin"
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
     # JS posts to window.webkit.messageHandlers.* (the GTK API). Here that object is a shim that
-    # writes "__mdview__:<name>:<data>" to the console, which Page.javaScriptConsoleMessage reads.
-    TAG = "__mdview__:"
+    # writes "__mdview__<secret>:<name>:<data>" to the console, which Page.javaScriptConsoleMessage reads. It gets the
+    # messages of web pages in an <iframe> too, and those run scripts: the secret (which only the bridge in the main
+    # frame has) keeps them from filling the clipboard or opening links in mdview's name.
+    TAG = "__mdview__%s:" % secrets.token_hex(16)
     # It also catches clicks on links to other apps' URL schemes (steam:, ms-settings:, ...): Qt WebEngine hands
     # those to the system itself, without asking the page, so they come to Python as a "link" message instead
     # (Doc.on_message asks first). http(s), file, data, about, javascript and blob links still navigate and go
@@ -10736,7 +10745,7 @@ def run_qt(argv, single=False):
               "  if (!m || own.indexOf(m[1].toLowerCase()) >= 0) return;"
               "  e.preventDefault(); console.log('" + TAG + "link:' + a.href); }, true); })();")
     ASTRAL = re.compile("[\U00010000-\U0010ffff]")
-    HTML_LIMIT = 1800000   # setHtml() refuses pages over 2 MB: bigger ones get their body by script
+    HTML_LIMIT = 1900000   # setHtml() refuses pages over 2 MB as a data: URL: bigger ones get their body by script
 
     class OffMap:
         """Python string offsets <-> Qt (UTF-16) positions, which differ after emoji and other
@@ -11012,6 +11021,7 @@ def run_qt(argv, single=False):
             s = self.page.settings()
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False)   # web pages in frames
             s.setUnknownUrlSchemePolicy(QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes)
             script = QWebEngineScript()
             script.setName("mdview-bridge")
@@ -11115,7 +11125,7 @@ def run_qt(argv, single=False):
             """Show `text` rendered as a whole page."""
             html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self)
             self.pending_text = None
-            if len(html) > HTML_LIMIT:
+            if data_url_size(html) > HTML_LIMIT:
                 self.pending_text = text
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
