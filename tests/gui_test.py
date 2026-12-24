@@ -963,9 +963,14 @@ def comments_test(w):
 
 
 def page_race_test(w):
-    from audit_gtk_checks import page_race_checks
-    page_race_checks(w, M, D, check, until, js, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
-                     lambda d: d.step_history(True))
+    from audit_gtk_checks import page_race_checks, tab_checks, gtk_page_checks
+
+    def insert(d, text):
+        d.buffer.insert(d.buffer.get_start_iter(), text)
+
+    page_race_checks(w, M, D, check, until, js, insert, lambda d: d.step_history(True))
+    tab_checks(w, M, D, check, until, js, insert, lambda d: d.step_history(True))
+    gtk_page_checks(w, D, check, until, js, insert)
 
 
 def comment_keys_test(w):

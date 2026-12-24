@@ -100,9 +100,13 @@ def new_reading_test(w):
 
 
 def page_race_test(w):
-    from audit_gtk_checks import page_race_checks
-    page_race_checks(w, M, D, check, until, js, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
-                     lambda d: d.editor.undo())
+    from audit_gtk_checks import page_race_checks, tab_checks
+
+    def insert(d, text):
+        QTextCursor(d.editor.document()).insertText(text)
+
+    page_race_checks(w, M, D, check, until, js, insert, lambda d: d.editor.undo())
+    tab_checks(w, M, D, check, until, js, insert, lambda d: d.editor.undo())
 
 
 def clipboard():

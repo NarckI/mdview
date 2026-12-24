@@ -86,3 +86,95 @@ def page_race_checks(w, M, folder, check, until, js, insert, undo):
     finally:
         w.set_theme(theme)
         w.select(before)
+
+
+def tab_checks(w, M, folder, check, until, js, insert, undo):
+    before = w.doc
+    new = os.path.join(folder, "not-there-yet.md")
+    w.open_argument(new)
+    d, count = w.doc, len(w.docs)
+    w.open_argument(new)
+    check(len(w.docs) == count and w.doc is d, "launching a file that doesn't exist yet a second time selects its tab")
+    w.close_doc(d)
+
+    first, second = str(Path(folder, "back-one.md")), str(Path(folder, "back-two.md"))
+    Path(first).write_text("one\n")
+    Path(second).write_text("two\n")
+    d = w.open_path(first)
+    d.navigate(second)
+    insert(d, "typed ")
+    with patch.object(w, "ask_save_name", return_value=first):
+        d.save(save_as=True)
+    d.go(True)
+    undo(d)
+    check(d.path == first and d.text() == "two\n" and not d.back and not d.fwd,
+          "Back doesn't load the file the tab was saved as again, so undo still works")
+    undone = Path(first).read_text()
+    check(undone == "typed two\n", "Save As over the file before it wrote the edits")
+    w.actions["reload"]()
+
+    until(lambda: d.reading_ready and not d.preview_busy())
+    target, link = Path(folder, "target.pdf"), Path(folder, "link.pdf")
+    if os.name == "posix":
+        target.write_bytes(b"old")
+        target.chmod(0o640)
+        link.symlink_to(target)
+        w.write_pdf(d, str(link))
+        until(lambda: not w.print_job)
+        check(link.is_symlink() and target.read_bytes()[:4] == b"%PDF" and target.stat().st_mode & 0o777 == 0o640,
+              "exporting over a PDF keeps its permissions and the link to it")
+        plain, page = Path(folder, "plain.pdf"), Path(folder, "plain.html")
+        w.write_pdf(d, str(plain))
+        until(lambda: not w.print_job)
+        M.write_export(w, d, str(page))
+        check(plain.stat().st_mode == page.stat().st_mode, "a new PDF has the usual permissions")
+    w.close_doc(d)
+    w.select(before)
+
+
+def web_processes():
+    """How many page processes this window has (Linux)."""
+    names, parents = {}, {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            head, _, rest = Path("/proc", pid, "stat").read_text().rpartition(")")
+        except OSError:
+            continue
+        names[int(pid)], parents[int(pid)] = head.partition("(")[2], int(rest.split()[1])
+
+    def ours(pid):
+        while pid and pid != os.getpid():
+            pid = parents.get(pid)
+        return bool(pid)
+    return sum(name.startswith("WebKitWebProc") and ours(pid) for pid, name in names.items())
+
+
+def gtk_page_checks(w, folder, check, until, js, insert):
+    before = w.doc
+    path = Path(folder, "process.md")
+    path.write_text("some text\n")
+    count = web_processes()
+    for _ in range(3):
+        d = w.open_path(str(path))
+        until(lambda: d.reading_ready)
+        w.close_doc(d)
+    check(count and until(lambda: web_processes() <= count, 5), "closing a tab ends its web process")
+
+    def shown():
+        return str(js(d, "return document.querySelector('article').textContent"))
+
+    d = w.open_path(str(path))
+    until(lambda: d.reading_ready)
+    insert(d, "typed ")
+    d.view.terminate_web_process()
+    check(until(lambda: d.page_lost, 5) and until(lambda: d.reading_ready and "typed some text" in shown(), 5) and d.dirty,
+          "the preview comes back after its web process died, with the edits")
+    d.view.terminate_web_process()
+    until(lambda: d.page_lost, 5)
+    check(not until(lambda: not d.page_lost, 0.5), "a page that keeps dying isn't shown again and again")
+    w.actions["reload"]()
+    check(until(lambda: d.reading_ready and "some text" in shown(), 5), "Reload shows it again")
+    with patch.object(d, "check_disk", side_effect=RecursionError):
+        check(w.poll() is True, "an error in the regular check doesn't end it")
+    w.close_doc(d)
+    w.select(before)

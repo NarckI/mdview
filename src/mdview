@@ -7376,6 +7376,9 @@ class ReadingDoc:
     def go(self, back):
         """Back / forward through the files visited in this tab."""
         stack, other = (self.back, self.fwd) if back else (self.fwd, self.back)
+        while stack and self.path and stack[-1] == self.path:   # Save As made this tab that file
+            stack.pop()
+        self.win.update_nav()
         if not stack or not self.win.confirm_discard(self):
             return
         if self.repo:
@@ -7532,9 +7535,10 @@ class PrintJob:
             try:
                 if not error:
                     with open(self.output, "rb") as f:
-                        if f.read(4) != b"%PDF":
-                            raise OSError("No PDF was written.")
-                    os.replace(self.output, self.dest)
+                        data = f.read()
+                    if not data.startswith(b"%PDF"):
+                        raise OSError("No PDF was written.")
+                    write_atomic(self.dest, data)   # with the permissions of other files, and through a link
             except OSError as exc:
                 error = str(exc)
             finally:
@@ -7892,7 +7896,8 @@ class ReadingWindow:
         if os.path.isdir(ap):
             self.open_folder(ap)
         elif not os.path.exists(ap) and ap.lower().endswith(MD_EXTS) and os.path.isdir(os.path.dirname(ap)):
-            self.new_blank(ap)
+            d = next((d for d in self.docs if d.path and os.path.realpath(d.path) == os.path.realpath(ap)), None)
+            self.select(d) if d else self.new_blank(ap)
         else:
             self.open_path(path)
 
@@ -8315,6 +8320,7 @@ def run(argv, server=None):
             self.streaming = self.stale = False
             self.fences = self.fence_ends = None   # fenced-code ranges for windowed colouring
             self.shown = None                 # the path whose page the preview holds
+            self.crashed, self.page_lost = 0.0, False   # when the page's process last died; if nothing is shown since
             self.back, self.fwd = [], []   # files visited before / after this one in this tab
             self.tab_box = self.tab_label = None
             self.untitled = "untitled"   # tab name while the document has no file yet
@@ -8375,6 +8381,7 @@ def run(argv, server=None):
                 self.editor.connect(signal, self.defer_files, signal)
             self.view.connect("decide-policy", self.on_policy)
             self.view.connect("load-changed", self.on_load_changed)
+            self.view.connect("web-process-terminated", self.on_page_crash)
             self.view.connect("button-press-event", win.on_mouse)   # mouse back/forward buttons
             self.view.connect("scroll-event", win.on_zoom_scroll)   # Ctrl+scroll zooms
             self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
@@ -8446,6 +8453,7 @@ def run(argv, server=None):
                     GLib.source_remove(sid)
             self.preview_id = self.hl_id = 0
             self.render_gen += 1   # stops a background render of a large file
+            self.paned.destroy()   # ends the web process of the page: the signal handlers keep this object alive
 
         # ---------- editor colouring ----------
         def apply_palette(self, dark):
@@ -8653,7 +8661,12 @@ def run(argv, server=None):
             self.dirty = False
             self.update_label()
             self.win.on_doc_edited(self)
-            if large != self.large:   # crossed the large-file threshold: lay the page out afresh
+            if self.page_lost:
+                self.large = large
+                if not large:
+                    self.ensure_buffer()
+                self.show_page()
+            elif large != self.large:   # crossed the large-file threshold: lay the page out afresh
                 self.large = large
                 if large:
                     self.start_render(text)
@@ -8761,6 +8774,35 @@ def run(argv, server=None):
                 GLib.idle_add(self.apply_large, gen, done, starts, total, final, refs)
             threading.Thread(target=work, daemon=True).start()
             return False
+
+        def on_page_crash(self, view, reason):
+            """The process that shows the page died (out of memory, a bug): show the page again, but only once if it
+            keeps dying. Then Reload tries again."""
+            if self not in self.win.docs:
+                return
+            self.reading_ready = self.card_keys = False
+            job, now = self.win.print_job, time.monotonic()
+            if job and job.doc is self:
+                GLib.idle_add(lambda: job.finish("Preview unavailable. Please try again.") and False)
+            self.page_lost, again = True, self.crashed and now - self.crashed < 60
+            self.crashed = now
+            if not again:
+                GLib.idle_add(self.show_page)
+
+        def show_page(self):
+            """Lay the whole page out again."""
+            if not self.page_lost or self not in self.win.docs:
+                return
+            self.page_lost = False
+            self.pending_place = self.pending_place or [self.reading_line, 0]
+            text = self.current_text()
+            if self.repo:
+                self.view.load_html(self.repo_shell(self.win.theme), "https://mdview.invalid/")
+            elif self.large:
+                self.start_render(text)
+            else:
+                self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self),
+                                    self.base_uri())
 
         def on_load_changed(self, view, event):
             if not self.large and event == WebKit2.LoadEvent.FINISHED:
@@ -10630,12 +10672,15 @@ def run(argv, server=None):
                 self.message(f"Could not restart: {e}")
 
         def poll(self):  # auto-reload files that change on disk (never over unsaved edits)
-            self.save_folder_width()
-            self.check_update()
-            for d in list(self.docs):
-                d.check_disk()
-            self.sync_comments()
-            self.watch_folder()
+            try:
+                self.save_folder_width()
+                self.check_update()
+                for d in list(self.docs):
+                    d.check_disk()
+                self.sync_comments()
+                self.watch_folder()
+            except Exception as e:   # GLib drops a timer whose callback raises, and no file would be watched any more
+                log_error("Regular check: " + type(e).__name__)
             return True
 
         def on_drop(self, widget, context, x, y, data, info, time):
@@ -11465,7 +11510,8 @@ def run_qt(argv, single=False):
             if not ok:
                 return
             if self.pending_text is not None:
-                self.pending_text, self.preview_missed = None, True   # page_ready puts the text in
+                text, self.pending_text = self.pending_text, None
+                self.live_preview(text)
             if not self.large:
                 self.page_ready()
             if self.large and not self.shell_ready:
