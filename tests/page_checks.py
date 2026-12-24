@@ -19,6 +19,7 @@ def opener(w, folder, until):
 def page_checks(w, M, folder, check, until, js, live):
     open_md = opener(w, folder, until)
     size_checks(w, open_md, check, js)
+    trap_checks(open_md, check, until, js, live)
     html_checks(w, open_md, check, until, js, live)
     link_checks(w, open_md, check, until, js, live)
     sync_checks(w, open_md, check, js)
@@ -31,6 +32,37 @@ def size_checks(w, open_md, check, js):
     d = open_md("page-chinese.md", "# N\n\n" + "\n\n".join("段落" * 50 for _ in range(1500)))
     check(js(d, "return document.querySelectorAll('article p').length") == 1500, "page: a 450 KB Chinese document is shown")
     w.close_doc(d)
+
+
+# Everything here runs without a click when a page allows inline handlers. The document is parsed in a page that isn't
+# shown and has no policy of its own (mdSet), so this checks that the policy of the real page still counts for it.
+TRAPS = """# Traps
+
+<img src="data:," onerror="document.title+=' img'">
+<svg onload="document.title+=' svg'"><image href="data:," onerror="document.title+=' image'"/></svg>
+<details open ontoggle="document.title+=' toggle'"><summary>s</summary>x</details>
+<input autofocus onfocus="document.title+=' focus'">
+<video><source src="data:," onerror="document.title+=' source'"></video>
+<style onload="document.title+=' style'">b{}</style>
+<div style="animation:mdtrap 1ms" onanimationend="document.title+=' animation'">a</div>
+<style>@keyframes mdtrap{to{opacity:1}}</style>
+<iframe srcdoc="<script>parent.document.title+=' frame'</script>"></iframe>
+<script>document.title+=' script'</script>
+
+END%s
+"""
+
+
+def trap_checks(open_md, check, until, js, live):
+    d = open_md("page-traps.md", TRAPS % "")
+    shown = lambda text: until(lambda: text in (js(d, "return document.querySelector('article').textContent") or ""), 5)
+    check(shown("END"), "page: the document with traps is shown")
+    until(lambda: js(d, "return document.title") != "page-traps.md", 1.5)
+    check(js(d, "return document.title") == "page-traps.md", "page: no handler in a document runs: %r" % js(d, "return document.title"))
+    live(d, TRAPS % " again")
+    check(shown("END again"), "page: the edited document with traps is shown")
+    until(lambda: js(d, "return document.title") != "page-traps.md", 1.5)
+    check(js(d, "return document.title") == "page-traps.md", "page: nor after an edit: %r" % js(d, "return document.title"))
 
 
 REAL = "var P = Document.prototype, one = P.querySelector.bind(document), all = P.querySelectorAll.bind(document); "
