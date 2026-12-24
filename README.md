@@ -406,6 +406,7 @@ MIT, see [LICENSE](LICENSE). Bundled: [KaTeX](https://katex.org) (MIT, `src/vend
 
 Open a `.docx` or `.odt` file (or pass it on the command line) and mdview asks where to save the Markdown,
 converts it, and opens the result in a new tab. Images are saved in a `<name>_media` folder next to it.
+If images of another document are already there, the folder is called `<name>_media2`.
 
 From a terminal, without opening a window:
 
