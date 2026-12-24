@@ -1778,6 +1778,7 @@ def gfm_extension():
         return _gfm_ext
     from markdown.extensions import Extension
     from markdown.inlinepatterns import InlineProcessor, SimpleTagInlineProcessor
+    from markdown.htmlparser import HTMLExtractor
     from markdown.util import AtomicString
     ET_ = markdown.util.etree if hasattr(markdown.util, "etree") else ET
 
@@ -1842,6 +1843,16 @@ def gfm_extension():
             a = ET_.Element("a", {"href": "#" + gh_slug(self.written(target))})
             a.text = label or target
             return a, m.start(0), m.end(0)
+
+    if "updatepos" in vars(HTMLExtractor):
+        # Python-Markdown 3.7 goes back to the start of the text after a "<!--" that is never closed (`<!--` in code
+        # included) or a stray "</", and never gets past the second one. It has to go on after the "<".
+        def updatepos(self, i, j):
+            if self.override_comment_update:
+                self.override_comment_update = False
+                j = i + 1
+            return super(HTMLExtractor, self).updatepos(i, j)
+        HTMLExtractor.updatepos = updatepos
 
     class GFM(Extension):
         def extendMarkdown(self, md):
@@ -3923,6 +3934,7 @@ def _scan(lines, base, top, item=False):
         out.append(node)
         return node
 
+    closes = max((k for k in range(n) if "-->" in lines[k]), default=-1) if top else -1   # a later "<!--" is text
     fences = set()       # top level: lines that open a fenced block that is closed later
     if top:
         k = 0
@@ -3938,7 +3950,7 @@ def _scan(lines, base, top, item=False):
     def splits(k):       # lines that cut a paragraph or list short (processors that run first)
         ln = lines[k]
         return (ATX_RE.match(ln) or HR_RE.match(ln) or REF_RE.match(ln) or FOOTNOTE_RE.match(ln)
-                or (top and (k in fences or ln.lstrip(" ").startswith("<!--")
+                or (top and (k in fences or k <= closes and ln.lstrip(" ").startswith("<!--")
                              or (HTML_BLOCK_RE.match(ln) and HTML_BLOCK_RE.match(ln).group(1).lower() in BLOCK_TAGS))))
 
     def pad(cont, upto):  # keep content lines aligned with source lines
@@ -3967,7 +3979,7 @@ def _scan(lines, base, top, item=False):
                 break
             last = None
             continue
-        if top and ln.lstrip(" ").startswith("<!--") and not INDENT_RE.match(ln):
+        if i <= closes and ln.lstrip(" ").startswith("<!--") and not INDENT_RE.match(ln):
             while i < n and "-->" not in lines[i]:   # a comment renders no element
                 i += 1
             i += 1

@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import os
 import re
+import signal
 import tempfile
 import time
 import unittest
@@ -38,6 +39,33 @@ class Freezes(unittest.TestCase):
         start = time.process_time()
         call(*args)
         self.assertLess(time.process_time() - start, 3)
+
+    @unittest.skipUnless(hasattr(signal, "SIGALRM"), "needs signals")
+    def test_comments_never_closed(self):
+        """Python-Markdown 3.7 never came back from these."""
+        class Stuck(BaseException):
+            pass
+
+        def stop(*_):
+            raise Stuck
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, stop))
+        for text, want in (("Use `<!--` to open\n\nand `<!--` again, end", 2), ("a\n\n<!-- one\n\nb\n\n<!-- two, end", 2),
+                           ("    <!-- code\n\nx\n\n    <!-- end", 2), ("<!-- closed -->\n\n`<!--` and `<!--` end", 2),
+                           ("a </ b\n\nc </ d\n\ne </ end", 0)):
+            signal.alarm(10)
+            try:
+                body = M.render_body(text)
+            except Stuck:
+                self.fail("stuck: %r" % text)
+            finally:
+                signal.alarm(0)
+            self.assertEqual(body.count("&lt;!--"), want, body)
+            self.assertEqual(body.count("end"), 1, body)
+
+    def test_scan_after_an_open_comment(self):
+        kinds = [node[1] for node in M.scan_tree("a\n\n<!-- one\n\n# b")[0]]
+        self.assertEqual(kinds, ["p", "p", "h"])
+        self.assertEqual([node[1] for node in M.scan_tree("<!-- a\n\n# b -->\n\n# c")[0]], ["h"])
 
     def test_dollars(self):
         self.quick(M.math_extract, "$a " * 5000)
