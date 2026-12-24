@@ -19,12 +19,162 @@ def opener(w, folder, until):
 def page_checks(w, M, folder, check, until, js, live):
     open_md = opener(w, folder, until)
     size_checks(w, open_md, check, js)
+    html_checks(w, open_md, check, until, js, live)
+    link_checks(w, open_md, check, until, js, live)
+    sync_checks(w, open_md, check, js)
+    find_checks(w, open_md, check, until, js)
+    theme_checks(w, folder, check, until, js)
 
 
 def size_checks(w, open_md, check, js):
     d = open_md("page-chinese.md", "# N\n\n" + "\n\n".join("段落" * 50 for _ in range(1500)))
     check(js(d, "return document.querySelectorAll('article p').length") == 1500, "page: a 450 KB Chinese document is shown")
     w.close_doc(d)
+
+
+REAL = "var P = Document.prototype, one = P.querySelector.bind(document), all = P.querySelectorAll.bind(document); "
+CLOBBER = """# Names
+
+%s
+
+Para one
+
+```
+code
+```
+"""
+
+
+def html_checks(w, open_md, check, until, js, live):
+    """Raw HTML in a document can't break the page around it or mdview's script."""
+    d = open_md("page-tags.md", "# Tags\n\nSet the <title> and the <textarea> here. <select> too\n\n## Two\n\n<script>\n\nAFTER\n")
+    check(js(d, "return [typeof mdTag, document.querySelector('article').innerText.includes('Set the <title> and the <textarea> here.'), "
+                "document.body.innerText.includes('AFTER'), !!document.getElementById('two')]") == ["function", True, True, True],
+          "page: a tag that is mentioned but never closed is shown and hides nothing")
+    d = open_md("page-stray.md", "# Stray\n\n<html data-theme=\"dark\" data-width=\"full\"><body style=\"display:none\">\n\n</article>\n\nBELOW\n")
+    state = js(d, "return [document.querySelector('article').textContent.includes('BELOW'), getComputedStyle(document.body).display, "
+                  "document.documentElement.getAttribute('data-width')]")
+    check(state == [True, "block", None], "page: </article>, <html> and <body> in a document stay in it: %r" % state)
+    live(d, "# Stray\n\nnew text\n")
+    until(lambda: "new text" in (js(d, "return document.body.innerText") or ""), 5)
+    check("BELOW" not in js(d, "return document.body.innerText"), "page: and an edit leaves nothing of it behind")
+    for url in ("about:blank", "#x"):
+        d = open_md("page-refresh%d.md" % len(url), "# Refresh\n\n<meta http-equiv=\"refresh\" content=\"0;url=%s\">\n\ntext\n" % url)
+        until(lambda: False, .7)
+        check(js(d, "return !!document.querySelector('article')") is True, "page: a refresh to %s doesn't replace the page" % url)
+
+    bad = []
+    for name in ("addEventListener", "querySelector", "querySelectorAll", "createElement", "getElementById", "createTreeWalker", "body"):
+        text = CLOBBER % ('<img name="%s">' % name)
+        d = open_md("page-img-%s.md" % name, text)
+        got = js(d, REAL + "mdFind('Para', 'm', 50, false); return [MD.tree ? 1 : 0, all('.btn-copy').length, all('mark').length]")
+        live(d, text + "\nEDITED\n")
+        shown = until(lambda: js(d, REAL + "return one('article').textContent.includes('EDITED')") is True, 3)
+        if got != [1, 1, 1] or not shown:
+            bad.append((name, got, shown))
+    for name in ("tagName", "classList", "getBoundingClientRect", "insertBefore", "children", "parentNode"):
+        d = open_md("page-form-%s.md" % name, CLOBBER % ('<form><input name="%s"><pre>raw</pre><p>Para</p></form>' % name))
+        got = js(d, "mdFind('Para', 'm', 50, false); mdScroll(3, .5); mdChanges([[2, 3]]); "
+                    "return [document.querySelectorAll('.btn-copy').length, MDF.marks.length, mdPoints()[0].length > 2, MDC.groups.length]")
+        if got != [2, 2, True, 1]:
+            bad.append((name, got))
+    check(not bad, "page: names in raw HTML don't stop find, copy buttons, marks or live preview: %r" % bad)
+    check(js(d, "document.querySelector('article').innerHTML = '<pre>a <code>b</code> c\\n</pre>'; mdDecorate(); "
+                "var got; mdCopy = function (t) { got = t; }; document.querySelector('.btn-copy').click(); return got") == "a b c",
+          "page: the copy button takes the whole block")
+
+
+def link_checks(w, open_md, check, until, js, live):
+    filler = "\n\n".join("Paragraph %d." % i for i in range(120))
+    other = open_md("page-other.md", "# Other\n\n" + filler + "\n\n<a name=\"old\"></a>\n\nplace\n\n" + filler).path
+    d = open_md("page-links.md", "# Links\n\n" + filler + "\n\n[up](#top) [first](#) [old](#anchor) [bad](#50%-off) [gone](about:blank) "
+                "[self](page-links.md)\n\n" + filler + "\n\n<a name=\"anchor\"></a>\n\n<p id=\"50%-off\">x</p>\n\n"
+                "<details><summary>s</summary><p id=\"folded\">zebra</p></details>\n\n[in](#folded)\n\n" + filler)
+
+    def follow(label):
+        js(d, "scrollTo(0, 2000); [...document.querySelectorAll('article a')].find(a => a.textContent === '%s').click(); return 1" % label)
+        until(lambda: False, .15)
+        return js(d, "return scrollY")
+    got = {label: follow(label) for label in ("up", "first", "old", "bad", "in")}
+    check(got["up"] == got["first"] == 0, "page: #top and # go to the top: %r" % got)
+    check(got["old"] > 3000 and got["bad"] > 3000, "page: links find <a name> and ids with a %% sign: %r" % got)
+    check(got["in"] > 3000 and js(d, "return document.querySelector('details').open") is True, "page: a link into <details> opens it")
+    follow("gone")
+    until(lambda: False, .5)
+    check(js(d, "return !!document.querySelector('article')") is True, "page: a link to about:blank doesn't empty the page")
+    live(d, "# Links edited\n\n[self](page-links.md)\n")
+    until(lambda: "edited" in (js(d, "return document.querySelector('h1').textContent") or ""), 5)
+    follow("self")
+    until(lambda: False, .7)
+    check("edited" in (js(d, "return document.querySelector('h1').textContent") or ""), "page: a link to the file itself keeps the edits in view")
+    d = open_md("page-links2.md", "# Two\n")
+    d.navigate(other, "old")
+    check(until(lambda: (js(d, "return typeof mdTag === 'function' ? scrollY : 0") or 0) > 1000, 8), "page: a link to <a name> in another file")
+
+
+def sync_checks(w, open_md, check, js):
+    filler = "\n\n".join("Paragraph %d." % i for i in range(200))
+    for name, block in (("style", "<style>\n.zz { color: red }\n</style>"), ("hidden", "<div style=\"display:none\">x</div>"),
+                        ("absolute", "<div style=\"position:absolute; top:9000px\">x</div>")):
+        text = "# Sync\n\n" + block + "\n\n" + filler
+        d = open_md("page-sync-%s.md" % name, text)
+        off = [js(d, "MD.pts = null; mdScroll(%d, .5); return [...document.querySelectorAll('p')].find(p => p.textContent === "
+                     "'Paragraph %d.').getBoundingClientRect().top" % (text.split("\n").index("Paragraph %d." % n), n)) for n in (100, 30)]
+        check(all(isinstance(y, (int, float)) and abs(y) < 5 for y in off), "page: scroll sync with a %s block: %r" % (name, off))
+
+
+FIND = """# Find
+
+<textarea id="box">foo bar</textarea>
+
+| a | b |
+|---|---|
+| foo 1 | bar 2 |
+
+<details><summary>s</summary><p id="folded">zebra</p></details>
+
+<mark class="mdfind">own</mark>
+
+$x^2$ end
+"""
+
+
+def find_checks(w, open_md, check, until, js):
+    d = open_md("page-find.md", FIND)
+    until(lambda: js(d, "return document.querySelectorAll('.katex').length") == 1, 15)
+
+    def find(q):
+        return js(d, "mdFind(%s, 'mi', 5000, false); return [MDF.marks.length, document.querySelector('#box').value]" % json.dumps(q))
+    cells = "return [...document.querySelectorAll('td')].map(t => t.offsetLeft + ',' + t.offsetWidth).join(' ')"
+    html, places = js(d, "return document.querySelector('article').innerHTML"), js(d, cells)
+    check(find("foo") == [1, "foo bar"], "page: find leaves a text box alone")
+    check(find("1\\s+bar")[0] == 1 and js(d, cells) == places, "page: a match over two cells doesn't move the table")
+    check(find("x")[0] == 1, "page: a formula's letter is found once, where it can be seen")
+    check(find("zebra")[0] == 1 and js(d, "return document.querySelector('details').open") is True, "page: a match in <details> opens it")
+    js(d, "document.querySelector('details').open = false; mdFindClear(true); return 1")
+    check(js(d, "return document.querySelector('article').innerHTML") == html, "page: closing find restores the page exactly")
+    d = open_md("page-find2.md", "# Draw\n\n```mermaid\ngraph TD\n  Start --> Finish\n```\n")
+    until(lambda: js(d, "return document.querySelectorAll('.mermaid-block svg').length") == 1, 25)
+    js(d, "mdFind('Start', 'm', 100, false); return 1")
+    live = "return [MDF.marks.length, MDF.marks.every(m => m[0].isConnected), MDMM.theme]"
+    was = js(d, live)
+    js(d, "document.documentElement.setAttribute('data-theme', mdDark() ? 'light' : 'dark'); return 1")
+    until(lambda: js(d, live)[2] != was[2] and js(d, live)[1], 10)
+    check(js(d, live)[:2] == was[:2] == [1, True], "page: matches in a diagram are marked again when it is redrawn: %r %r" % (was, js(d, live)))
+
+
+def theme_checks(w, folder, check, until, js):
+    path = os.path.join(folder, "page-theme.md")
+    with open(path, "w") as f:
+        f.write("# T\n\n" + "x y\n\n" * 4000)
+    old = w.theme
+    w.set_theme("light")
+    w.open_path(path)
+    w.set_theme("dark")
+    until(lambda: w.doc.reading_ready, 15)
+    check(until(lambda: js(w.doc, "return document.documentElement.getAttribute('data-theme')") == "dark", 2),
+          "page: a theme picked while the page loads")
+    w.set_theme(old)
 
 
 FORGE = b"""<script>
