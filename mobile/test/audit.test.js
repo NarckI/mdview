@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderBody, findAll } from "../src/render.js";
+import { newlineOf, withNewline } from "../src/diskcheck.js";
 
 test("footnote labels named like object properties render", () => {
   const h = renderBody("Hi [^constructor] and [^a].\n\n[^a]: see [^toString]\n");
@@ -18,5 +19,13 @@ test("a long line of prices renders quickly, and formulas on it stay formulas", 
   const h = renderBody("$x$ and " + "$a ".repeat(20000));
   assert.ok(performance.now() - began < 3000);
   assert.equal(h.match(/math-inline/g).length, 1);
-  assert.match(renderBody("[a $b $c](u $d$ e"), /<span class="math-inline">d<\/span>/);
+  assert.match(renderBody("[a $b](u\n$d$ e"), /<span class="math-inline">d<\/span>/);
+});
+
+test("the line ending most lines have is kept", () => {
+  assert.equal(newlineOf("a\r\nb\r\nc\n"), "\r\n");
+  assert.equal(newlineOf("a\nb\r\n"), "\n");
+  assert.equal(newlineOf("a\rb"), "\r");
+  assert.equal(newlineOf(undefined), "\n");
+  assert.equal(withNewline("a\nb\n", "\r\n"), "a\r\nb\r\n");
 });
