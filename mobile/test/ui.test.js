@@ -45,10 +45,16 @@ ui("an offered draft survives Back, and is offered again at the next edit", asyn
   T.type("hello x");
   const again = await T.until(T.dialog);
   await T.wait(1000);
-  const kept = draft();
+  T.escape();
+  T.$("#d-close").click();
+  await T.press("Discard");   // the text typed now, not the old draft
+  const kept = [T.doc.open, draft()];
+  await T.open("content://a/1.md", "hello");
+  await T.until(T.dialog); T.escape();
+  T.setMode("edit"); T.type("hello x");
   await T.press("Discard");
   return [again, kept, draft(), T.$("#editor").value];
-}, (r) => assert.deepEqual(r, ["Unsaved changes", "old work", "hello x", "hello x"]));
+}, (r) => assert.deepEqual(r, ["Unsaved changes", [false, "old work"], "hello x", "hello x"]));
 
 ui("a new file's draft survives Back and closing", async () => {
   localStorage.setItem("draft:new", JSON.stringify({ name: "untitled.md", text: "my novel", t: Date.now() }));

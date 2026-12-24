@@ -884,7 +884,7 @@ const draftKey = () => doc.uri ? "draft:" + doc.uri : doc.newKey;
 const newDrafts = () => Object.keys(localStorage).filter(k => /^draft:new(:\d+)?$/.test(k)).sort();
 const freeKey = () => newDrafts().length ? "draft:new:" + Date.now() : "draft:new";
 function dropDiscarded() {
-  if (doc.open && doc.discarded === text()) localStorage.removeItem(draftKey());
+  if (doc.open && !doc.unanswered && doc.discarded === text()) localStorage.removeItem(draftKey());
   doc.discarded = null;
 }
 function writeDraft() {
