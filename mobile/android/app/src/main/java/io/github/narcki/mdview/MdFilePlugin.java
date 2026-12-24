@@ -40,6 +40,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -66,12 +67,12 @@ public class MdFilePlugin extends Plugin {
     private JSObject pending;      // file from an intent that arrived before the page asked for it
     private boolean pageReady;     // the page called launchFile(): later intents go out as events
 
-    // ---------- intents: "Open with" (VIEW) and "Share" (SEND) ----------
+    // ---------- intents: "Open with" (VIEW, EDIT) and "Share" (SEND) ----------
     @Override
     protected void handleOnNewIntent(Intent intent) {
         if (intent == null || intent.getBooleanExtra(CONSUMED, false)) return;
         String action = intent.getAction();
-        if (!Intent.ACTION_VIEW.equals(action) && !Intent.ACTION_SEND.equals(action)) return;
+        if (!opensFile(action) && !Intent.ACTION_SEND.equals(action)) return;
         intent.putExtra(CONSUMED, true);   // not again when the activity is recreated
         io.execute(() -> {
             JSObject file = fileFromIntent(intent);
@@ -83,10 +84,14 @@ public class MdFilePlugin extends Plugin {
         });
     }
 
+    private static boolean opensFile(String action) {
+        return Intent.ACTION_VIEW.equals(action) || Intent.ACTION_EDIT.equals(action);
+    }
+
     private JSObject fileFromIntent(Intent intent) {
         try {
             Uri uri = null;
-            if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            if (opensFile(intent.getAction())) {
                 uri = intent.getData();
             } else {
                 Object stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
@@ -428,7 +433,7 @@ public class MdFilePlugin extends Plugin {
         if (s == null) { call.reject("No file given"); return; }
         io.execute(() -> {
             try {
-                writeFile(Uri.parse(s), text);
+                writeFile(Uri.parse(s), encode(text, call.getString("encoding", "")));
                 call.resolve();
             } catch (Exception e) {
                 call.reject(message(e));
@@ -436,8 +441,16 @@ public class MdFilePlugin extends Plugin {
         });
     }
 
+    private File copyText() { return new File(getContext().getCacheDir(), "save-as.txt"); }
+
     @PluginMethod
     public void saveAs(PluginCall call) {
+        // The data of a waiting call is put in the activity's saved state (twice), and more than 1 MB there crashes
+        // the app as soon as the file picker covers it. So the text waits in a file.
+        try (FileOutputStream out = new FileOutputStream(copyText())) {
+            out.write(call.getString("text", "").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) { call.reject(message(e)); return; }
+        call.getData().remove("text");
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("text/markdown");
@@ -449,12 +462,12 @@ public class MdFilePlugin extends Plugin {
     private void created(PluginCall call, ActivityResult result) {
         if (call == null) return;
         Uri uri = resultUri(result);
-        if (uri == null) { call.reject("cancelled"); return; }
+        if (uri == null) { copyText().delete(); call.reject("cancelled"); return; }
         persist(uri, result.getData().getFlags());
-        String text = call.getString("text", "");
         io.execute(() -> {
             try {
-                writeFile(uri, text);
+                writeFile(uri, readBytes(Uri.fromFile(copyText()), 200));
+                copyText().delete();
                 JSObject o = new JSObject();
                 o.put("uri", uri.toString());
                 o.put("name", displayName(uri));
@@ -579,26 +592,37 @@ public class MdFilePlugin extends Plugin {
     }
 
     private JSObject readFile(Uri uri) throws IOException {
-        String text = new String(readBytes(uri, 20), StandardCharsets.UTF_8);
-        if (text.startsWith("﻿")) text = text.substring(1);
+        TextFormat file = TextFormat.decode(readBytes(uri, 20));
         JSObject o = new JSObject();
         o.put("uri", uri.toString());
         o.put("name", displayName(uri));
-        o.put("text", text);
+        o.put("text", file.text);
+        o.put("encoding", file.encoding);
         o.put("writable", canWrite(uri));
         return o;
     }
 
-    private void writeFile(Uri uri, String text) throws IOException {
+    private static byte[] encode(String text, String encoding) throws IOException {
+        try {
+            return TextFormat.encode(text, encoding);
+        } catch (CharacterCodingException e) {
+            throw new IOException("it is a " + encoding + " file, which has no place for some of these characters", e);
+        }
+    }
+
+    private void writeFile(Uri uri, byte[] bytes) throws IOException {
         ContentResolver cr = getContext().getContentResolver();
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         IOException last = null;
-        // "wt" truncates; some providers only know "w" (which then may not truncate, so it is the last try).
+        // "wt" truncates; some providers only know "w", which may leave the end of a longer old file: cut that off.
         for (String mode : new String[] {"wt", "rwt", "w"}) {
             try (OutputStream os = cr.openOutputStream(uri, mode)) {
                 if (os == null) throw new IOException("The file could not be written");
                 os.write(bytes);
                 os.flush();
+                if (mode.equals("w") && os instanceof FileOutputStream) {
+                    try { ((FileOutputStream) os).getChannel().truncate(bytes.length); }
+                    catch (IOException ignored) { }   // a pipe has no length to cut
+                }
                 return;
             } catch (FileNotFoundException | IllegalArgumentException | UnsupportedOperationException e) {
                 last = new IOException(e.getMessage() != null ? e.getMessage() : "not writable", e);

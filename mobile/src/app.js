@@ -6,8 +6,8 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, parseRelease, newer } from "./render.js";
-import { editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, replacer, parseRelease, newer } from "./render.js";
+import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 
 const VERSION = __VERSION__;
@@ -26,6 +26,14 @@ const el = {
   fmt: $("#fmt"), drawer: $("#drawer"), scrim: $("#scrim"), recent: $("#recent"), wrecent: $("#w-recent"),
   dialog: $("#dialog"), toast: $("#toast"),
 };
+// A heading like "Outline" or "Images" gives an id the page itself uses (its styles and code would take the heading
+// for a part of the app) or that DOMPurify drops because it hides a property. Those ids get a prefix.
+const DOC_ID = "doc:", APP_IDS = new Set(["katex-css", ...Array.from(document.querySelectorAll("[id]"), e => e.id)]);
+const form = document.createElement("form");
+DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
+  const v = data.attrValue;
+  if ((data.attrName === "id" || data.attrName === "name") && (APP_IDS.has(v) || v in document || v in form)) data.attrValue = DOC_ID + v;
+});
 
 // ---------- settings ----------
 const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, showFront: true, openInEdit: false, checkUpdates: true };
@@ -40,9 +48,13 @@ function loadSettings() {
   return out;
 }
 let settings = loadSettings();
+// Full storage must not stop what the user asked for: the change then lasts until the app closes.
+function store(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* storage full */ }
+}
 function setSetting(k, v) {
   settings[k] = v;
-  localStorage.setItem("mdview.settings", JSON.stringify(settings));
+  store("mdview.settings", JSON.stringify(settings));
   applySettings();
 }
 function applySettings() {
@@ -61,7 +73,10 @@ function applySettings() {
 // ---------- document state ----------
 // id: a new number for every document shown, so async work can tell it was replaced. base: fingerprint of the file
 // version the text started from. warned: fingerprint of a newer version the user was already told about.
-const doc = { id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
+// newKey: where a file without a uri keeps its draft. unanswered: an older draft was offered and is still kept.
+// discarded: the text the user chose to throw away, once another document takes its place.
+// newline, encoding: how the file is written, so saving keeps them (the editor itself only has "\n").
+const doc = { newline: "\n", encoding: "", newKey: "", unanswered: false, discarded: null, id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
 let renderTimer = 0, draftTimer = 0, renderedText = null;
 
 function text() { return el.editor.value; }
@@ -71,15 +86,21 @@ const SESSION = "mdview.session";
 let sessionDirty = false;
 function rememberSession(dirty = isDirty()) {
   sessionDirty = dirty;
-  const { uri, name, folder, mode } = doc;
+  const { uri, name, folder, mode, newKey } = doc;
   try {
-    if (doc.open) localStorage.setItem(SESSION, JSON.stringify({ uri, name, folder, mode, dirty }));
+    if (doc.open) localStorage.setItem(SESSION, JSON.stringify({ uri, name, folder, mode, dirty, newKey }));
     else localStorage.removeItem(SESSION);
   } catch { /* storage full */ }
 }
 
+function keepFormat(file) {
+  doc.newline = newlineOf(file.text);
+  doc.encoding = file.encoding || "";
+}
+
 function showDoc(file, { mode, navigating = false, draft } = {}) {
   clearTimeout(draftTimer);
+  dropDiscarded();
   closeBrowser();
   if (!navigating) historyStack.length = 0;
   images.clear();
@@ -89,9 +110,12 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   restoring = null;
   doc.open = true;
   doc.uri = file.uri || null;
+  doc.newKey = doc.uri ? "" : file.newKey || freeKey();
+  doc.unanswered = false;
   doc.name = file.name || "untitled.md";
   doc.id++;
   doc.saved = editorText(file.text);
+  keepFormat(file);
   doc.base = draft ? draftBase(draft, doc.saved) : textId(doc.saved);
   doc.warned = "";
   doc.writable = !!file.writable;
@@ -113,7 +137,7 @@ function closeDoc() {
   rememberPlace();
   restoring = null;
   clearTimeout(draftTimer);
-  if (!doc.uri) localStorage.removeItem("draft:new");   // a file's draft goes when it is saved or discarded
+  dropDiscarded();
   images.clear();
   historyStack.length = 0;
   doc.folder = null;
@@ -321,17 +345,21 @@ async function locateDoc(picked) {
 
 function jumpTo(fragment) {
   restoring = null;
-  const target = document.getElementById(fragment);
-  if (target && el.article.contains(target)) alignPreview(target);
+  const names = [fragment, DOC_ID + fragment];
+  const target = fragment && [...el.article.querySelectorAll("[id], a[name]")]
+    .find(e => names.includes(e.id) || names.includes(e.getAttribute("name")));
+  if (target) alignPreview(target);
 }
 
 async function openPath(folder, href, fragment) {
-  if (!(await confirmLeave())) return;
-  const previous = { uri: doc.uri, folder: doc.folder };
+  let previous = {};
   const panel = browsing;
   try {
-    const file = await readFolderFile(folder);
-    if (panel !== browsing || previous.uri !== doc.uri) return;
+    const file = await load(() => {
+      previous = { uri: doc.uri, folder: doc.folder };
+      return readFolderFile(folder);
+    });
+    if (!file || panel !== browsing) return;
     if (href) historyStack.push(previous);
     showDoc({ ...file, folder }, href ? { navigating: true, mode: "view" } : {});
     if (fragment) {
@@ -431,7 +459,8 @@ function render(force) {
     b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
     box.appendChild(b);
   }
-  if (findState.open && findState.q) runFind(true);
+  // In the editor a search selects its match, and the next key typed would replace it.
+  if (findState.open && findState.q && doc.mode === "view") runFind(true);
 }
 // Math: render.js leaves the TeX in .math-inline / .math-display / .math-block elements (after DOMPurify);
 // KaTeX draws them here. Its stylesheet and fonts (www/katex, copied by build.mjs) load with the first formula.
@@ -596,6 +625,8 @@ function snapshotHtml() {
     img.removeAttribute("data-rel-src");
   }
   for (const node of copy.querySelectorAll("button.btn-copy, .mermaid-msg, script")) node.remove();
+  for (const attr of ["id", "name"]) for (const node of copy.querySelectorAll(`[${attr}^="${DOC_ID}"]`))
+    node.setAttribute(attr, node.getAttribute(attr).slice(DOC_ID.length));
   for (const mark of copy.querySelectorAll("mark.mdfind")) mark.replaceWith(...mark.childNodes);
   for (const block of copy.querySelectorAll(".mermaid-block")) {
     if (!block.querySelector("svg")) block.classList.remove("mermaid-done");
@@ -614,19 +645,21 @@ async function shareDoc() {
   const choice = await ask("Share…", doc.name, ["Markdown (.md)", "HTML (.html)", "Plain text", "Cancel"]);
   if (choice < 0 || choice > 2) return;
   try {
+    const html = choice === 1 ? await onPaper(snapshotHtml) : null;
+    if (choice === 1 && !html) return toast("Document changed. Try sharing again.");
     await MdFile.share({
       name: shareName(doc.name, [".md", ".html", ".txt"][choice]),
       mime: ["text/markdown", "text/html", "text/plain"][choice],
-      text: choice === 1 ? snapshotHtml() : text(),
+      text: html ?? text(),
       asFile: choice !== 2,
     });
   } catch (e) { if (e.name !== "AbortError") toast(msg(e)); }
 }
 
-async function printDoc() {
-  closeDrawer();
+// Draws the document in the light theme, with its images and diagrams, for work. Null: it changed meanwhile.
+async function onPaper(work) {
   const root = document.documentElement;
-  if (!doc.open || root.classList.contains("printing")) return;
+  if (root.classList.contains("printing")) return null;
   const theme = root.getAttribute("data-theme");
   root.classList.add("printing");
   try {
@@ -638,15 +671,21 @@ async function printDoc() {
     const article = el.article.firstChild;
     const cancelled = () => !doc.open || el.article.firstChild !== article;
     await waitForLayout(cancelled, true);
-    if (cancelled()) return toast("Document changed. Try printing again.");
-    await MdFile.print({ name: doc.name });
-  } catch (e) {
-    toast(msg(e));
+    return cancelled() ? null : await work();
   } finally {
     root.classList.remove("printing");
     if (theme === null) root.removeAttribute("data-theme");
     else if (root.dataset.theme !== theme) root.dataset.theme = theme;
   }
+}
+
+async function printDoc() {
+  closeDrawer();
+  if (!doc.open || document.documentElement.classList.contains("printing")) return;
+  try {
+    if (!await onPaper(async () => { await MdFile.print({ name: doc.name }); return true; }))
+      toast("Document changed. Try printing again.");
+  } catch (e) { toast(msg(e)); }
 }
 
 for (const pane of [el.preview, el.editor]) {
@@ -776,6 +815,10 @@ function setMode(mode, { keepPlace = true } = {}) {
   el.mode.setAttribute("aria-label", mode === "edit" ? "Preview" : "Edit");
   el.fmt.hidden = mode !== "edit";
   if (mode === "view" || split) render();
+  if (from !== mode && findState.open) {   // the matches belong to the other pane
+    if (mode === "view") el.frow.hidden = true; else clearMarks();
+    refreshMatches(true);
+  }
   if (line !== null) {
     requestAnimationFrame(() => {
       if (mode === "view") scrollPreviewToLine(line);
@@ -786,10 +829,10 @@ function setMode(mode, { keepPlace = true } = {}) {
 
 // ---------- recent files and drafts ----------
 function recentList() {
-  try { const r = JSON.parse(localStorage.getItem("mdview.recent") || "[]"); return Array.isArray(r) ? r : []; }
+  try { const r = JSON.parse(localStorage.getItem("mdview.recent") || "[]"); return Array.isArray(r) ? r.filter(it => typeof it?.uri === "string") : []; }
   catch { return []; }
 }
-function saveRecent(r) { localStorage.setItem("mdview.recent", JSON.stringify(r.slice(0, MAX_RECENT))); renderRecent(); }
+function saveRecent(r) { store("mdview.recent", JSON.stringify(r.slice(0, MAX_RECENT))); renderRecent(); }
 function addRecent(uri, name) {
   if (!isNative && uri.startsWith("web:")) return;
   if (doc.folder?.github) name = doc.folder.name + " / " + name;
@@ -836,9 +879,18 @@ function saveDraft() {
   clearTimeout(draftTimer);
   draftTimer = setTimeout(writeDraft, 800);
 }
+const draftKey = () => doc.uri ? "draft:" + doc.uri : doc.newKey;
+// Every new file has its own draft, so a second one (or shared text) can't replace one never answered for.
+const newDrafts = () => Object.keys(localStorage).filter(k => /^draft:new(:\d+)?$/.test(k)).sort();
+const freeKey = () => newDrafts().length ? "draft:new:" + Date.now() : "draft:new";
+function dropDiscarded() {
+  if (doc.open && !doc.unanswered && doc.discarded === text()) localStorage.removeItem(draftKey());
+  doc.discarded = null;
+}
 function writeDraft() {
   clearTimeout(draftTimer);
-  const key = "draft:" + (doc.uri || "new");
+  if (doc.unanswered) return;
+  const key = draftKey();
   try {
     if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
     else localStorage.removeItem(key);
@@ -852,12 +904,14 @@ async function offerDraft() {
   const d = readDraft(key);
   if (!d || typeof d.text !== "string" || d.text === doc.saved) { localStorage.removeItem(key); return; }
   const base = draftBase(d, doc.saved);
+  doc.unanswered = true;
   const ok = await ask("Unsaved changes", `You have changes to ${doc.name} from ${ago(d.t)} that were never saved.` +
     (base === doc.base ? "" : " The file has changed since then. If you restore them, Save asks before replacing the newer version."),
     ["Discard", "Restore"]);
-  if (ok < 0 || id !== doc.id) return;   // no answer, or another document is open now: keep the draft
+  if (ok < 0 || id !== doc.id) return;   // no answer (asked again at the next edit), or another document is open now
+  doc.unanswered = false;
   if (ok === 1) { doc.base = base; el.editor.value = d.text; renderedText = null; updateTitle(); if (doc.mode !== "edit") render(); }
-  else localStorage.removeItem(key);
+  else writeDraft();   // removes it, or replaces it with what was typed since
 }
 
 // ---------- opening and saving ----------
@@ -865,13 +919,22 @@ async function confirmLeave() {
   if (!isDirty()) return true;
   const c = await ask("Save changes?", `${doc.name} has unsaved changes.`, ["Cancel", "Discard", "Save"]);
   if (c === 2) return await save() && !isDirty();   // typed while it was saving: stay
-  if (c === 1) { if (doc.uri) localStorage.removeItem("draft:" + doc.uri); return true; }
+  if (c === 1) { doc.discarded = text(); return true; }   // the draft goes when the document does
   return false;
 }
+// Reads the file that takes this one's place. Null: the user stays, or something else was opened while it was read.
+let opening = 0;
+async function load(read) {
+  if (!(await confirmLeave())) return null;
+  const mine = ++opening, { id } = doc, before = text();
+  const file = await read();
+  if (mine !== opening || id !== doc.id) return null;
+  if (text() !== before && !(await confirmLeave())) return null;   // typed while it was read
+  return mine === opening ? file : null;
+}
 async function openPicker() {
-  if (!(await confirmLeave())) return;
   try {
-    const f = await MdFile.pick();
+    const f = await load(() => MdFile.pick());
     if (f && f.uri) showDoc(f);
   } catch (e) {
     if (!/cancel/i.test(String(e && e.message))) toast("Could not open the file: " + msg(e));
@@ -880,9 +943,9 @@ async function openPicker() {
 async function openRecent(it) {
   if (it.folder?.github) return openPath(it.folder);
   if (doc.open && doc.uri === it.uri) return;
-  if (!(await confirmLeave())) return;
   try {
-    showDoc({ ...await MdFile.read({ uri: it.uri }), folder: it.folder });
+    const file = await load(() => MdFile.read({ uri: it.uri }));
+    if (file) showDoc({ ...file, folder: it.folder });
   } catch (e) {
     const c = await ask("Can't open " + it.name, "It may have been moved or deleted, or access was taken away. " + msg(e),
       ["Keep in list", "Remove"]);
@@ -893,11 +956,18 @@ async function newDoc() {
   if (!(await confirmLeave())) return;
   showDoc({ uri: null, name: "untitled.md", text: "" }, { mode: "edit" });
   const { id } = doc;
-  const d = readDraft("draft:new");
-  if (d && d.text) {
-    const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
-    if (c < 0 || id !== doc.id) return;
-    if (c === 1) { el.editor.value = d.text; updateTitle(); } else localStorage.removeItem("draft:new");
+  for (const key of newDrafts()) {
+    const d = readDraft(key);
+    if (d && d.text) {
+      const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
+      if (c < 0 || id !== doc.id) return;
+      if (c === 1) {
+        doc.newKey = key; el.editor.value = d.text; updateTitle(); rememberSession();
+        if (document.body.dataset.mode === "split") render();
+        break;
+      }
+    }
+    localStorage.removeItem(key);
   }
   el.editor.focus();
 }
@@ -927,7 +997,8 @@ async function saveDoc() {
   if (uri && doc.writable !== false) {
     let question = null;
     try {
-      const { text: disk } = await readAgain(uri);
+      const file = await readAgain(uri), disk = file.text;
+      if (id === doc.id) keepFormat(file);
       if (changedOnDisk(doc.base, disk, text())) question = saveQuestion(doc.name);
     } catch (e) { question = saveQuestion(doc.name, msg(e)); }
     if (id !== doc.id) return false;
@@ -938,7 +1009,7 @@ async function saveDoc() {
     }
     const t = text();
     try {
-      await MdFile.write({ uri, text: t });
+      await MdFile.write({ uri, text: withNewline(t, doc.newline), encoding: doc.encoding });
       if (id !== doc.id) return true;   // t is saved; the document open now has its own state
       doc.saved = t; doc.base = textId(t); doc.writable = true;
       writeDraft();   // removes the draft, or keeps what was typed while saving
@@ -954,12 +1025,14 @@ async function saveDoc() {
 }
 async function saveAs() {
   const t = text();
-  const { id } = doc, old = doc.uri || "new";
+  const { id } = doc, old = draftKey();
   try {
-    const f = await MdFile.saveAs({ name: doc.name || "untitled.md", text: t });
+    const f = await MdFile.saveAs({ name: doc.name || "untitled.md", text: withNewline(t, doc.newline) });
     if (!f || !f.uri) return false;
     if (id !== doc.id) return true;   // t is saved; the document open now has its own state
-    localStorage.removeItem("draft:" + old);
+    if (!doc.unanswered) localStorage.removeItem(old);
+    doc.unanswered = false;
+    doc.encoding = "";   // copies are UTF-8
     doc.id++; doc.base = textId(t);
     doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
     if (doc.folder?.github) historyStack.length = 0;
@@ -969,6 +1042,7 @@ async function saveAs() {
     render(true);
     addRecent(doc.uri, doc.name);
     locateDoc();
+    writeDraft();   // what was typed while it was saved
     updateTitle(); toast("Saved as " + doc.name);
     return true;
   } catch (e) {
@@ -984,10 +1058,10 @@ async function checkDisk() {
   if (!uri || doc.folder?.github || saving?.id === id || checking === id) return;
   checking = id;
   try {
-    const { text: disk } = await MdFile.read({ uri });
+    const file = await MdFile.read({ uri }), disk = file.text;
     if (id !== doc.id || base !== doc.base || saving?.id === id) return;
     const action = returnAction({ base, disk, mine: text(), dirty: isDirty(), warned: doc.warned });
-    if (action === "reload") reloadDoc(disk);
+    if (action === "reload") { keepFormat(file); reloadDoc(disk); }
     else if (action === "warn") {
       doc.warned = textId(disk);
       toast(`Another app changed ${doc.name}. Your unsaved edits are kept.`);
@@ -1019,6 +1093,7 @@ async function reloadDoc(disk) {
   el.preview.scrollTop = top;
   restoring = null;
 }
+const openUrl = url => MdFile.openUrl({ url }).catch(e => toast(msg(e)));
 function msg(e) { return (e && (e.message || e.errorMessage)) || String(e); }
 
 // ---------- find and replace ----------
@@ -1099,7 +1174,7 @@ function runFind(fromStart) {
     findState.matches = r.matches;
     res = { n: r.matches.length, more: r.more, error: r.error };
   }
-  if (res.error) { el.fcount.textContent = res.error; el.fcount.classList.add("err"); return; }
+  if (res.error) { findState.cur = -1; el.fcount.textContent = res.error; el.fcount.classList.add("err"); return; }
   el.fcount.classList.remove("err");
   if (!res.n) { findState.cur = -1; el.fcount.textContent = findState.q ? "No results" : ""; return; }
   let c = 0;
@@ -1115,11 +1190,12 @@ function runFind(fromStart) {
   goFind(c, res.more);
 }
 // The text changed: the old match positions no longer fit.
-function refreshMatches() {
-  if (!findState.open || !findState.q || doc.mode === "view") return;
-  const r = findAll(text(), findState.q, findState);
-  findState.matches = r.matches; findState.cur = -1;
-  el.fcount.textContent = r.matches.length ? `${r.matches.length} found` : "No results";
+function refreshMatches(preview = false) {
+  if (!findState.open || !findState.q || (doc.mode === "view" && !preview)) return;
+  const n = doc.mode === "view" ? findInPreview().n
+    : (findState.matches = findAll(text(), findState.q, findState).matches).length;
+  findState.cur = -1;
+  el.fcount.textContent = n ? `${n} found` : "No results";
 }
 function goFind(i, more) {
   const n = doc.mode === "view" ? findState.marks.length : findState.matches.length;
@@ -1142,7 +1218,7 @@ function goFind(i, more) {
 function replaceOne() {
   if (doc.mode !== "edit" || findState.cur < 0) return;
   const [a, b] = findState.matches[findState.cur];
-  const rep = expandReplacement(text().slice(a, b));
+  const rep = replacement(text())(a, b);
   el.editor.focus();
   el.editor.setSelectionRange(a, b);
   insertText(rep);
@@ -1151,30 +1227,35 @@ function replaceOne() {
 }
 function replaceAll() {
   if (doc.mode !== "edit" || !findState.matches.length) return;
-  const t = text();
-  let out = "", last = 0;
-  for (const [a, b] of findState.matches) { out += t.slice(last, a) + expandReplacement(t.slice(a, b)); last = b; }
-  out += t.slice(last);
-  const n = findState.matches.length, top = el.editor.scrollTop, caret = el.editor.selectionStart;
+  const { regex, caseSensitive } = findState;
+  const t = text(), { matches } = findAll(t, findState.q, { regex, caseSensitive, limit: Infinity });   // not only those listed
+  const first = matches[0][0], end = matches[matches.length - 1][1], replace = replacement(t);
+  let out = "", last = first;
+  for (const [a, b] of matches) { out += t.slice(last, a) + replace(a, b); last = b; }
+  const top = el.editor.scrollTop, length = t.length - (end - first) + out.length;
+  const caret = Math.min(el.editor.selectionStart, length);
   el.editor.focus();
-  el.editor.select();
+  el.editor.setSelectionRange(first, end);
   insertText(out);   // one undo step
-  el.editor.setSelectionRange(Math.min(caret, out.length), Math.min(caret, out.length));
+  el.editor.setSelectionRange(caret, caret);
   el.editor.scrollTop = top;
   runFind(false);
-  toast(`Replaced ${n}`);
+  toast(`Replaced ${matches.length}`);
 }
-function expandReplacement(matched) {
-  const rep = el.fr.value;
-  if (!findState.regex) return rep;
-  const r = findAll(matched, findState.q, { regex: true, caseSensitive: findState.caseSensitive });
-  return r.re ? matched.replace(new RegExp(r.re.source, r.re.flags.replace("g", "")), rep) : rep;
+function replacement(t) {
+  const rep = el.fr.value, { regex, caseSensitive } = findState;
+  if (!regex) return () => rep;
+  const expand = replacer(t, findAll(t, findState.q, { regex, caseSensitive, limit: 1 }).re, rep);
+  return (a, b) => expand(a) ?? t.slice(a, b);
 }
 
 // ---------- editor helpers ----------
 function insertText(s) {
-  // execCommand keeps the textarea's own undo history; fall back to setRangeText.
-  if (!document.execCommand("insertText", false, s)) {
+  // execCommand keeps the textarea's own undo history; fall back to setRangeText. Its time grows with the square of
+  // the number of lines (2,000 lines: seconds, 6,000: minutes), so a long text goes in without undo.
+  let lines = 0;
+  for (let i = s.indexOf("\n"); i >= 0 && lines <= 500; i = s.indexOf("\n", i + 1)) lines++;
+  if (lines > 500 || !document.execCommand("insertText", false, s)) {
     el.editor.setRangeText(s, el.editor.selectionStart, el.editor.selectionEnd, "end");
     el.editor.dispatchEvent(new Event("input"));
   }
@@ -1255,7 +1336,7 @@ async function checkUpdates(manual) {
     } else if (manual) {
       toast(`mdview ${VERSION} is the latest version`);
     }
-    localStorage.setItem("mdview.lastCheck", String(Date.now()));
+    store("mdview.lastCheck", String(Date.now()));
   } catch (e) {
     if (manual) toast("Could not check for updates: " + msg(e));
   }
@@ -1265,8 +1346,8 @@ async function showUpdate() {
   const notes = latest.notes ? latest.notes.slice(0, 1500) : "";
   const c = await ask(`mdview ${latest.version} is available`, `You have ${VERSION}.` + (notes ? "\n\n" + notes : ""),
     latest.download ? ["Later", "Release page", "Download"] : ["Later", "Release page"], { pre: true });
-  if (c === 2) MdFile.openUrl({ url: latest.download });
-  else if (c === 1) MdFile.openUrl({ url: latest.page });
+  if (c === 2) openUrl(latest.download);
+  else if (c === 1) openUrl(latest.page);
 }
 function maybeCheck() {
   if (!settings.checkUpdates) return;
@@ -1324,8 +1405,8 @@ function toast(s) {
 function about() {
   ask("mdview " + VERSION, "Markdown viewer and editor.\nAlso on Linux, Windows and macOS.\n\nMIT license. " + REPO,
     ["Close", "Report an issue", "Website"], { pre: true }).then((c) => {
-    if (c === 2) MdFile.openUrl({ url: REPO });
-    else if (c === 1) MdFile.openUrl({ url: REPO + "/issues" });
+    if (c === 2) openUrl(REPO);
+    else if (c === 1) openUrl(REPO + "/issues");
   });
 }
 
@@ -1337,11 +1418,13 @@ async function onBack() {
   if (findState.open) return closeFind();
   if (doc.open && doc.mode === "edit" && doc.uri) return setMode("view");
   if (doc.open && historyStack.length) {
-    if (!(await confirmLeave())) return;
-    const previous = historyStack.pop();
+    let previous;
     try {
-      const file = previous.folder?.github ? await readFolderFile(previous.folder) : await MdFile.read({ uri: previous.uri });
-      showDoc({ ...file, folder: previous.folder }, { navigating: true, mode: "view" });
+      const file = await load(() => {
+        previous = historyStack.pop();
+        return previous.folder?.github ? readFolderFile(previous.folder) : MdFile.read({ uri: previous.uri });
+      });
+      if (file) showDoc({ ...file, folder: previous.folder }, { navigating: true, mode: "view" });
     } catch (e) { toast(msg(e)); }
     return;
   }
@@ -1386,7 +1469,7 @@ function wire() {
   $("#d-saveas").onclick = () => { closeDrawer(); once(saveAs); };
   $("#d-close").onclick = async () => { closeDrawer(); if (doc.open && await confirmLeave()) closeDoc(); };
   $("#d-replace").onclick = () => { closeDrawer(); if (doc.open) { if (doc.mode !== "edit") setMode("edit"); openFind(true); } };
-  $("#d-privacy").onclick = () => { closeDrawer(); MdFile.openUrl({ url: REPO + "/blob/main/PRIVACY.md" }); };
+  $("#d-privacy").onclick = () => { closeDrawer(); openUrl(REPO + "/blob/main/PRIVACY.md"); };
   $("#d-about").onclick = () => { closeDrawer(); about(); };
   for (const b of document.querySelectorAll("[data-theme-set]")) b.onclick = () => { setSetting("theme", b.dataset.themeSet); syncSettingsUi(); };
   $("#s-size-dn").onclick = () => { setSetting("textSize", Math.max(60, settings.textSize - 10)); syncSettingsUi(); };
@@ -1402,6 +1485,7 @@ function wire() {
   $("#s-openedit").onchange = (e) => setSetting("openInEdit", e.target.checked);
 
   el.editor.addEventListener("input", () => {
+    if (doc.unanswered && el.dialog.hidden) offerDraft();
     if (isDirty() !== sessionDirty) writeDraft(); else saveDraft();
     updateTitle();
     if (document.body.dataset.mode === "split") scheduleRender();
@@ -1422,7 +1506,7 @@ function wire() {
   el.fq.addEventListener("input", () => runFind(true));
   el.fq.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); goFind(findState.cur + (e.shiftKey ? -1 : 1)); } });
   $("#f-next").onclick = () => goFind(findState.cur + 1);
-  $("#f-prev").onclick = () => goFind(findState.cur - 1);
+  $("#f-prev").onclick = () => goFind(Math.max(findState.cur, 0) - 1);
   $("#f-close").onclick = closeFind;
   $("#f-case").onclick = (e) => { findState.caseSensitive = !findState.caseSensitive; e.currentTarget.classList.toggle("on", findState.caseSensitive); runFind(true); };
   $("#f-regex").onclick = (e) => { findState.regex = !findState.regex; e.currentTarget.classList.toggle("on", findState.regex); runFind(true); };
@@ -1439,13 +1523,13 @@ function wire() {
       }, () => toast("Could not copy"));
       return;
     }
-    const a = e.target.closest("a"); if (!a) return;
+    const a = e.target.closest("a, area"); if (!a) return;
     const h = (a.getAttribute("href") || "").trim();
     e.preventDefault();
     if (h.startsWith("#")) {
       try { jumpTo(decodeURIComponent(h.slice(1))); } catch { toast("Invalid link"); }
     } else if (/^(https?|mailto|tel):/i.test(h)) {
-      MdFile.openUrl({ url: h });
+      openUrl(h);
     } else if (h && !/^(?:[a-z][a-z0-9+.-]*:|[/?])/i.test(h)) {
       followLink(h);
     }
@@ -1488,10 +1572,10 @@ function openIncoming(f) {
 async function restoreSession() {
   const session = readDraft(SESSION);
   if (!session) return;
-  const { uri, name, folder, mode, dirty } = session;
+  const { uri, name, folder, mode, dirty, newKey = "draft:new" } = session;
   if (folder?.github) return; // Reconnect only on explicit user action.
-  const draft = dirty && readDraft("draft:" + (uri || "new"));
-  let file = { name, text: "" };
+  const draft = dirty && readDraft(uri ? "draft:" + uri : newKey);
+  let file = { name, text: "", newKey: uri ? "" : newKey };
   if (uri) {
     try {
       file = await MdFile.read({ uri });
@@ -1543,7 +1627,7 @@ async function start() {
 window.mdviewTest = {
   shareDoc, snapshotHtml,
   simulateCrashRestart: incoming => launch(true, incoming),
-  MdFile, confirmLeave, checkDisk,
+  MdFile, confirmLeave, checkDisk, onBack,
   showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings,
 };
 start();

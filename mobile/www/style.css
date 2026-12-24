@@ -207,6 +207,9 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
 #outline button { overflow-wrap: anywhere; }
 #outline [aria-current] { background: var(--code); font-weight: 600; }
 
+/* A document's own HTML (position: fixed, z-index) stays inside the preview, never over the app's buttons. */
+@media screen { #preview { contain: layout paint; } }
+
 /* Lay out fonts and diagrams even when the phone editor hides the preview. */
 @media screen {
   .printing body[data-mode="edit"] #preview {
