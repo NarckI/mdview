@@ -106,6 +106,7 @@ export function githubClient(token = "", request = fetch) {
       };
       trees.set(tree, {
         folder: { tree, name: repo, github: true },
+        paths,
         first({ path, blob }) {
           const prefix = path.length ? path.join("/") + "/" : "";
           if (blob) {

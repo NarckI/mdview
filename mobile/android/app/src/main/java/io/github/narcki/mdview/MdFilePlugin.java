@@ -384,14 +384,16 @@ public class MdFilePlugin extends Plugin {
         io.execute(() -> {
             try {
                 Uri tree = Uri.parse(call.getString("tree"));
-                Entry folder = walk(tree, call.getArray("path"));
+                // A search through the tree gives the id from the parent's list, or each folder would be found from the root.
+                String id = call.getString("id");
+                Entry folder = id != null ? new Entry(id, "", true, 0) : walk(tree, call.getArray("path"));
                 if (!folder.dir) throw new IOException("Not found");
                 List<Entry> items = children(tree, folder.id);
                 items.sort((a, b) -> a.dir == b.dir ? a.name.compareToIgnoreCase(b.name) : a.dir ? -1 : 1);
                 JSArray entries = new JSArray();
                 for (Entry item : items) {
                     if (item.name.startsWith(".") || (!item.dir && !item.name.matches("(?i).*\\.(md|markdown|mdown|mkd|txt)$"))) continue;
-                    entries.put(new JSObject().put("name", item.name).put("dir", item.dir).put("size", item.size));
+                    entries.put(new JSObject().put("name", item.name).put("dir", item.dir).put("size", item.size).put("id", item.id));
                 }
                 call.resolve(new JSObject().put("entries", entries));
             } catch (Exception e) { call.reject(message(e)); }

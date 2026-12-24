@@ -6,7 +6,8 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, replacer, parseRelease, newer } from "./render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, replacer, parseRelease, newer, plainHref } from "./render.js";
+import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 
@@ -382,10 +383,48 @@ async function followLink(href) {
       ["Cancel", "Open folder"]);
     if (choice !== 1 || !(await openFolder(true))) return;
   }
+  if (noteLink(href)) return followNote(href);
   const target = resolveRel(doc.folder.path.slice(0, -1), href);
   if (!target) return toast(`Can't find ${href} in this folder.`);
   if (!isMarkdownName(target.path[target.path.length - 1])) return toast("mdview only opens Markdown files.");
   await openPath({ ...doc.folder, path: target.path }, href, target.fragment);
+}
+
+// A [[Note]] link. Like Obsidian, the note is found by name if it isn't next to this file, anywhere in the open
+// folder or repository. In a big folder that takes a while: another tap, leaving the document or editing it ends it.
+let looking = null;
+async function followNote(href) {
+  const { folder, id, mode } = doc, { name, fragment } = noteLink(href), title = name.join("/");
+  if (looking?.href === href && !looking.stop()) return;   // tapped again: it goes on
+  const before = opening, panel = browsing;
+  const mine = { href, stop: () => looking !== mine || doc.id !== id || doc.mode !== mode || doc.folder?.tree !== folder.tree ||
+    opening !== before || browsing !== panel };
+  looking = mine;
+  const message = `Looking for ${title}…`, slow = setTimeout(() => { if (!mine.stop()) toast(message, true); }, 700);
+  let path, more;
+  try {
+    const here = resolveRel(folder.path.slice(0, -1), href)?.path;
+    if (folder.github) {
+      const { paths } = await repository(folder.tree);
+      path = here && paths.includes(here.join("/")) ? here : findRepoNote(name, paths);
+    } else {
+      const list = async (at) => (await MdFile.listFolder({ tree: folder.tree, ...at })).entries;
+      if (here && await noteAt(here, list)) path = here;
+      else if (!mine.stop()) ({ path, more } = await findNote(name, list, mine));
+    }
+    if (mine.stop()) return;
+    if (!path) toast(`No note called ${title} ${folder.github ? "in this repository" : more ? "in the part of this large folder that was searched" : "was found"}.`);
+  } catch (e) {
+    if (!mine.stop()) toast(msg(e));
+    return;
+  } finally {
+    clearTimeout(slow);
+    if (el.toast.textContent === message) el.toast.classList.remove("show");
+    if (looking === mine) looking = null;
+  }
+  if (!path) return;
+  if (path.join("/") === folder.path.join("/")) return jumpTo(fragment);   // stay: loading it again would drop edits
+  await openPath({ ...folder, path }, title, fragment);
 }
 
 function loadImages(root) {
@@ -627,6 +666,7 @@ function snapshotHtml() {
   for (const node of copy.querySelectorAll("button.btn-copy, .mermaid-msg, script")) node.remove();
   for (const attr of ["id", "name"]) for (const node of copy.querySelectorAll(`[${attr}^="${DOC_ID}"]`))
     node.setAttribute(attr, node.getAttribute(attr).slice(DOC_ID.length));
+  for (const a of copy.querySelectorAll("a[href]")) a.setAttribute("href", plainHref(a.getAttribute("href")));
   for (const mark of copy.querySelectorAll("mark.mdfind")) mark.replaceWith(...mark.childNodes);
   for (const block of copy.querySelectorAll(".mermaid-block")) {
     if (!block.querySelector("svg")) block.classList.remove("mermaid-done");
@@ -1396,11 +1436,11 @@ function finishDialog(i) {
   if (r) r(i);
 }
 let toastTimer = 0;
-function toast(s) {
+function toast(s, stay = false) {
   el.toast.textContent = s;
   el.toast.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.toast.classList.remove("show"), 2600);
+  if (!stay) toastTimer = setTimeout(() => el.toast.classList.remove("show"), 2600);
 }
 function about() {
   ask("mdview " + VERSION, "Markdown viewer and editor.\nAlso on Linux, Windows and macOS.\n\nMIT license. " + REPO,

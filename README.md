@@ -52,7 +52,7 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - A file with unsaved edits is never replaced silently: if another program changed it meanwhile, mdview asks before
   saving over the newer version (desktop and Android).
 - Obsidian-style links: `[[Note]]`, `[[folder/Note#Heading]]` and `[[Note|label]]` open the note, also when it is in
-  another folder of the vault, repository or open folder (desktop). `[[#Heading|label]]` jumps within the file
+  another folder of the vault, repository or open folder (desktop and Android). `[[#Heading|label]]` jumps within the file
 - GitHub extras: task lists, `~~strikethrough~~`, bare `https://` links, footnotes (`[^1]`), and YAML front
   matter shown as a small table. Footnotes share one numbered list even in large files.
 - Turn off **Show front matter** in Preferences or Android settings to hide the table in preview,
@@ -284,6 +284,8 @@ plus a small native plugin for files. It is one document at a time rather than t
   and its subfolders. Relative Markdown links and images work inside that tree. Back returns to the previous file.
   To forget a folder and release access, tap **✕** beside it. If you opened a file separately, tap a relative link
   or image placeholder to grant access. Some file providers require reopening the file through **Folders**.
+- `[[Note]]` links work there too: mdview looks next to the file first, then for a note with that name anywhere in the
+  open folder or GitHub repository. In a very large folder it stops after 2,000 subfolders or 20,000 entries.
 - Large-file mode and editor colouring are still unavailable.
 
 Build it (needs Node 22, JDK 21 and the Android SDK):

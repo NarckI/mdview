@@ -1,5 +1,5 @@
 // Markdown -> HTML, matching the desktop app: GitHub-style heading ids, fenced code with colours only when
-// a language is named (no guessing), tables, Obsidian [[#Heading|label]] links. Pure: runs in Node tests.
+// a language is named (no guessing), tables, Obsidian [[Note]] and [[#Heading|label]] links. Pure: runs in Node tests.
 import MarkdownIt from "markdown-it";
 import hljs from "highlight.js/lib/common";
 
@@ -97,6 +97,60 @@ function renderMd(src) {
   const html = md.render(src, env);
   return html + footnoteList(env);
 }
+
+// [[Note]], [[folder/Note#Heading]], [[Note|label]], like the desktop's WikiLink (same expression). Not ![[embeds]],
+// [[1]](url), [[1]][ref], x[[i]] or shell tests ([[ -f x ]]). In a table markdown-it has already made "\|" a "|".
+const WIKI = /(?<![!\[\p{L}\p{N}_\\])\[\[(?![\s#])([^\[\]|\n\\]+)(?:\\?\|([^\[\]\n]*))?\]\](?!\(|\]|\[(?!\[))/uy;
+const WIKI_FILE = /\.(md|markdown|txt|html?|pdf|png|jpe?g|gif|svg|webp)$/i;
+// [address, label] of a [[target|label]], or null if it isn't a link. "?wiki" tells the tap that the note may be in
+// another folder (see followNote in app.js).
+export function wikiHref(target, label) {
+  const hash = target.indexOf("#");
+  let name = (hash < 0 ? target : target.slice(0, hash)).trim().replace(/^\/+/, "");
+  // [[^1]] is a footnote, [[1]] and [[1, 3-5]] citations; [[2026-12-24]] is a daily note
+  if (!name || "^:".includes(name[0]) || (/^[\p{Nd}\s,;–-]+$/u.test(name) && !/^\p{Nd}{4}-\p{Nd}\p{Nd}-\p{Nd}\p{Nd}$/u.test(name))) return null;
+  if (!WIKI_FILE.test(name)) name += ".md";
+  let href;
+  try {
+    href = encodeURIComponent(name).replace(/%2F/g, "/").replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  } catch { return null; }   // half an emoji
+  if (/\.(md|markdown)$/i.test(name)) href += "?wiki";
+  const heading = hash < 0 ? "" : target.slice(hash + 1);
+  if (heading.trim()) href += "#" + ghSlug(heading.split("#").pop());
+  return [href, (label || "").trim() || target.trim().replace(/#/g, " > ")];
+}
+// Shared files have ordinary links: "?wiki" means nothing outside the app.
+export const plainHref = (href) => href.replace(/^(?!\/\/)([^":?#]*)\?wiki(?=#|$)/, "$1");
+// Whether a code span starts inside src[start, end) and ends after it: code goes before links.
+function codeCrosses(src, start, end) {
+  for (let i = src.indexOf("`", start); i >= 0 && i < end; i = src.indexOf("`", i)) {
+    let n = 1;
+    while (src[i + n] === "`") n++;
+    const rest = src.slice(i + n, end + 1000);   // far enough: a paragraph can hold hundreds of links
+    const close = new RegExp("(?<!`)`{" + n + "}(?!`)").exec(rest);
+    if (close && i + n + close.index >= end) return true;
+    i += n + (close ? close.index + n : 0);
+  }
+  return false;
+}
+md.inline.ruler.before("link", "wiki", (state, silent) => {
+  const { src, pos } = state;
+  // silent: markdown-it looks for the end of a link's label, and "[see [[Note]] now](url)" is one link.
+  if (silent || state.linkLevel > 0 || src[pos] !== "[" || src[pos + 1] !== "[") return false;
+  WIKI.lastIndex = pos;
+  const m = WIKI.exec(src);
+  if (!m || pos + m[0].length > state.posMax || codeCrosses(src, pos, pos + m[0].length)) return false;
+  const refs = state.env.references, link = wikiHref(m[1], m[2]);
+  if (!link || (refs && md.utils.normalizeReference(m[1]) in refs)) return false;   // [ref]: address
+  state.push("link_open", "a", 1).attrs = [["href", link[0]]];
+  for (const [all, , code] of link[1].matchAll(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|`+|[^`]+/g)) {
+    const part = state.push(code ? "code_inline" : "text", code ? "code" : "", 0);   // like the desktop: only code is formatted
+    part.content = code ?? all;
+  }
+  state.push("link_close", "a", -1);
+  state.pos += m[0].length;
+  return true;
+});
 
 // ~~strikethrough~~ is on in markdown-it by default.
 
