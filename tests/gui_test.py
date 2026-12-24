@@ -680,6 +680,30 @@ def folder_test(w):
     w.close_doc(doc)
 
 
+def search_test(w):
+    from types import SimpleNamespace
+    from search_checks import search_checks
+    tree = w.search_tree
+
+    def nodes():
+        for top in tree.get_model():
+            yield top
+            yield from top.iterchildren()
+
+    def selected(d):
+        return d.buffer.get_text(*d.buffer.get_selection_bounds(), True) if d.buffer.get_has_selection() else ""
+
+    def look():
+        w.folder_check = 0
+        w.poll()
+
+    ui = SimpleNamespace(rows=lambda: [(row[0], row[2]) for row in nodes()], look=look, selected=selected,
+                         activate=lambda n: tree.row_activated(next(r.path for r in nodes() if r[2] == n), tree.get_column(0)),
+                         insert=lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+                         enabled=lambda x: x.get_sensitive(), clean=lambda d: setattr(d, "dirty", False))
+    search_checks(w, M, D, check, until, js, ui)
+
+
 def reading_test(w):
     path = os.path.join(D, "reading.md")
     with open(path, "w") as f:
@@ -995,6 +1019,20 @@ def comment_keys_test(w):
     comment_key_checks(w, M, D, check, until, js, key, w.findbar.get_visible, clipboard)
 
 
+def search_keys_test(w):
+    from search_checks import search_key_checks
+    names = {"Esc": "Escape"}
+
+    def key(widget, k):
+        *mods, name = k.split("+")
+        mask = (("Ctrl" in mods) * Gdk.ModifierType.CONTROL_MASK) | (("Shift" in mods) * Gdk.ModifierType.SHIFT_MASK)
+        press(widget, Gdk.keyval_from_name(names.get(name, name)), mask)
+        pump(0.03)
+
+    w.present()
+    search_key_checks(w, D, check, until, key, lambda x: w.get_focus() is x, lambda x: x.get_accessible().get_name())
+
+
 def page_test(w):
     from page_checks import page_checks
 
@@ -1012,11 +1050,11 @@ def page_test(w):
 
 
 # (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
-# parts at the same time, each in its own process. keyboard_checks and comment_keys_test need the focus and
+# parts at the same time, each in its own process. keyboard_checks, comment_keys_test and search_keys_test need the focus and
 # doc_files_test opens real windows that would take it, so those stay in one part.
 SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test), (3, page_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
-            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (4, comments_test),
+            (3, new_reading_test), (2, github_test), (1, comment_keys_test), (1, search_keys_test), (2, search_test), (4, comments_test),
             (3, page_race_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 
@@ -1024,7 +1062,7 @@ PART = os.environ.get("MDVIEW_GTK_PART")
 def fake_main():
     w = [x for x in Gtk.Window.list_toplevels() if hasattr(x, "docs")][0]
     sections = [test for part, test in SECTIONS if PART in (None, str(part))]
-    shown = [test for test in (keyboard_checks, comment_keys_test) if test in sections]
+    shown = [test for test in (keyboard_checks, comment_keys_test, search_keys_test) if test in sections]
     if OFFSCREEN and shown:   # the only sections that need the window on the screen
         w.set_opacity(0)
         _show(w)
