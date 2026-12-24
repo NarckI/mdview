@@ -4,6 +4,15 @@
 // Line endings as the editor's textarea gives them back.
 export const editorText = text => String(text ?? "").replace(/\r\n?/g, "\n");
 
+// The line ending most lines have, and a text from the editor with that ending again.
+export function newlineOf(text) {
+  const t = String(text ?? ""), count = { "\n": 0, "\r\n": 0, "\r": 0 };
+  for (let i = t.indexOf("\n"); i >= 0; i = t.indexOf("\n", i + 1)) count[t[i - 1] === "\r" ? "\r\n" : "\n"]++;
+  for (let i = t.indexOf("\r"); i >= 0; i = t.indexOf("\r", i + 1)) if (t[i + 1] !== "\n") count["\r"]++;
+  return count["\r\n"] > count["\n"] && count["\r\n"] >= count["\r"] ? "\r\n" : count["\r"] > count["\n"] ? "\r" : "\n";
+}
+export const withNewline = (text, newline) => newline === "\n" ? text : text.replaceAll("\n", newline);
+
 // A short fingerprint of a text (length + 53-bit hash), small enough to keep in a draft.
 export function textId(text) {
   const t = editorText(text);

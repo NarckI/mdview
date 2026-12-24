@@ -57,7 +57,7 @@ md.block.ruler.before("reference", "footnote_def", (state, startLine, endLine, s
     if (j >= endLine || state.sCount[j] - state.blkIndent < 4) break;
     while (l < j) { lines.push(""); l++; }
   }
-  const notes = state.env.footnotes || (state.env.footnotes = {});
+  const notes = state.env.footnotes || (state.env.footnotes = Object.create(null));   // no "constructor" key
   if (!(m[1] in notes)) notes[m[1]] = lines.join("\n");
   state.line = l;
   return true;
@@ -86,7 +86,7 @@ function footnoteList(env) {
   const order = env.fnOrder || [];
   if (!order.length) return "";
   const items = order.map((label) => {
-    const inner = md.render(env.footnotes[label], { footnotes: {} }).replace(/ data-line="\d+"/g, "");
+    const inner = md.render(env.footnotes[label], { footnotes: Object.create(null) }).replace(/ data-line="\d+"/g, "");
     const back = ` <a class="footnote-backref" href="#fnref:${encodeURIComponent(label)}">&#8617;</a>`;
     const html = /<\/p>\s*$/.test(inner) ? inner.replace(/<\/p>\s*$/, back + "</p>\n") : inner + back;
     return `<li id="${escapeHtml("fn:" + label)}">${html}</li>\n`;
@@ -120,13 +120,18 @@ md.inline.ruler.before("escape", "math", (state, silent) => {
     tex = m[2].trim(); end = i + m[0].length;
   } else {
     if (isAlnum(s[i - 1]) || i + 1 >= max || /\s/.test(s[i + 1])) return false;
+    // Whether a later $ can close doesn't depend on where the formula starts, so one failed search covers them all.
+    if (i >= state.mathFrom && i < state.mathNone) return false;
     let j = i + 1;
+    const eol = s.indexOf("\n", i);
     for (;;) {
+      const last = j;
       j = s.indexOf("$", j);
-      if (j < 0 || j >= max || s.slice(i, j).includes("\n")) return false;
+      if (j < 0 || (eol >= 0 && j > eol)) { state.mathFrom = i; state.mathNone = last; return false; }
+      if (j >= max) return false;
       if (s[j - 1] === "\\") { j++; continue; }
       if (/\s/.test(s[j - 1]) || isAlnum(s[j + 1]) || s[j + 1] === "$") {
-        if (/\d/.test(s[j + 1] || "")) return false;   // "$5 and $10": the second $ opens nothing either
+        if (/\d/.test(s[j + 1] || "")) { state.mathFrom = i; state.mathNone = j; return false; }   // "$5 and $10"
         j++; continue;
       }
       break;
@@ -218,7 +223,7 @@ md.core.ruler.push("task_lists", (state) => {
 
 // YAML front matter at the very start ("---", "key: value" lines, "---" or "..."), like the desktop's
 // front_matter(): [rows, lines it takes] or null. A value keeps its indented / "- item" lines.
-const FRONT_KEY = /^[\w"'][^:\n]*:(?:[ \t]|$)/;
+const FRONT_KEY = /^[\p{L}\p{N}_"'][^:\n]*:(?:[ \t]|$)/u;   // like Python's \w, any script
 function dedent(s) {
   const ls = s.split("\n");
   const ind = Math.min(...ls.filter((l) => l.trim()).map((l) => l.match(/^[ \t]*/)[0].length));
@@ -297,11 +302,31 @@ export function findAll(text, query, { regex = false, caseSensitive = false, lim
   const matches = [];
   let m;
   while ((m = re.exec(text))) {
-    if (m[0].length === 0) { re.lastIndex++; continue; }
+    if (m[0].length === 0) {   // a whole character on: from inside an emoji the "u" flag goes back to its start
+      re.lastIndex = m.index + (text.codePointAt(m.index) > 0xffff ? 2 : 1);
+      continue;
+    }
     matches.push([m.index, m.index + m[0].length]);
     if (matches.length >= limit) return { matches, more: true, re };
   }
   return { matches, re };
+}
+
+// What a regex replacement gives for the match at a position: like String.replace, but the pattern still sees the
+// text around the match (lookahead, lookbehind, \b, ^).
+export function replacer(text, re, replacement) {
+  const at = new RegExp(re.source, re.flags.replace("g", "y"));
+  return (start) => {
+    at.lastIndex = start;
+    const m = at.exec(text);
+    if (!m) return null;
+    return replacement.replace(/\$(?:([$&`'])|<([^>]*)>|(\d\d?))/g, (all, sign, name, digits) => {
+      if (sign) return sign === "$" ? "$" : sign === "&" ? m[0] : sign === "`" ? text.slice(0, start) : text.slice(start + m[0].length);
+      if (name !== undefined) return m.groups ? m.groups[name] ?? "" : all;
+      for (const n of [digits, digits[0]]) if (+n > 0 && +n < m.length) return (m[+n] ?? "") + digits.slice(n.length);
+      return all;
+    });
+  };
 }
 
 export function recentPositions(records, place) {

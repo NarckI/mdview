@@ -123,6 +123,11 @@ def tab_checks(w, M, folder, check, until, js, insert, undo):
         until(lambda: not w.print_job)
         check(link.is_symlink() and target.read_bytes()[:4] == b"%PDF" and target.stat().st_mode & 0o777 == 0o640,
               "exporting over a PDF keeps its permissions and the link to it")
+        target.write_bytes(b"old")
+        target.chmod(0o444)
+        w.write_pdf(d, str(target))
+        until(lambda: not w.print_job)
+        check(target.read_bytes() == b"old", "exporting doesn't replace a read-only PDF")
         plain, page = Path(folder, "plain.pdf"), Path(folder, "plain.html")
         w.write_pdf(d, str(plain))
         until(lambda: not w.print_job)

@@ -3,7 +3,10 @@
 set -e
 cd "$(dirname "$0")"
 VER=$(grep '^Version:' packaging/DEBIAN/control | awk '{print $2}')
+umask 022   # the folders in the package get their mode from here
 STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+chmod 755 "$STAGE"
 mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/DEBIAN"
 install -m 755 src/mdview "$STAGE/usr/bin/mdview"
 mkdir -p "$STAGE/usr/share/mdview"
@@ -14,5 +17,4 @@ install -m 644 packaging/DEBIAN/control "$STAGE/DEBIAN/control"
 install -m 755 packaging/DEBIAN/postinst "$STAGE/DEBIAN/postinst"
 mkdir -p dist
 dpkg-deb --root-owner-group --build "$STAGE" "dist/mdview_${VER}_all.deb"
-rm -rf "$STAGE"
 echo "Built dist/mdview_${VER}_all.deb"

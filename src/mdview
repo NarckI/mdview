@@ -6,10 +6,12 @@ import codecs
 import collections
 import contextlib
 import difflib
+import errno
 import functools
 import hashlib
 import html as htmlmod
 import io
+import itertools
 import json
 import os
 import platform
@@ -202,33 +204,76 @@ img { max-width:100%; } hr { border:0; border-top:1px solid var(--border); margi
 """
 
 JS = """
+/* Raw HTML can't run scripts, but it can get in the way of ours: with <form><input name="nextSibling"></form>,
+   form.nextSibling is the input, and with <img name="body">, document.body is the image. So `document` and the
+   elements of the document are only read with the browser's own functions: DOM.nextSibling(n). This script runs before the
+   page has any of the document in it. */
+var DOM = {};
+[[Node, 'nodeType nodeName nodeValue parentNode firstChild lastChild childNodes nextSibling textContent contains compareDocumentPosition ' +
+        'insertBefore appendChild removeChild replaceChild normalize'],
+ [Element, 'tagName id classList children closest getAttribute querySelectorAll getBoundingClientRect getClientRects scrollIntoView'],
+ [Document, 'body documentElement activeElement querySelector getElementById createElement createTextNode createRange createTreeWalker']
+].forEach(function (x) {
+  x[1].split(' ').forEach(function (name) {
+    var d = Object.getOwnPropertyDescriptor(x[0].prototype, name);
+    DOM[name] = d.get ? function (n) { return d.get.call(n); } :
+                        function (n) { return d.value.apply(n, Array.prototype.slice.call(arguments, 1)); };
+  });
+});
+var MDROOT = document.documentElement;
+function mdArticle() { return DOM.querySelector(document, 'article'); }
+function mdAll(sel) { return DOM.querySelectorAll(MDROOT, sel); }
+/* Put HTML of the document into el. Always this way, never as part of the page's own HTML: there a stray </article> or
+   <body style="..."> would reach the page around it. It is read in a document that isn't shown first, to drop
+   <meta http-equiv="refresh">, which would replace the page with an empty one. */
+var MDRAW = document.implementation.createHTMLDocument('');
+function mdSet(el, html) {
+  var box = MDRAW.createElement('article'), meta, n;
+  box.innerHTML = html;
+  meta = box.querySelectorAll('meta[http-equiv]');
+  for (n = 0; n < meta.length; n++) meta[n].remove();
+  el.textContent = '';
+  while ((n = box.firstChild)) el.appendChild(n);
+}
+/* What a link to #id shows: also <a name="id">, as in many older documents. */
+function mdTarget(id) {
+  var el = DOM.getElementById(document, id) || DOM.getElementById(document, id.toLowerCase()), as, i;
+  if (el || !id) return el;
+  for (as = mdAll('article a[name]'), i = 0; i < as.length; i++) if (DOM.getAttribute(as[i], 'name') === id) return as[i];
+  return null;
+}
+function mdUnfold(el) {   /* open the <details> it is in, or there is nothing to scroll to */
+  for (var kid = el, up = DOM.parentNode(el); up && up !== MDROOT; kid = up, up = DOM.parentNode(up)) if (mdNoteShut(up, kid, 1)) up.open = true;
+}
 document.addEventListener('click', function (e) {
-  var a = e.target.closest('a'); if (!a) return;
-  var h = a.getAttribute('href');
+  var a = DOM.closest(e.target, 'a'), h, id, el; if (!a) return;
+  h = DOM.getAttribute(a, 'href');
+  if (/^\\s*about:/i.test(h || '')) e.preventDefault();   /* it would replace the page */
   if (h && h.charAt(0) === '#') {
     e.preventDefault();
-    var id = decodeURIComponent(h.slice(1));
-    var el = document.getElementById(id) || document.getElementById(id.toLowerCase());
+    id = h = h.slice(1);
+    try { id = decodeURIComponent(h); } catch (err) {}   /* "#50%-off" */
+    el = mdTarget(id) || mdTarget(h);
     MD.restore = null;
-    if (el) el.scrollIntoView();
+    if (el) { mdUnfold(el); DOM.scrollIntoView(el); }
+    else if (/^(top)?$/i.test(id)) window.scrollTo(0, 0);
   }
 });
 /* Copy buttons: every <pre> gets a button in a wrapper (top-level blocks keep their count, so
    the scroll-sync block mapping below is unaffected). Re-run after each render / appended chunk. */
 function mdDecorate() {
-  var art = document.querySelector('article'); if (!art) return;
   mdMath(); mdMermaid();
-  var pres = art.querySelectorAll('pre');
+  var pres = mdAll('article pre');
   for (var i = 0; i < pres.length; i++) {
-    var pre = pres[i], box = pre.parentNode, cl = box.classList;
-    if (!(cl && (cl.contains('codehilite') || cl.contains('wrap-code')))) {
-      box = document.createElement('div'); box.className = 'wrap-code';
-      pre.parentNode.insertBefore(box, pre); box.appendChild(pre);
+    var pre = pres[i], up = DOM.parentNode(pre), box = up;
+    if (!mdHas(box, 'codehilite') && !mdHas(box, 'wrap-code')) {
+      box = DOM.createElement(document, 'div'); box.className = 'wrap-code';
+      DOM.insertBefore(up, box, pre); box.appendChild(pre);
     }
-    if (box.querySelector('.btn-copy')) continue;
-    var b = document.createElement('button');
+    if (DOM.querySelectorAll(box, '.btn-copy').length) continue;
+    var b = DOM.createElement(document, 'button');
     b.type = 'button'; b.className = 'btn-copy'; b.title = 'Copy code';
-    box.appendChild(b);
+    DOM.appendChild(box, b);
   }
 }
 /* Libraries (KaTeX) aren't in the page: when it has math, it asks Python once through the "lib" handler,
@@ -244,16 +289,16 @@ function mdNeed(name) {
 }
 var MDTEX = new WeakMap();   /* the source of each formula it drew */
 function mdMath() {
-  var els = document.querySelectorAll('.math-inline:not(.math-done), .math-display:not(.math-done), .math-block:not(.math-done)');
+  var els = mdAll('.math-inline:not(.math-done), .math-display:not(.math-done), .math-block:not(.math-done)');
   if (!els.length) return;
   var katex = mdLib('katex'); if (!katex) { mdNeed('katex'); return; }
   for (var i = 0; i < els.length; i++) {
-    var el = els[i], tex = el.textContent;
-    el.classList.add('math-done'); el.title = tex; MDTEX.set(el, tex);
+    var el = els[i], tex = DOM.textContent(el);
+    DOM.classList(el).add('math-done'); el.title = tex; MDTEX.set(el, tex);
     try {
       katex.render(tex, el, {displayMode: !mdHas(el, 'math-inline'), throwOnError: false, trust: false,
                             strict: 'ignore', maxSize: 50, maxExpand: 1000});
-    } catch (err) { el.textContent = tex; el.classList.add('math-error'); }
+    } catch (err) { el.textContent = tex; DOM.classList(el).add('math-error'); }
   }
   MD.pts = null;
 }
@@ -261,11 +306,11 @@ function mdMath() {
    are kept by source + theme, so re-rendering while typing doesn't flash the source. redo: theme changed. */
 var MDMM = {n: 0, theme: null, svg: {}, keys: []};
 function mdDark() {
-  var t = document.documentElement.getAttribute('data-theme');
+  var t = MDROOT.getAttribute('data-theme');
   return t ? t === 'dark' : !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
 }
 function mdMermaid(redo) {
-  var els = document.querySelectorAll(redo ? '.mermaid-block' : '.mermaid-block:not(.mermaid-done)');
+  var els = mdAll(redo ? '.mermaid-block' : '.mermaid-block:not(.mermaid-done)');
   if (!els.length) return;
   var mermaid = mdLib('mermaid'); if (!mermaid) { mdNeed('mermaid'); return; }
   var theme = mdDark() ? 'dark' : 'default';
@@ -276,29 +321,32 @@ function mdMermaid(redo) {
   }
   for (var i = 0; i < els.length; i++) {
     var el = els[i];
-    if (el.mdSrc == null) el.mdSrc = el.textContent;
-    el.classList.add('mermaid-done');
+    if (el.mdSrc == null) el.mdSrc = DOM.textContent(el);
+    DOM.classList(el).add('mermaid-done');
     var key = theme + '\\n' + el.mdSrc;
-    if (MDMM.svg[key]) { el.mdTheme = theme; el.innerHTML = MDMM.svg[key]; el.classList.remove('mermaid-error'); continue; }
+    if (MDMM.svg[key]) { el.mdTheme = theme; el.innerHTML = MDMM.svg[key]; DOM.classList(el).remove('mermaid-error'); continue; }
     (function (el, key) {
       mermaid.render('mdmm' + (++MDMM.n), el.mdSrc).then(function (r) {
         if (MDMM.keys.push(key) > 60) delete MDMM.svg[MDMM.keys.shift()];
         MDMM.svg[key] = r.svg;
         if (MDMM.theme + '\\n' + el.mdSrc !== key) return;   /* the theme changed meanwhile */
-        el.mdTheme = theme; el.innerHTML = r.svg; el.classList.remove('mermaid-error'); MD.pts = null;
+        el.mdTheme = theme; el.innerHTML = r.svg; DOM.classList(el).remove('mermaid-error'); MD.pts = null;
+        mdFindLater();
       }, function (err) {
         if (MDMM.theme !== theme) return;
         el.mdTheme = theme;
-        el.textContent = el.mdSrc; el.classList.add('mermaid-error');
-        var m = document.createElement('div'); m.className = 'mermaid-msg';
+        el.textContent = el.mdSrc; DOM.classList(el).add('mermaid-error');
+        var m = DOM.createElement(document, 'div'); m.className = 'mermaid-msg';
         m.textContent = String((err && err.message) || err).split('\\n').slice(0, 4).join('\\n');
-        el.appendChild(m); MD.pts = null;
+        DOM.appendChild(el, m); MD.pts = null;
+        mdFindLater();
       });
     })(el, key);
   }
+  if (redo) mdFindLater();
 }
-new MutationObserver(function () { mdMermaid(1); })
-  .observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
+new MutationObserver(function () { if (MDMM.theme !== (mdDark() ? 'dark' : 'default')) mdMermaid(1); })
+  .observe(MDROOT, {attributes: true, attributeFilter: ['data-theme']});
 if (window.matchMedia) {
   var mdMq = matchMedia('(prefers-color-scheme: dark)');
   if (mdMq.addEventListener) mdMq.addEventListener('change', function () { mdMermaid(1); });
@@ -306,17 +354,16 @@ if (window.matchMedia) {
 function mdCopy(t) {
   var w = window.webkit;
   if (w && w.messageHandlers && w.messageHandlers.copy) { w.messageHandlers.copy.postMessage(t); return; }
-  var ta = document.createElement('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;opacity:0';
-  document.body.appendChild(ta); ta.select();
+  var ta = DOM.createElement(document, 'textarea'); ta.value = t; ta.style.cssText = 'position:fixed;opacity:0';
+  DOM.body(document).appendChild(ta); ta.select();
   try { document.execCommand('copy'); } catch (err) {}
   ta.remove();
 }
 document.addEventListener('click', function (e) {
-  var b = e.target.closest('.btn-copy'); if (!b) return;
+  var b = DOM.closest(e.target, '.btn-copy'); if (!b) return;
   e.preventDefault();
-  var pre = b.parentNode.querySelector('pre'); if (!pre) return;
-  var code = pre.querySelector('code') || pre;
-  mdCopy(code.textContent.replace(/\\n$/, ''));
+  var pre = DOM.querySelectorAll(DOM.parentNode(b), 'pre')[0]; if (!pre) return;
+  mdCopy(DOM.textContent(pre).replace(/\\n$/, ''));
   b.classList.add('done'); clearTimeout(b._t);
   b._t = setTimeout(function () { b.classList.remove('done'); }, 1500);
 });
@@ -327,9 +374,9 @@ document.addEventListener('click', function (e) {
    mdScroll()/the scroll listener interpolate between the paired anchors. Large files are rendered
    as <section class="mdchunk"> pieces (see mdSplice), each with its own tree and first line. */
 var MD = {tree: null, chunked: false, total: 0, anchors: null, pts: null, key: ''};
-function mdHas(el, c) { return (' ' + el.className + ' ').indexOf(' ' + c + ' ') >= 0; }
+function mdHas(el, c) { return DOM.classList(el).contains(c); }
 function mdKind(el, k) {
-  var t = el.tagName;
+  var t = DOM.tagName(el);
   switch (k) {
     case 'p': return t === 'P';
     case 'h': return t.length === 2 && t.charAt(0) === 'H' && t.charAt(1) >= '1' && t.charAt(1) <= '6';
@@ -344,7 +391,7 @@ function mdKind(el, k) {
   }
 }
 function mdWords(el, n) {
-  var w = (el.textContent || '').match(/[\\p{L}\\p{N}]+/gu) || [];
+  var w = (DOM.textContent(el) || '').match(/[\\p{L}\\p{N}]+/gu) || [];
   return w.slice(0, n).join(' ').toLowerCase();
 }
 function mdOk(el, b, strict) {
@@ -378,14 +425,14 @@ function mdAlign(els, bs, off, out) {
     }
     var el = els[i], b = bs[j];
     out.push([b[0] + off, el, b[1]]);
-    if (b[2] && b[2].length && el.children.length) mdAlign(el.children, b[2], off, out);
+    if (b[2] && b[2].length && DOM.children(el).length) mdAlign(DOM.children(el), b[2], off, out);
     i++; j++;
   }
   return out;
 }
 function mdAnchors() {
   if (MD.anchors) return MD.anchors;
-  var out = [], art = document.querySelector('article');
+  var out = [], art = mdArticle();
   if (art && MD.chunked) {
     for (var k = 0; k < art.children.length; k++) {
       var sec = art.children[k];
@@ -403,14 +450,17 @@ function mdTag(tree, total) {
   mdFindRefresh();
 }
 function mdPoints() {
-  var d = document.documentElement, key = d.scrollHeight + 'x' + window.innerWidth;
+  var key = MDROOT.scrollHeight + 'x' + window.innerWidth;
   if (MD.pts && MD.key === key) return MD.pts;   /* positions only move when the layout does */
   var an = mdAnchors(), ls = [0], ys = [0], sy = window.scrollY;
   for (var i = 0; i < an.length; i++) {
-    var l = an[i][0], y = an[i][1].getBoundingClientRect().top + sy;
-    if (l > ls[ls.length - 1] && y >= ys[ys.length - 1]) { ls.push(l); ys.push(y); }
+    var l = an[i][0], el = an[i][1], y = DOM.getBoundingClientRect(el).top + sy;
+    if (!(l > ls[ls.length - 1] && y >= ys[ys.length - 1])) continue;
+    /* raw HTML that isn't in the flow of the text: <style>, hidden (its place reads as 0, 0) or moved elsewhere */
+    if (!DOM.getClientRects(el).length || (an[i][2] === 'html' && /absolute|fixed/.test(getComputedStyle(el).position))) continue;
+    ls.push(l); ys.push(y);
   }
-  var art = document.querySelector('article');
+  var art = mdArticle();
   var end = art ? art.getBoundingClientRect().bottom + sy : 0;
   ls.push(Math.max(MD.total, ls[ls.length - 1] + 1)); ys.push(Math.max(end, ys[ys.length - 1]));
   MD.pts = [ls, ys]; MD.key = key;
@@ -426,7 +476,7 @@ function mdInterp(xs, ys, x) {
   return d > 0 ? ys[lo] + (x - xs[lo]) / d * (ys[hi] - ys[lo]) : ys[lo];
 }
 function mdScroll(line, ratio) {
-  var d = document.documentElement, max = Math.max(0, d.scrollHeight - window.innerHeight), y;
+  var max = Math.max(0, MDROOT.scrollHeight - window.innerHeight), y;
   if (mdSynced()) {
     var p = mdPoints(); y = mdInterp(p[0], p[1], line);
     var w = Math.max(0, Math.min(1, (ratio - 0.9) * 10 + 1e-9));  /* glide to the true end of the page */
@@ -434,13 +484,14 @@ function mdScroll(line, ratio) {
   } else y = ratio * max;
   window.scrollTo(0, Math.max(0, Math.min(max, y)));
 }
+var MDSTATUS = null;   /* not by id: a heading can have any id */
 function mdStatus(msg) {
-  var s = document.getElementById('mdstatus');
-  if (!msg) { if (s) s.remove(); return; }
+  var s = MDSTATUS;
+  if (!msg) { if (s) s.remove(); MDSTATUS = null; return; }
   if (!s) {
-    s = document.createElement('div'); s.id = 'mdstatus';
+    s = MDSTATUS = DOM.createElement(document, 'div'); s.id = 'mdstatus';
     s.style.cssText = 'position:fixed;top:8px;right:12px;padding:4px 10px;border-radius:6px;background:#0969da;color:#fff;font:12px sans-serif;z-index:9';
-    document.body.appendChild(s);
+    DOM.body(document).appendChild(s);
   }
   s.textContent = msg;
 }
@@ -449,14 +500,14 @@ function mdStatus(msg) {
 function mdSplice(at, del, items, starts, total, msg) { mdSplices([[at, del, items]], starts, total, msg); }
 /* Several splices at once: ops = [[at, del, items]], positions before any of them, last first. */
 function mdSplices(ops, starts, total, msg) {
-  var a = document.querySelector('article'); if (!a) return;
+  var a = mdArticle(); if (!a) return;
   var secs = a.children, k;
   for (var o = 0; o < ops.length; o++) {
     var at = ops[o][0], del = ops[o][1], items = ops[o][2], ref = secs[at + del] || null;
     for (k = 0; k < del && secs[at]; k++) a.removeChild(secs[at]);
     for (k = 0; k < items.length; k++) {
-      var s = document.createElement('section');
-      s.className = 'mdchunk'; s.innerHTML = items[k][0]; s._b = items[k][1]; s._l = items[k][2];
+      var s = DOM.createElement(document, 'section');
+      s.className = 'mdchunk'; mdSet(s, items[k][0]); s._b = items[k][1]; s._l = items[k][2];
       a.insertBefore(s, ref);
     }
   }
@@ -472,7 +523,7 @@ function mdBlocks() {
   var an = mdAnchors();
   if (MD.blocks && MD.blocks.an === an) return MD.blocks;
   var all = an.slice().sort(function (x, y) { return x[0] - y[0]; });
-  MD.blocks = all.filter(function (x, i) { return !(all[i + 1] && all[i + 1][0] === x[0] && x[1].contains(all[i + 1][1])); });
+  MD.blocks = all.filter(function (x, i) { return !(all[i + 1] && all[i + 1][0] === x[0] && DOM.contains(x[1], all[i + 1][1])); });
   MD.blocks.an = an;
   return MD.blocks;
 }
@@ -483,14 +534,14 @@ function mdBlocks() {
 var MDC = {r: [], groups: [], cur: -1, bar: null};
 function mdChanges(r) { MDC.r = r; MDC.cur = -1; mdMarkChanges(); }
 function mdMarkChanges() {
-  var old = document.querySelectorAll('.mdnew, .mdcut, .mdcut-end'), i, k;
-  for (i = 0; i < old.length; i++) old[i].classList.remove('mdnew', 'mdcut', 'mdcut-end');
+  var old = mdAll('.mdnew, .mdcut, .mdcut-end'), i, k;
+  for (i = 0; i < old.length; i++) DOM.classList(old[i]).remove('mdnew', 'mdcut', 'mdcut-end');
   MDC.groups = [];
   if (MDC.r.length) {
     var bl = mdBlocks();
     for (k = 0, i = 0; k < MDC.r.length && bl.length; k++) {
       var a = MDC.r[k][0], b = MDC.r[k][1], els = [], cls = 'mdnew';
-      if (a === -2) { var fn = document.getElementById('fn:' + b); if (fn) els = [fn]; }
+      if (a === -2) { var fn = DOM.getElementById(document, 'fn:' + b); if (fn) els = [fn]; }
       else if (a < 0) { els = [bl[bl.length - 1][1]]; cls = 'mdcut-end'; }
       else {
         while (i + 1 < bl.length && bl[i + 1][0] <= a) i++;   /* the block line a is in */
@@ -498,7 +549,7 @@ function mdMarkChanges() {
         else for (var j = i; j < bl.length && (bl[j][0] < b || (a === b && j === i && bl[j][0] <= a)); j++) els = els.concat(mdRows(bl[j], a, b));
       }
       if (!els.length) continue;   /* drawn nowhere: hidden front matter */
-      for (j = 0; j < els.length; j++) els[j].classList.add(cls);
+      for (j = 0; j < els.length; j++) DOM.classList(els[j]).add(cls);
       var last = MDC.groups[MDC.groups.length - 1];
       if (last && last[last.length - 1] === els[0]) last.push.apply(last, els);   /* two changes in one block */
       else MDC.groups.push(els);
@@ -510,8 +561,8 @@ function mdMarkChanges() {
 /* The rows of a table that lines a to b touch (row 0 is the heading, the line below it draws nothing). */
 function mdRows(block, a, b) {
   var el = block[1], out = [];
-  if (el.tagName !== 'TABLE' || mdHas(el, 'front-matter')) return [el];
-  var rows = el.querySelectorAll('tr');
+  if (DOM.tagName(el) !== 'TABLE' || mdHas(el, 'front-matter')) return [el];
+  var rows = DOM.querySelectorAll(el, 'tr');
   for (var r = 0; r < rows.length; r++) {
     var line = block[0] + (r ? r + 1 : 0);
     if (line >= a && line < b) out.push(rows[r]);
@@ -522,18 +573,18 @@ function mdChangeBar() {
   var bar = MDC.bar, n = MDC.groups.length;   /* not by id: a heading can have any id */
   if (!n) { if (bar) bar.remove(); MDC.bar = null; return; }
   if (!bar) {
-    bar = MDC.bar = document.createElement('div'); bar.className = 'md-changes';
+    bar = MDC.bar = DOM.createElement(document, 'div'); bar.className = 'md-changes';
     bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Changes since you last read this file');
     bar.title = 'Changed since you last read this file';
-    var text = document.createElement('span'); text.setAttribute('role', 'status'); bar.appendChild(text);
+    var text = DOM.createElement(document, 'span'); text.setAttribute('role', 'status'); bar.appendChild(text);
     [['\u2191', 'Previous change', function () { mdChangeStep(-1); }],
      ['\u2193', 'Next change', function () { mdChangeStep(1); }],
      ['\u2715', 'Hide change marks', function () { window.webkit.messageHandlers.changes.postMessage('hide'); }]
     ].forEach(function (x) {
-      var b = document.createElement('button'); b.type = 'button'; b.textContent = x[0]; b.title = x[1];
+      var b = DOM.createElement(document, 'button'); b.type = 'button'; b.textContent = x[0]; b.title = x[1];
       b.setAttribute('aria-label', x[1]); b.addEventListener('click', x[2]); bar.appendChild(b);
     });
-    document.body.appendChild(bar);
+    DOM.body(document).appendChild(bar);
   }
   bar.firstChild.textContent = MDC.cur >= 0 ? (MDC.cur + 1) + ' of ' + n + (n > 1 ? ' changes' : ' change')
                                             : n + (n > 1 ? ' changes' : ' change');
@@ -543,17 +594,18 @@ function mdChangeStep(d) {
   var g = MDC.groups, n = g.length, h = window.innerHeight, i;
   if (!n) {
     mdStatus('No changes marked');
-    setTimeout(function () { var s = document.getElementById('mdstatus'); if (s && s.textContent === 'No changes marked') s.remove(); }, 1500);
+    setTimeout(function () { if (MDSTATUS && MDSTATUS.textContent === 'No changes marked') mdStatus(''); }, 1500);
     return;
   }
-  function box(i) { return g[i][0].getBoundingClientRect(); }
+  function box(i) { return DOM.getBoundingClientRect(g[i][0]); }
   var on = MDC.cur >= 0 && box(MDC.cur).bottom > 0 && box(MDC.cur).top < h;
   if (on) i = MDC.cur + d;
   else if (d > 0) { for (i = 0; i < n && box(i).bottom <= 0; i++); }
   else { for (i = n - 1; i >= 0 && box(i).top >= h; i--); }
   MDC.cur = ((i % n) + n) % n;
   MD.restore = null;
-  g[MDC.cur][0].scrollIntoView({block: box(MDC.cur).height > h * 0.8 ? 'start' : 'center'});
+  mdUnfold(g[MDC.cur][0]);
+  DOM.scrollIntoView(g[MDC.cur][0], {block: box(MDC.cur).height > h * 0.8 ? 'start' : 'center'});
   mdChangeBar();
 }
 /* Comments on passages. Python keeps them and sends MDN.list and MDN.draft (a comment being written, or null) before each
@@ -570,28 +622,12 @@ var MDN = {list: [], draft: null, marks: [], els: [], card: null, closed: null, 
            paper: false, off: false, faint: false, styles: new Map(), tex: new WeakMap(), rgb: {}};
 /* no text of the document */
 var MDN_SKIP = /^(style|script|template|title|textarea|select|button|datalist|audio|video|canvas|iframe|noscript)$/i;
-/* Raw HTML can't run scripts, but it can get in the way of ours: with <form><input name="nextSibling"></form>,
-   form.nextSibling is the input, and with <img name="body">, document.body is the image. So here `document` and the
-   elements of the document are only read with the browser's own functions: DOM.nextSibling(n). */
-var DOM = {};
-[[Node, 'nodeType nodeName nodeValue parentNode firstChild lastChild childNodes nextSibling textContent contains compareDocumentPosition'],
- [Element, 'tagName id classList children closest getAttribute querySelectorAll getBoundingClientRect scrollIntoView'],
- [Document, 'body documentElement activeElement querySelector getElementById createElement createTextNode createRange createTreeWalker']
-].forEach(function (x) {
-  x[1].split(' ').forEach(function (name) {
-    var d = Object.getOwnPropertyDescriptor(x[0].prototype, name);
-    DOM[name] = d.get ? function (n) { return d.get.call(n); } :
-                        function (n) { return d.value.apply(n, Array.prototype.slice.call(arguments, 1)); };
-  });
-});
 function mdNoteHandler() { var w = window.webkit, h = w && w.messageHandlers; return (h && h.comment) || null; }
 function mdNotePost(m) { var h = mdNoteHandler(); if (MDN.page) m.page = MDN.page; if (h) h.postMessage(JSON.stringify(m)); }
 function mdNoteOwn(n) { return !!(MDN.ui && n instanceof Node && DOM.contains(MDN.ui, n)); }
 function mdNoteGet(id) { return MDN.list.filter(function (c) { return c.id === id; })[0] || null; }
 function mdNoteBare(s) { return s.replace(/\\s+/g, ''); }
 function mdNoteKey(c) { return c.id + ' ' + mdNoteBare(c.quote); }
-function mdNoteArticle() { return DOM.querySelector(document, 'article'); }
-function mdNoteIs(el, c) { return DOM.classList(el).contains(c); }
 
 /* ---- what the user can see. Raw HTML can hide text, and a quote must not hold what nobody saw. These are the usual
    ways: display, visibility, opacity, clipping, tiny letters, the colour of the background. Text in a closed <details>
@@ -636,7 +672,7 @@ function mdNoteSeen(el) {   /* whether text directly in el can be seen */
 }
 /* Whether a text node or element has a place on the page now: not in a closed <details>, moved out of the page or cut off. */
 function mdNoteLaid(n) {
-  var r = DOM.createRange(document), art = mdNoteArticle(), el, p, kid = n, s, boxes, cuts = [];
+  var r = DOM.createRange(document), art = mdArticle(), el, p, kid = n, s, boxes, cuts = [];
   for (el = DOM.parentNode(n); el && el !== art; kid = el, el = DOM.parentNode(el)) {
     if (mdNoteShut(el, kid, 1)) return false;
     s = mdNoteStyle(el).css;
@@ -673,7 +709,7 @@ function mdNoteVisible(el) {   /* all text in el that can be seen */
 }
 /* Only from what mdMath() and mdMermaid() noted: the document can have elements with the same classes and titles. */
 function mdNoteSource(el) {
-  var graph = mdNoteIs(el, 'mermaid-block'), t = graph ? el.mdSrc : MDTEX.get(el), d = mdNoteIs(el, 'math-inline') ? '$' : '$$';
+  var graph = mdHas(el, 'mermaid-block'), t = graph ? el.mdSrc : MDTEX.get(el), d = mdHas(el, 'math-inline') ? '$' : '$$';
   if (typeof t !== 'string') t = mdNoteVisible(el);
   else if (!graph) {
     if (!MDN.tex.has(el)) MDN.tex.set(el, mdNoteTex(el, t));
@@ -695,7 +731,7 @@ function mdNoteTex(el, tex) {
 /* The pieces {n: node, a: offset, t: text, atom} from node n (offset a) through node `last` (up to offset b, or all of it)
    or up to node `halt`; not much more than `room` characters. how: see mdNoteShut(); 1 is for what is seen right now, 3 also takes letters in the colour behind them. */
 function mdNotePieces(n, a, last, b, halt, room, how) {
-  var art = mdNoteArticle(), out = [], size = 0, first = n, el, p, t;
+  var art = mdArticle(), out = [], size = 0, first = n, el, p, t;
   if ((el = mdNoteAtom(n))) first = n = el;
   if ((el = mdNoteAtom(last))) last = el;
   if (!DOM.contains(last, n) && (DOM.compareDocumentPosition(n, last) & Node.DOCUMENT_POSITION_PRECEDING)) return out;
@@ -721,7 +757,7 @@ function mdNotePieces(n, a, last, b, halt, room, how) {
   return out;
 }
 function mdNoteJoin(ps) {
-  var s = '', was = null, art = mdNoteArticle();
+  var s = '', was = null, art = mdArticle();
   ps.forEach(function (p) {
     var el = DOM.nodeType(p.n) === 1 ? p.n : DOM.parentNode(p.n), t = p.t;
     while (el !== art && !MDF_BLOCK.test(DOM.tagName(el))) el = DOM.parentNode(el);
@@ -748,7 +784,7 @@ function mdNoteLines(n) {   /* [first line, line after the last] of the block no
   if (el) {
     var x = m.by.get(el);
     line = x[0];
-    if (row && x[2] === 'table' && !mdNoteIs(el, 'front-matter')) {   /* as in mdRows */
+    if (row && x[2] === 'table' && !mdHas(el, 'front-matter')) {   /* as in mdRows */
       i = Array.prototype.indexOf.call(DOM.querySelectorAll(el, 'tr'), row);
       return [line + (i ? i + 1 : 0), line + (i ? i + 1 : 0) + 1];
     }
@@ -769,7 +805,7 @@ function mdNoteBlocks(c) {
   var bl = mdBlocks(), out = [], lo = 0, hi = bl.length, i, el;
   if (c.fn) {   /* it can go on in the next footnotes */
     el = DOM.getElementById(document, 'fn:' + c.fn);
-    if (el && DOM.contains(mdNoteArticle(), el)) { out.push(el); out.open = true; out.next = null; }
+    if (el && DOM.contains(mdArticle(), el)) { out.push(el); out.open = true; out.next = null; }
     return out;
   }
   while (lo < hi) { i = (lo + hi) >> 1; if (bl[i][0] <= c.line) lo = i + 1; else hi = i; }
@@ -782,7 +818,7 @@ function mdNoteBlocks(c) {
    <details> in the middle of a selection isn't in the quote, so it is tried without them if there are any; and text
    that can't be read in this theme can be read in the other. */
 function mdNoteText(els, bare) {
-  var t = null, last = els.length && (els.open ? mdNoteArticle() : els[els.length - 1]);
+  var t = null, last = els.length && (els.open ? mdArticle() : els[els.length - 1]);
   [0, 2, 3].forEach(function (how) {
     if (!els.length || (t && (t.s.indexOf(bare) >= 0 || !(how === 2 ? DOM.querySelector(document, 'article details') : MDN.faint)))) return;
     var u = {s: '', at: [], ps: mdNotePieces(els[0], 0, last, null, els.next || null,
@@ -809,7 +845,7 @@ function mdNoteFind(c) {   /* {c, range or null, els: blocks to outline}, or nul
   var els = mdNoteBlocks(c), q = mdNoteBare(c.quote), t = mdNoteText(els, q), i = -1, j, n = c.nth || 0;
   if (q) while ((j = t.s.indexOf(q, i + 1)) >= 0) { i = j; if (n-- <= 0) break; }
   if (i < 0 && !c.fn && q) {   /* a footnote whose label Python didn't keep */
-    var notes = DOM.querySelectorAll(mdNoteArticle(), '.footnote li[id^="fn:"]');
+    var notes = DOM.querySelectorAll(mdArticle(), '.footnote li[id^="fn:"]');
     for (j = 0; j < notes.length && i < 0; j++) {
       var u = mdNoteText([notes[j]], q);
       if ((i = u.s.indexOf(q)) >= 0) { t = u; els = [notes[j]]; }
@@ -819,7 +855,7 @@ function mdNoteFind(c) {   /* {c, range or null, els: blocks to outline}, or nul
   var r = i < 0 ? null : mdNoteRange(t, i, i + q.length);
   if (!r || (c.fn && r.comparePoint(els[0], 0) < 0 && !DOM.contains(els[0], r.startContainer))) return {c: c, range: null, els: els};
   return {c: c, range: r, els: mdNoteCan() ? t.ps.filter(function (p) {
-    return r.intersectsNode(p.n) && (p.atom ? DOM.nodeName(p.n) !== 'BR' && mdNoteIs(p.n, 'mermaid-block') : mdNoteUnpainted(p));
+    return r.intersectsNode(p.n) && (p.atom ? DOM.nodeName(p.n) !== 'BR' && mdHas(p.n, 'mermaid-block') : mdNoteUnpainted(p));
   }).map(function (p) { return p.atom ? p.n : DOM.parentNode(p.n); }) : els};
 }
 /* WebKitGTK (2.52) doesn't draw ::highlight in text directly next to a block, as in a list item with a list in it. */
@@ -852,13 +888,13 @@ function mdMarkComments() {
   mdNoteBar();
 }
 function mdNotePaint() {
-  var k = MDN.card, art = mdNoteArticle(), all = [], on = [];
+  var k = MDN.card, art = mdArticle(), all = [], on = [];
   if (MDN.watch) MDN.watch.disconnect();
   MDN.els.forEach(function (el) { DOM.classList(el).remove('mdnote'); });
   MDN.els = []; MDN.marks = []; MDN.styles = new Map();
   if (mdNoteCan() && MDN.paper) { CSS.highlights.delete('mdnote'); CSS.highlights.delete('mddraft'); }
   if (!art || MDN.paper) return;
-  function outline(el) { if (!mdNoteIs(el, 'mdnote')) { DOM.classList(el).add('mdnote'); MDN.els.push(el); } }
+  function outline(el) { if (!mdHas(el, 'mdnote')) { DOM.classList(el).add('mdnote'); MDN.els.push(el); } }
   MDN.list.forEach(function (c) {
     var m = c.stale ? null : mdNoteFind(c);
     if (!m) return;
@@ -1096,7 +1132,7 @@ function mdNoteClose(tell, quiet) {
 
 /* ---- selecting */
 function mdNoteSelected() {   /* the selected part of the document as a range, or null */
-  var s = window.getSelection(), art = mdNoteArticle(), r;
+  var s = window.getSelection(), art = mdArticle(), r;
   if (!s || !s.rangeCount || s.isCollapsed || !art) return null;
   r = s.getRangeAt(0);
   if (!r.intersectsNode(art)) return null;
@@ -1107,7 +1143,7 @@ function mdNoteSelected() {   /* the selected part of the document as a range, o
 }
 /* Its first or last character that can be seen and isn't blank, as a range, or null. */
 function mdNoteEdge(r, end) {
-  var w = DOM.createTreeWalker(document, mdNoteArticle(), NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
+  var w = DOM.createTreeWalker(document, mdArticle(), NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
     return MDN_SKIP.test(DOM.tagName(DOM.parentNode(n))) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
   }}), n = end ? r.endContainer : r.startContainer, o = end ? r.endOffset : r.startOffset, a, t, c;
   if (DOM.nodeType(n) !== 3) {
@@ -1201,7 +1237,7 @@ document.addEventListener('pointerdown', function (e) {
 });
 /* A click on a marked passage opens its card, unless it turns out to be a double click or the start of a selection. */
 document.addEventListener('click', function (e) {
-  var art = mdNoteArticle(), best = null;
+  var art = mdArticle(), best = null;
   if (e.button || e.defaultPrevented || !MDN.marks.length || !art || !DOM.contains(art, e.target) ||
       DOM.closest(e.target, 'a, button, input, select, textarea, summary, label, audio, video')) return;
   function over(b) { return e.clientX >= b.left - 1 && e.clientX <= b.right + 1 && e.clientY >= b.top - 1 && e.clientY <= b.bottom + 1; }
@@ -1231,20 +1267,23 @@ var mdNoteFrame = 0;
    Matches are wrapped in <mark class="mdfind">; results go back through the "find" handler. */
 var MDF = {q: null, marks: [], cur: -1, more: false};
 var MDF_BLOCK = /^(P|LI|H[1-6]|PRE|BLOCKQUOTE|TD|TH|TR|DIV|TABLE|UL|OL|HR|DD|DT|DL|SECTION|ARTICLE|BR|DETAILS|SUMMARY|FIGURE|FIGCAPTION)$/;
+var MDF_FRAME = /^(TABLE|THEAD|TBODY|TFOOT|TR|COLGROUP|UL|OL|DL)$/;
 function mdFindPost(extra) {
   var w = window.webkit, r = {n: MDF.marks.length, cur: MDF.cur, more: MDF.more};
   for (var k in extra || {}) r[k] = extra[k];
   if (w && w.messageHandlers && w.messageHandlers.find) w.messageHandlers.find.postMessage(JSON.stringify(r));
 }
 function mdFindClear(forget) {
-  var ms = document.querySelectorAll('mark.mdfind'), parents = [];
-  for (var i = 0; i < ms.length; i++) {
-    var m = ms[i], p = m.parentNode;
-    while (m.firstChild) p.insertBefore(m.firstChild, m);
-    p.removeChild(m);
-    if (parents.indexOf(p) < 0) parents.push(p);
-  }
-  for (i = 0; i < parents.length; i++) parents[i].normalize();
+  var parents = new Set();
+  MDF.marks.forEach(function (ms) {
+    ms.forEach(function (m) {
+      var p = m.parentNode; if (!p) return;   /* a diagram or formula was drawn in its place */
+      while (m.firstChild) DOM.insertBefore(p, m.firstChild, m);
+      DOM.removeChild(p, m);
+      parents.add(p);
+    });
+  });
+  parents.forEach(function (p) { DOM.normalize(p); });
   MDF.marks = []; MDF.cur = -1; MDF.more = false;
   if (forget) MDF.q = null;
 }
@@ -1256,19 +1295,23 @@ function mdFind(src, flags, limit, keep) {
   try { re = new RegExp(src, flags.replace('g', '') + 'g'); }
   catch (e) { mdFindPost({err: 'Not supported in the preview'}); return; }
   MDF.q = [src, flags, limit];
-  var art = document.querySelector('article'); if (!art) { mdFindPost(); return; }
-  /* skip a diagram's <style> and its SVG <text> (a <mark> there would hide the text); HTML labels stay findable */
-  var walker = document.createTreeWalker(art, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
-    return n.nodeType === 1 && /^(style|script|text)$/i.test(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+  var art = mdArticle(); if (!art) { mdFindPost(); return; }
+  /* skip a diagram's <style> and its SVG <text> (a <mark> there would hide the text); HTML labels stay findable. Also
+     text that is drawn nowhere, as the copy of a formula for screen readers, and a text box, which a <mark> would empty. */
+  var walker = DOM.createTreeWalker(document, art, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {acceptNode: function (n) {
+    return DOM.nodeType(n) === 1 && (/^(style|script|text|title|textarea|select|template|iframe|noscript)$/i.test(DOM.tagName(n)) ||
+                                     mdHas(n, 'katex-mathml')) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
   }});
-  var text = '', nodes = [], starts = [], n;
+  var parts = [], size = 0, ended = true, nodes = [], starts = [], n, text;
   while ((n = walker.nextNode())) {
-    if (n.nodeType === 1) {
-      if (MDF_BLOCK.test(n.tagName) && text && text.charAt(text.length - 1) !== '\\n') text += '\\n';
+    if (DOM.nodeType(n) === 1) {
+      if (!ended && MDF_BLOCK.test(DOM.tagName(n))) { parts.push('\\n'); size++; ended = true; }
       continue;
     }
-    nodes.push(n); starts.push(text.length); text += n.nodeValue;
+    text = n.nodeValue; if (!text) continue;
+    nodes.push(n); starts.push(size); parts.push(text); size += text.length; ended = text.charAt(text.length - 1) === '\\n';
   }
+  text = parts.join('');
   var spans = [], m;
   while ((m = re.exec(text))) {
     if (m[0].length === 0) { re.lastIndex++; continue; }
@@ -1281,15 +1324,16 @@ function mdFind(src, flags, limit, keep) {
     while (k + 1 < nodes.length && starts[k + 1] <= a) k++;
     for (var q = k; q < nodes.length && starts[q] < b; q++) {
       var f = Math.max(a, starts[q]) - starts[q], t = Math.min(b, starts[q] + nodes[q].nodeValue.length) - starts[q];
-      if (t > f) pieces.push([s, q, f, t]);
+      /* not the line breaks between the rows of a table or the items of a list: a <mark> there would be a cell */
+      if (t > f && !(MDF_FRAME.test(DOM.nodeName(DOM.parentNode(nodes[q]))) && !/\\S/.test(nodes[q].nodeValue))) pieces.push([s, q, f, t]);
     }
   }
   var marks = spans.map(function () { return []; });
   for (var p = pieces.length - 1; p >= 0; p--) {   /* back to front: earlier offsets stay valid */
     var node = nodes[pieces[p][1]], mid = node.splitText(pieces[p][2]);
     mid.splitText(pieces[p][3] - pieces[p][2]);
-    var mk = document.createElement('mark'); mk.className = 'mdfind';
-    mid.parentNode.replaceChild(mk, mid); mk.appendChild(mid);
+    var mk = DOM.createElement(document, 'mark'); mk.className = 'mdfind';
+    DOM.replaceChild(DOM.parentNode(mid), mk, mid); mk.appendChild(mid);
     marks[pieces[p][0]].unshift(mk);
   }
   MDF.marks = marks.filter(function (x) { return x.length; });
@@ -1305,26 +1349,31 @@ function mdFindGo(i, scroll) {
   if (MDF.cur >= 0 && MDF.marks[MDF.cur]) MDF.marks[MDF.cur].forEach(function (x) { x.classList.remove('cur'); });
   MDF.cur = ((i % n) + n) % n;
   MDF.marks[MDF.cur].forEach(function (x) { x.classList.add('cur'); });
-  if (scroll !== false) MDF.marks[MDF.cur][0].scrollIntoView({block: 'center'});
+  if (scroll !== false) { mdUnfold(MDF.marks[MDF.cur][0]); MDF.marks[MDF.cur][0].scrollIntoView({block: 'center'}); }
   mdFindPost();
 }
 function mdFindStep(d) { mdFindGo(MDF.cur < 0 ? 0 : MDF.cur + d); }
 function mdFindRefresh() { if (MDF.q) mdFind(MDF.q[0], MDF.q[1], MDF.q[2], true); }
+var mdFindTimer = 0;
+function mdFindLater() {   /* a diagram was drawn, over the marks in it */
+  if (!MDF.q) return;
+  clearTimeout(mdFindTimer); mdFindTimer = setTimeout(mdFindRefresh, 50);
+}
 function mdJump(index) {
   MD.restore = null;
-  var h = document.querySelector('article').querySelectorAll('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')[index];
-  if (h) h.scrollIntoView();
+  var h = DOM.querySelectorAll(mdArticle(), 'h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')[index];
+  if (h) { mdUnfold(h); h.scrollIntoView(); }
 }
 function mdLayoutPending() {
-  return document.querySelector('.math-inline:not(.math-done),.math-display:not(.math-done),.math-block:not(.math-done)') ||
-      Array.from(document.querySelectorAll('.mermaid-block')).some(function(m) {
+  return DOM.querySelector(document, '.math-inline:not(.math-done),.math-display:not(.math-done),.math-block:not(.math-done)') ||
+      Array.from(mdAll('.mermaid-block')).some(function(m) {
         return m.mdTheme !== (mdDark() ? 'dark' : 'default');
-      }) || Array.from(document.images).some(function(i) { return !i.complete; }) ||
+      }) || Array.from(mdAll('img')).some(function(i) { return !i.complete; }) ||
       (document.fonts && document.fonts.status === 'loading');
 }
 // The old SVG can remain visible until the light version replaces it.
 function mdPreparePrint(token) {
-  document.documentElement.setAttribute('data-theme', 'light');
+  MDROOT.setAttribute('data-theme', 'light');
   var deadline = Date.now() + 2000;
   function check() {
     if (mdLayoutPending() && Date.now() < deadline) { setTimeout(check, 40); return; }
@@ -1340,8 +1389,8 @@ function mdRestore(place) {
     MD.restore = null;
     MD.pts = null;
     if (typeof place === 'string') {
-      var h = document.getElementById(place);
-      if (h) h.scrollIntoView();
+      var h = mdTarget(place);
+      if (h) { mdUnfold(h); DOM.scrollIntoView(h); }
     } else mdScroll(place[0], mdSynced() ? 0 : place[1]);
   }
   MD.restore = check;
@@ -1357,7 +1406,7 @@ window.addEventListener('scroll', function () {
     ticking = false;
     var w = window.webkit;
     if (!(w && w.messageHandlers && w.messageHandlers.scroll)) return;
-    var d = document.documentElement, max = d.scrollHeight - window.innerHeight;
+    var max = MDROOT.scrollHeight - window.innerHeight;
     var ratio = max > 0 ? window.scrollY / max : 0, line = 0;
     var ok = mdSynced();
     if (ok) { var p = mdPoints(); line = mdInterp(p[1], p[0], window.scrollY); }
@@ -1382,7 +1431,7 @@ def config_home():
         return os.environ.get("APPDATA") or os.path.expanduser("~")
     if sys.platform == "darwin":
         return os.path.expanduser("~/Library/Application Support")
-    return os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 
 
 CONFIG = os.path.join(config_home(), "mdview", "theme")
@@ -1395,7 +1444,7 @@ def repo_source():
     `mdview --set-repo`, else the checkout this copy is running from. None if there is none."""
     cands = [os.environ.get("MDVIEW_REPO", "")]
     try:
-        cands.append(open(REPO_FILE, encoding="utf-8").read().strip())
+        cands.append(open(REPO_FILE, encoding="utf-8", errors="surrogateescape").read().strip())
     except OSError:
         pass
     cands.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -1557,7 +1606,8 @@ def take_reopen(path=None):
         pass
     if not isinstance(data, dict) or not isinstance(data.get("until"), (int, float)) or data["until"] < time.time():
         return [], 0
-    files = [p for p in data.get("files") or [] if isinstance(p, str) and os.path.isfile(p)]
+    files = data.get("files")
+    files = [p for p in (files if isinstance(files, list) else []) if isinstance(p, str) and os.path.isfile(p)]
     active = data.get("active") if isinstance(data.get("active"), int) else 0
     return files, active if 0 <= active < len(files) else 0
 
@@ -1605,9 +1655,13 @@ def set_repo_cli(args):
     if not os.path.isfile(os.path.join(path, "src", "mdview")):
         sys.stderr.write(f"mdview: {path} has no src/mdview, so it is not the mdview repo\n")
         return 1
-    os.makedirs(os.path.dirname(REPO_FILE), exist_ok=True)
-    with open(REPO_FILE, "w", encoding="utf-8") as f:
-        f.write(path)
+    try:
+        os.makedirs(os.path.dirname(REPO_FILE), exist_ok=True)
+        with open(REPO_FILE, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(path)
+    except OSError as e:
+        sys.stderr.write(f"mdview: could not save the setting: {e}\n")
+        return 1
     print(f"mdview: watching {path} for updates")
     return 0
 
@@ -1625,22 +1679,23 @@ def add_heading_ids(body):
 
     def repl(m):
         level, inner = m.group(1), m.group(2)
-        slug = gh_slug(inner)
-        n = seen.get(slug, 0)
-        seen[slug] = n + 1
-        if n:
-            slug = f"{slug}-{n}"
+        base = slug = gh_slug(inner)
+        while slug in seen:   # also when a heading really is called "foo-1"
+            seen[base] += 1
+            slug = f"{base}-{seen[base]}"
+        seen[slug] = 0
         return f'<h{level} id="{slug}">{inner}</h{level}>'
 
     return re.sub(r"<h([1-6])>(.*?)</h\1>", repl, body, flags=re.S)
 
 
-def wikilinks_to_anchors(text):
-    """Turn Obsidian [[#Heading|label]] links into normal [label](#slug) links."""
-    def repl(m):
-        target, label = m.group(1), m.group(2) or m.group(1)
-        return f"[{label}](#{gh_slug(target)})"
-    return re.sub(r"\[\[#([^\]|]+)(?:\|([^\]]*))?\]\]", repl, text)
+ANCHOR_PIPE = "\x1aP\x1a"
+
+
+def protect_anchor_pipes(text):
+    """The "|" of Obsidian [[#Heading|label]] links as ANCHOR_PIPE, or a table would cut the link in two there.
+    render_body puts the ones that weren't links (in code) back."""
+    return re.sub(r"\[\[#[^\[\]]*\]\]", lambda m: re.sub(r"(?<!\\)\|", ANCHOR_PIPE, m.group()), text)
 
 
 # [[Note]], [[folder/Note#Heading]], [[Note|label]] (in a table: [[Note\|label]]). Not ![[embeds]], [[1]](url),
@@ -1776,6 +1831,7 @@ def gfm_extension():
         return _gfm_ext
     from markdown.extensions import Extension
     from markdown.inlinepatterns import InlineProcessor, SimpleTagInlineProcessor
+    from markdown.htmlparser import HTMLExtractor
     from markdown.util import AtomicString
     ET_ = markdown.util.etree if hasattr(markdown.util, "etree") else ET
 
@@ -1815,19 +1871,45 @@ def gfm_extension():
             title.text = ALERT_ICONS[kind] + " " + kind.title()
             quote.insert(0, title)
 
-    class WikiLink(InlineProcessor):
+    class LinkTarget(InlineProcessor):
         ANCESTOR_EXCLUDES = ("a",)
 
+        def written(self, target):
+            """Without the placeholders that code spans and math have become by now."""
+            return math_source(self.unescape(target), self.md.math_sources)
+
+    class WikiLink(LinkTarget):
         def handleMatch(self, m, data):
-            href, label = wiki_href(m.group(1), m.group(2))
+            href, label = wiki_href(self.written(m.group(1)))[0], wiki_href(m.group(1), m.group(2))[1]
             if not href or m.group(1).lower() in self.md.references or inside_markup(data, m.start(0), m.end(0)):
                 return None, None, None
             a = ET_.Element("a", {"href": href})
             a.text = AtomicString(label)
             return a, m.start(0), m.end(0)
 
+    class AnchorLink(LinkTarget):
+        def handleMatch(self, m, data):
+            target, _, label = m.group(1).replace(ANCHOR_PIPE, "|").partition("|")
+            target = target.rstrip("\\")
+            if not target or inside_markup(data, m.start(0), m.end(0)):
+                return None, None, None
+            a = ET_.Element("a", {"href": "#" + gh_slug(self.written(target))})
+            a.text = label or target
+            return a, m.start(0), m.end(0)
+
+    if "updatepos" in vars(HTMLExtractor):
+        # Python-Markdown 3.7 goes back to the start of the text after a "<!--" that is never closed (`<!--` in code
+        # included) or a stray "</", and never gets past the second one. It has to go on after the "<".
+        def updatepos(self, i, j):
+            if self.override_comment_update:
+                self.override_comment_update = False
+                j = i + 1
+            return super(HTMLExtractor, self).updatepos(i, j)
+        HTMLExtractor.updatepos = updatepos
+
     class GFM(Extension):
         def extendMarkdown(self, md):
+            md.inlinePatterns.register(AnchorLink(r"(?<![!\\])\[\[#([^\[\]]+)\]\]", md), "wiki_anchor", 186)
             # after code spans (190), so `[[x]]` stays code; before escapes (180), which would take the "\|" of a table
             md.inlinePatterns.register(WikiLink(WIKI_RE, md), "wiki", 185)
             md.parser.blockprocessors.register(AlertQuote(md.parser), "quote", 20)
@@ -1839,7 +1921,7 @@ def gfm_extension():
     return _gfm_ext
 
 
-TASK_RE = re.compile(r"<li>(<p>)?\[([ xX])\][ \t]")
+TASK_RE = re.compile(r"<li>(\n?<p>)?\[([ xX])\][ \t]")
 
 
 def task_boxes(body):
@@ -1860,6 +1942,8 @@ def _math_spans(s, items):
     no space just inside the dollars, no digit or letter right after and must close on the same line,
     so "$5 and $10" stays text."""
     out, i, n = [], 0, len(s)
+    line_end = part_end = -1        # of the line and the paragraph i is in
+    dead = ticks_dead = 0           # no "$" before this place can open $...$; no more ticks than this can open $`...`$
 
     def token(kind, tex, src):
         items.append((kind, tex, src))
@@ -1867,8 +1951,11 @@ def _math_spans(s, items):
 
     while i < n:
         c = s[i]
+        if i > part_end:
+            part_end, ticks_dead = s.find("\n\n", i), 0
+            part_end = n if part_end < 0 else part_end
         if c == "\\" and s.startswith("$", i + 1):
-            out.append("&#36;")
+            out.append(token("dollar", "$", "\\$"))   # code shows the backslash too
             i += 2
             continue
         if c == "\\":
@@ -1886,7 +1973,7 @@ def _math_spans(s, items):
             while j < n and s[j] == "`":
                 j += 1
             ticks = s[i:j]
-            close = re.compile(r"(?<!`)%s(?!`)" % ticks).search(s, j)
+            close = re.compile(r"(?<!`)%s(?!`)" % ticks).search(s, j, part_end)
             if close is None:
                 out.append(ticks)
                 i = j
@@ -1908,28 +1995,33 @@ def _math_spans(s, items):
             i += 2
             continue
         if s.startswith("$`", i):   # $`a^2`$
-            m = re.compile(r"\$(`+)(.+?)(?<!`)\1\$", re.S).match(s, i)
-            if m and "\n\n" not in m.group(2):
+            ticks = re.compile("`+").match(s, i + 1).end() - i - 1
+            m = re.compile(r"\$(`+)(.+?)(?<!`)\1\$", re.S).match(s, i, part_end) if ticks > ticks_dead else None
+            if m:
                 out.append(token("inline", m.group(2).strip(), m.group()))
                 i = m.end()
                 continue
+            ticks_dead = max(ticks, ticks_dead)
         prev = s[i - 1] if i else " "
-        if prev.isalnum() or i + 1 >= n or s[i + 1].isspace():
+        if prev.isalnum() or i + 1 >= n or s[i + 1].isspace() or i < dead:
             out.append(c)
             i += 1
             continue
+        if i > line_end:
+            line_end = s.find("\n", i)
+            line_end = n if line_end < 0 else line_end
         j = i + 1
         while True:
-            j = s.find("$", j)
-            if j < 0 or "\n" in s[i:j]:   # $...$ stays on one line: a stray $ can't pair with one lines later
-                j = -1
+            j = s.find("$", j, line_end)   # $...$ stays on one line: a stray $ can't pair with one lines later
+            if j < 0:
+                dead = line_end
                 break
             if s[j - 1] == "\\":
                 j += 1
                 continue
             if s[j - 1].isspace() or (j + 1 < n and (s[j + 1].isalnum() or s[j + 1] == "$")):
                 if j + 1 < n and s[j + 1].isdigit():   # "$5 and $10": the second $ opens nothing either
-                    j = -1
+                    dead, j = j, -1
                     break
                 j += 1
                 continue
@@ -1945,8 +2037,8 @@ def _math_spans(s, items):
 
 def math_extract(text):
     """(text with math replaced by MATH_TOKENs, [(kind, tex, source)]). kind: inline, display,
-    block (a ```math fence) or mermaid (a ```mermaid fence: a diagram, not math, but it goes the
-    same way). Math must be taken out before Markdown runs, or its _ and * would become emphasis;
+    block (a ```math fence), mermaid (a ```mermaid fence: a diagram, not math, but it goes the
+    same way) or dollar (\\$, a plain dollar sign). Math must be taken out before Markdown runs, or its _ and * would become emphasis;
     math_restore puts it back as elements the page renders with KaTeX / mermaid."""
     if "$" not in text and "math" not in text and "mermaid" not in text:
         return text, []
@@ -1981,19 +2073,31 @@ def math_extract(text):
     return "\n".join(out), items
 
 
+def math_source(text, sources):
+    """Text with its MATH_TOKENs as they were written. A token that isn't ours stays: a file can hold any character."""
+    return MATH_TOKEN_RE.sub(lambda m: sources[int(m.group(1))] if int(m.group(1)) < len(sources) else m.group(), text)
+
+
 def math_restore(body, items):
     """Put the math math_extract took out back into the HTML: as KaTeX placeholders (the source shown
     until the page renders them), or as the plain source where it ended up inside code or a link."""
     if not items:
         return body
 
+    in_code = [htmlmod.escape(source, False) for _, _, source in items]
+    in_tag = ["&#36;" if item[0] == "dollar" else source for item, source in zip(items, in_code)]
+
     def plain(m):
-        return MATH_TOKEN_RE.sub(lambda t: htmlmod.escape(items[int(t.group(1))][2], False), m.group())
+        return math_source(m.group(), in_code if m.group(1) else in_tag)
     body = re.sub(r"<(pre|code)\b.*?</\1>|<[^<>]*>", plain, body, flags=re.S)
 
     def elem(m):
         alone = m.group(1) is not None
+        if int(m.group(1) or m.group(2)) >= len(items):
+            return m.group()
         kind, tex, _ = items[int(m.group(1) or m.group(2))]
+        if kind == "dollar":
+            return "<p>&#36;</p>" if alone else "&#36;"
         tex = htmlmod.escape(tex, False)
         if kind == "mermaid":   # the page draws it (mdMermaid); a fence that ended up mid-paragraph stays code
             return ('<div class="mermaid-block">%s</div>' if alone else "<code>%s</code>") % tex
@@ -2045,8 +2149,8 @@ def lib_js(name):
             css = re.sub(r'url\(fonts/([\w-]+)\.woff2\) format\("woff2"\)', font, css)
             css = re.sub(r',url\(fonts/[^)]*\) format\("(?:woff|truetype)"\)', "", css)
             js = ("(function(){%s\n}).call(window);"
-                  "(function(){var s=document.createElement('style');s.textContent=%s;document.head.appendChild(s);})();"
-                  "if(window.mdMath)mdMath();" % (code, json.dumps(css)))
+                  "(function(){var s=DOM.createElement(document,'style');s.textContent=%s;MDROOT.firstChild.appendChild(s);})();"
+                  "mdMath();mdFindRefresh();" % (code, json.dumps(css)))
             break
     elif name == "mermaid":
         for d in vendor_dirs():
@@ -2069,8 +2173,7 @@ def render_body(text, front=True, show_front=True, notes=None):
         rest = text.split("\n", fm[1])
         body = render_body(rest[fm[1]] if len(rest) > fm[1] else "", False, notes=notes)
         return (front_table(fm[0]) if show_front else "") + body
-    text = wikilinks_to_anchors(text)
-    text, maths = math_extract(text)
+    text, maths = math_extract(protect_anchor_pipes(text))
     exts = ["fenced_code", "tables", "sane_lists", "footnotes", gfm_extension()]
     try:
         import pygments  # noqa: F401
@@ -2083,6 +2186,7 @@ def render_body(text, front=True, show_front=True, notes=None):
         exts[exts.index("footnotes")] = extension
     md = markdown.Markdown(extensions=exts,
                            extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
+    md.math_sources = [source for _, _, source in maths]
     if notes:
         # Use the native inline processor for escaping, numbering and duplicate IDs.
         extension.footnotes.update(dict.fromkeys(notes.labels, ""))
@@ -2092,7 +2196,31 @@ def render_body(text, front=True, show_front=True, notes=None):
         if not notes.tail:
             md.treeprocessors.deregister("footnote")
     body = md.convert(text)
-    return task_boxes(add_heading_ids(math_restore(body, maths)))
+    return show_unclosed(task_boxes(add_heading_ids(math_restore(body, maths).replace(ANCHOR_PIPE, "|"))))
+
+
+SWALLOW_RE = re.compile(r"<!--.*?-->|<(title|textarea|style|script|xmp|iframe|noembed|noframes|noscript|plaintext|select|template)"
+                        r"(?=[\s/>])[^>]*>", re.I | re.S)
+
+
+def show_unclosed(body):
+    """"Set the <title> of the page" without a </title> anywhere: a browser would take the rest of the document for the
+    title. Show such a tag as text instead, as GitHub does."""
+    out, done, pos, ends = [], 0, 0, {}
+    while True:
+        m = SWALLOW_RE.search(body, pos)
+        if not m:
+            return "".join(out) + body[done:]
+        pos = m.end()
+        name = (m.group(1) or "").lower()
+        if name and (name not in ends or 0 <= ends[name] < pos):   # where it is closed next, or -1
+            end = name != "plaintext" and re.compile(r"</%s(?=[\s/>])" % name, re.I).search(body, pos)
+            ends[name] = end.end() if end else -1
+        if name and ends[name] >= 0:
+            pos = pos if name in ("select", "template") else ends[name]
+        elif name:
+            out.append(body[done:m.start()] + "&lt;")
+            done = m.start() + 1
 
 
 def page_attrs(theme, width="normal"):
@@ -2886,14 +3014,16 @@ def export_docx(text, title, base_dir, show_front=True):
 def document_head(title, attr, csp):
     return (f"<!doctype html><html{attr}><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
-            f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
+            # a file name that isn't valid UTF-8 has characters that can't be written
+            f"<title>{htmlmod.escape(title.encode('utf-8', 'replace').decode())}</title><style>{CSS}</style></head>")
 
 
 def render(text, title="Markdown", theme="auto", width="normal", doc=None):
     body = render_body(text, show_front=doc is None or doc.win.settings["show_front"])
     nonce, head = page_head(title, page_attrs(theme, width), getattr(doc, "repo", None))
-    return (f"{head}<body><article>{body}</article>"
-            f"<script nonce='{nonce}'>{JS}{tag_call(text, body, doc)}</script></body></html>")
+    code = json.dumps(body).replace("<", "\\u003c")   # nothing in it can end the script
+    return (f"{head}<body><article></article>"
+            f"<script nonce='{nonce}'>{JS}mdSet(mdArticle(),{code});{tag_call(text, body, doc)}</script></body></html>")
 
 
 WEB_SCHEMES = ("http", "https", "mailto")
@@ -2918,7 +3048,7 @@ def link_action(scheme, path="", host=""):
     if scheme == "file":
         if network_share(scheme, host):
             return "ask"
-        return "md" if path.lower().endswith((".md", ".markdown")) else "ask"
+        return "md" if path.lower().endswith(MD_EXTS) else "ask"
     if scheme in ("", "javascript", "data", "blob", "about", "filesystem"):
         return "block"
     return "ask"
@@ -2944,6 +3074,13 @@ def render_shell(title, theme, width="normal"):
     nonce, head = page_head(title, page_attrs(theme, width))
     return (f"{head}<body><article></article>"
             f"<script nonce='{nonce}'>{JS}mdStatus('Large file: rendering...');</script></body></html>")
+
+
+def data_url_size(html):
+    """How long Qt's setHtml() makes a page: it percent-encodes it, so "<" takes 3 bytes and a Chinese character 9."""
+    data = html.encode("utf-8", "replace")
+    plain = len(re.findall(rb"[A-Za-z0-9_.~-]", data))
+    return plain + 3 * (len(data) - plain)
 
 
 def doc_refs(text):
@@ -3130,6 +3267,7 @@ def render_chunk(chunk, refs, line, show_front=True, notes=None):
 
 NOTE_DEF = re.compile(r"^ {0,3}\[\^([^\]]+)\]:")
 NOTE_MARK = re.compile(r"\[\^([^\]\n]+)\]")
+NOTE_CODE_RE = re.compile(r"(?<!\\)((?:\\\\)*)(`+)(?!`).+?(?<!`)\2(?!`)", re.S)
 
 
 @functools.lru_cache(maxsize=64)
@@ -3140,6 +3278,17 @@ def scan_notes(chunk, first):
     fm = front_matter(chunk) if first else None
     lines = chunk.split("\n")
     defs, marks, fence = [], [], None
+    para = []   # the lines of one paragraph or list item: a code span can cross them
+
+    def flush():
+        part = "\n".join(para)
+        para.clear()
+        if "[^" in part:
+            if "`" in part:
+                part = NOTE_CODE_RE.sub("", part)
+            marks.extend(NOTE_MARK.findall(re.sub(r"\\[\\\[]", "", part)))
+
+    blank, in_list, in_code = True, False, False
     i = fm[1] if fm else 0
     while i < len(lines):
         line = lines[i]
@@ -3150,10 +3299,13 @@ def scan_notes(chunk, first):
             continue
         m = FENCE_RE.match(line)
         if m:
-            fence = m.group(1)
+            flush()
+            fence, blank, in_list, in_code = m.group(1), True, False, False
             continue
         m = NOTE_DEF.match(line)
         if m:
+            flush()
+            blank, in_list, in_code = True, False, False
             start = i - 1
             while i < len(lines):
                 if NOTE_DEF.match(lines[i]):
@@ -3168,9 +3320,19 @@ def scan_notes(chunk, first):
                 i += 1
             defs.append((m[1], "\n".join(lines[start:i])))
             lines[start:i] = [""] * (i - start)
-        elif "[^" in line and not line.expandtabs(4).startswith("    "):
-            line = re.sub(r"(`+).*?\1", "", line)
-            marks.extend(NOTE_MARK.findall(line.replace(r"\[", "")))
+        elif not line.strip():
+            flush()
+            blank = True
+        else:   # indented lines are code, unless they belong to a list or go on with a paragraph
+            indented, item = INDENT_RE.match(line), MARKER_RE.match(line)
+            in_code = bool(indented and (in_code or blank and not in_list))
+            if not in_code:
+                in_list = bool(item or in_list and (indented or not blank))
+                if item:
+                    flush()
+                para.append(line)
+            blank = False
+    flush()
     return "\n".join(lines) if defs else chunk, defs, marks
 
 
@@ -3216,11 +3378,12 @@ def chunk_renderer(chunks, refs, show_front):
 
 def split_chunks(text, size=None):
     """Cut a big document into ~size-character pieces at blank lines between top-level blocks
-    (never inside a fenced code block or a list/quote). "\n".join(pieces) == text."""
+    (never inside a fenced code block, raw HTML, a comment or a list/quote). "\n".join(pieces) == text."""
     size = size or CHUNK_CHARS
     lines = text.split("\n")
     fm = front_matter(text)
     chunks, cur, n, fence = [], [], 0, None
+    whole, depths, comments = 0, {}, True    # whole: no cut before this line
     for i, ln in enumerate(lines):
         if fm and i < fm[1]:
             cur.append(ln)
@@ -3232,9 +3395,16 @@ def split_chunks(text, size=None):
                 fence = m.group(1)
             elif ln.rstrip(" ") == fence:
                 fence = None
+        elif fence is None and i >= whole and ln.lstrip(" ").startswith("<") and not INDENT_RE.match(ln):
+            tag = HTML_BLOCK_RE.match(ln)
+            if tag and tag.group(1).lower() in BLOCK_TAGS:
+                whole = _html_end(lines, i, tag.group(1).lower(), depths)
+            elif comments and ln.lstrip(" ").startswith("<!--"):
+                end = next((j for j in range(i, len(lines)) if "-->" in lines[j]), None)
+                whole, comments = end or 0, end is not None
         cur.append(ln)
         n += len(ln) + 1
-        if n >= size and fence is None and not ln.strip():
+        if n >= size and fence is None and i >= whole and not ln.strip():
             nxt = next((x for x in lines[i + 1:i + 60] if x.strip()), "")
             if nxt and not nxt[0].isspace() and not (UL_RE.match(nxt) or OL_RE.match(nxt) or QUOTE_RE.match(nxt)):
                 chunks.append("\n".join(cur))
@@ -3291,7 +3461,7 @@ def load_theme():
     try:
         t = open(CONFIG).read().strip()
         return t if t in THEMES else "auto"
-    except OSError:
+    except (OSError, ValueError):
         return "auto"
 
 
@@ -3367,18 +3537,26 @@ def load_settings(path=None):
     try:
         with open(path or SETTINGS_FILE, encoding="utf-8") as f:
             return clean_settings(json.load(f))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return clean_settings({})
 
 
-def save_settings(s, path=None):
+def save_settings(s, path=None, keys=None):
+    """keys: the settings that were changed; the others stay as they are on disk, where another window may have
+    changed them. None: save all of `s`."""
     path = path or SETTINGS_FILE
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(clean_settings(s), f, indent=1, sort_keys=True)
-        os.replace(tmp, path)
+        with file_lock(os.path.join(cache_home(), "settings.lock"), 0.5):
+            if keys is not None:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        disk = json.load(f)
+                    if isinstance(disk, dict):
+                        s = dict(clean_settings(disk), **{k: s[k] for k in keys})
+                except (OSError, ValueError, RecursionError):
+                    pass   # nothing usable there: save all
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_atomic(path, json.dumps(clean_settings(s), indent=1, sort_keys=True).encode("ascii"))
     except OSError:
         pass
 
@@ -3431,7 +3609,14 @@ def write_doc(path, text, fmt):
     if fmt["bom"]:
         data = DOC_BOMS[encoding] + data
 
+    check_writable(path)
     write_atomic(path, data)
+
+
+def check_writable(path):
+    """Refuse a read-only file: write_atomic replaces it, which only needs access to its folder."""
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "The file is read-only", os.fspath(path))
 
 
 def write_atomic(path, data, mode=None):
@@ -3443,8 +3628,8 @@ def write_atomic(path, data, mode=None):
         mask = os.umask(0)
         os.umask(mask)
         mode = 0o666 & ~mask
-    folder, name = os.path.split(path)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + name + ".", suffix=".tmp")
+    # not named after the file, whose name can already be as long as names may be
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".mdview-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -3602,7 +3787,7 @@ def norm_key(k):
     if len(key) == 1:
         if not key.isprintable() or key.isspace():
             return None
-        key = key.upper()
+        key = key.upper() if len(key.upper()) == 1 else key   # "ß".upper() is "SS"
     else:
         key = KEY_NAMES.get(key.strip().lower())
         if key is None:
@@ -3768,7 +3953,7 @@ def diagnostics_text(ui, toolkit=""):
 
 
 # ---------- source <-> preview line mapping (for scroll sync) ----------
-FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+FENCE_RE = re.compile(r"^(`{3,}(?![^\n]*`)|~{3,})")   # ```x``` at the start of a line is a code span
 ATX_RE = re.compile(r"^#{1,6}")
 SETEXT_RE = re.compile(r"^(?:=+|-+)[ ]*$")
 HR_RE = re.compile(r"^ {0,3}(?:(?:-[ ]*){3,}|(?:\*[ ]*){3,}|(?:_[ ]*){3,})$")
@@ -3778,7 +3963,7 @@ UL_RE = re.compile(r"^ {0,3}[*+-][ ]+")
 OL_RE = re.compile(r"^ {0,3}\d+\.[ ]+")
 FOOTNOTE_RE = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
 TASK_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]")
-REF_RE = re.compile(r"^ {0,3}\[(?!\^)[^\[\]]*\]:[ ]*\S+[ ]*(?:(?:\"[^\"]*\"|'[^']*'|\([^)]*\))[ ]*)?$")   # [id]: url "title"
+REF_RE = re.compile(r"^ {0,3}\[(?!\^)[^\[\]\n]*\]:[ ]*\S+[ ]*(?:(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\))[ ]*)?$")   # [id]: url "title"
 FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})[ ]*(?:\{[^\n]*\}|\.?[\w#.+-]*(?:[ ]+hl_lines=(?:\"[^\"]*\"|'[^']*'))?)[ ]*$")
 
 
@@ -3800,9 +3985,12 @@ KEY_WORD_RE = re.compile(r"[^\W_]+")
 def block_key(line):
     """First few words of a paragraph or heading line, as they will read in the preview. Used to
     check that a rendered element really is the block it is paired with."""
-    fn = re.search(r"[^\W_]*\[\^[^\]\s]+\]", line)   # a footnote mark renders as a number glued to the word
+    fn = re.search(r"\[\^[^\]\s]+\]", line)   # a footnote mark renders as a number glued to the word
     if fn:
-        line = line[:fn.start()]
+        end = fn.start()
+        while end and line[end - 1].isalnum():
+            end -= 1
+        line = line[:end]
     if "$" in line:   # math renders as symbols: only the words before it can be compared
         line = line[:line.index("$")]
     parts = CODE_SPAN_RE.split(line)    # [text, ticks, code, text, ...]: code is shown as written
@@ -3818,21 +4006,23 @@ def _deindent(ln):
     return ln[min(4, len(ln) - len(ln.lstrip(" "))):]
 
 
-def _html_end(lines, i, tag):
+def _html_end(lines, i, tag, depths):
     """Last line of a raw HTML block that opens with <tag> on line i (Python-Markdown keeps the
-    block raw until the matching closing tag, even across blank lines)."""
+    block raw until the matching closing tag, even across blank lines). depths: an empty dict for these lines."""
     n = len(lines)
     if tag in VOID_TAGS:
         return i
-    opener = re.compile(r"<%s(?=[\s/>])" % re.escape(tag), re.I)
-    closer = re.compile(r"</%s\s*>" % re.escape(tag), re.I)
-    depth = 0
-    for j in range(i, n):
-        depth += len(opener.findall(lines[j])) - len(closer.findall(lines[j]))
-        if j == i and re.search(r"<%s\b[^>]*/>" % re.escape(tag), lines[j], re.I):
-            depth -= 1
-        if depth <= 0:
-            return j
+    if tag not in depths:   # how many are open after each line, and the fewest from there on (many may never be closed)
+        opener = re.compile(r"<%s(?=[\s/>])" % re.escape(tag), re.I)
+        closer = re.compile(r"</%s\s*>" % re.escape(tag), re.I)
+        after = list(itertools.accumulate(len(opener.findall(x)) - len(closer.findall(x)) for x in lines))
+        depths[tag] = after, list(itertools.accumulate(reversed(after), min))[::-1]
+    after, fewest = depths[tag]
+    before = after[i - 1] if i else 0
+    if re.search(r"<%s\b[^>]*/>" % re.escape(tag), lines[i], re.I):
+        before += 1
+    if fewest[i] <= before:
+        return next(j for j in range(i, n) if after[j] <= before)
     j = i   # never closed: fall back to the end of the paragraph
     while j + 1 < n and lines[j + 1].strip():
         j += 1
@@ -3850,6 +4040,7 @@ def _scan(lines, base, top, item=False):
     out = []
     n = len(lines)
     last = None          # the node a following block may merge into (quote, list, code)
+    depths = {}          # see _html_end
     conts = []           # (node, [start, content lines]) whose children are scanned at the end
     i = 0
 
@@ -3858,6 +4049,7 @@ def _scan(lines, base, top, item=False):
         out.append(node)
         return node
 
+    closes = max((k for k in range(n) if "-->" in lines[k]), default=-1) if top else -1   # a later "<!--" is text
     fences = set()       # top level: lines that open a fenced block that is closed later
     if top:
         k = 0
@@ -3873,7 +4065,7 @@ def _scan(lines, base, top, item=False):
     def splits(k):       # lines that cut a paragraph or list short (processors that run first)
         ln = lines[k]
         return (ATX_RE.match(ln) or HR_RE.match(ln) or REF_RE.match(ln) or FOOTNOTE_RE.match(ln)
-                or (top and (k in fences or ln.lstrip(" ").startswith("<!--")
+                or (top and (k in fences or k <= closes and ln.lstrip(" ").startswith("<!--")
                              or (HTML_BLOCK_RE.match(ln) and HTML_BLOCK_RE.match(ln).group(1).lower() in BLOCK_TAGS))))
 
     def pad(cont, upto):  # keep content lines aligned with source lines
@@ -3902,7 +4094,7 @@ def _scan(lines, base, top, item=False):
                 break
             last = None
             continue
-        if top and ln.lstrip(" ").startswith("<!--") and not INDENT_RE.match(ln):
+        if i <= closes and ln.lstrip(" ").startswith("<!--") and not INDENT_RE.match(ln):
             while i < n and "-->" not in lines[i]:   # a comment renders no element
                 i += 1
             i += 1
@@ -3923,7 +4115,7 @@ def _scan(lines, base, top, item=False):
             if m and m.group(1).lower() in BLOCK_TAGS:
                 add(i, "html")
                 last = None
-                i = _html_end(lines, i, m.group(1).lower()) + 1
+                i = _html_end(lines, i, m.group(1).lower(), depths) + 1
                 continue
         if ATX_RE.match(ln):
             add(i, "h", block_key(ln.strip().strip("#")))
@@ -4131,6 +4323,21 @@ def strip_verbose(pattern):
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=None)
+def js_class(kind):
+    """What goes in [...] for Python's \\w, \\W, \\d or \\D: JavaScript's own ones only know the English letters and digits."""
+    test = {"w": lambda c: c == "_" or c.isalnum(), "d": str.isdecimal}[kind.lower()]
+    out, start = [], None
+    for n in range(0x10001):
+        inside = n < 0x10000 and test(chr(n)) == kind.islower()
+        if inside and start is None:
+            start = n
+        elif not inside and start is not None:
+            out.append("\\u%04x" % start + ("-\\u%04x" % (n - 1) if n - 1 > start else ""))
+            start = None
+    return "".join(out)
+
+
 def js_regex(pattern, case):
     """The Find box's Python regular expression as (source, flags) for the preview's JavaScript
     search. Covers the syntax the two share plus Python's (?P<name>...), (?P=name), \\A, \\Z and
@@ -4138,6 +4345,7 @@ def js_regex(pattern, case):
     what JavaScript cannot do."""
     flags = "m" if case else "mi"
     m = re.match(r"\(\?([aiLmsux]+)\)", pattern)
+    ascii_only = bool(m and "a" in m.group(1))
     if m:
         verbose = False
         for f in m.group(1):
@@ -4159,6 +4367,15 @@ def js_regex(pattern, case):
                 out.append(r"(?<![\s\S])")
             elif not in_class and nxt == "Z":
                 out.append(r"(?![\s\S])")
+            elif nxt in "wWdD" and not ascii_only:
+                out.append(js_class(nxt) if in_class else "[%s]" % js_class(nxt))
+            elif nxt in "bB" and not in_class and not ascii_only:
+                word = "[%s]" % js_class("w")
+                out.append(("(?:(?<=%s)(?!%s)|(?<!%s)(?=%s))" if nxt == "b" else "(?:(?<=%s)(?=%s)|(?<!%s)(?!%s))") % ((word,) * 4))
+            elif nxt == "a":
+                out.append(r"\x07")
+            elif nxt in "NU":
+                raise ValueError("character names")
             else:
                 out.append(pattern[i:i + 2])
             i += 2
@@ -4172,6 +4389,10 @@ def js_regex(pattern, case):
                 out.append(pattern[i:i + k - 1] + "\\]")
                 i += k
                 continue
+        elif c == "{" and out and re.compile(r"\{,\d*\}").match(pattern, i):   # {,3}: at most 3
+            out.append("{0")
+            i += 1
+            continue
         elif pattern.startswith("(?P<", i):
             out.append("(?<")
             i += 4
@@ -5378,8 +5599,8 @@ PALETTE = {
 }
 # Inline patterns run over a whole paragraph (re.S), so emphasis and code spans may cross lines.
 CODE_RE = re.compile(r"(`+).+?\1", re.S)
-BOLD_RE = re.compile(r"(\*\*|__)(?=\S).+?(?<=\S)\1", re.S)
-ITALIC_RE = re.compile(r"(?<![*\w])\*(?=[^\s*]).+?(?<=[^\s*])\*(?!\*)|(?<![_\w])_(?=[^\s_]).+?(?<=[^\s_])_(?![_\w])", re.S)
+BOLD_RE = re.compile(r"(\*\*|__)(?=\S).{1,3000}?(?<=\S)\1", re.S)   # bounded, or a long line full of stray marks takes seconds
+ITALIC_RE = re.compile(r"(?<![*\w])\*(?=[^\s*]).{1,3000}?(?<=[^\s*])\*(?!\*)|(?<![_\w])_(?=[^\s_]).{1,3000}?(?<=[^\s_])_(?![_\w])", re.S)
 PARA_MAX_LINES = 60       # longer runs of lines are coloured in pieces (bounds the regex work)
 LINK_RE = re.compile(r"!?\[[^\]\n]*\](?:\([^)\n]*\)|\[[^\]\n]*\])?|\[\[[^\]\n]+\]\]|<https?://[^>\s]+>|https?://[^\s)>]+")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -5586,6 +5807,7 @@ def write_docx_export(win, doc, dest):
             return win.message("Choose a different name to avoid overwriting the source file.")
         text = doc.text() if doc.ready else doc.text_cache
         base = os.path.dirname(doc.path) if doc.path else start_dir()
+        check_writable(dest)
         write_atomic(dest, export_docx(text, doc.title(), None if getattr(doc, "repo", None) else base, win.settings["show_front"]))
     except Exception as exc:
         win.message(f"Could not export Word document: {exc}")
@@ -5617,6 +5839,7 @@ def start_dir():
     except OSError:
         return os.path.expanduser("~")
 MAX_XML_BYTES = 200 * 1024 * 1024
+MAX_SPAN = 100        # columns one table cell may take: a damaged file can say a billion
 MONO_HINTS = ("courier", "consolas", "menlo", "monaco", "lucida console", "source code", "mono", "fira code",
               "cascadia", "inconsolata", "typewriter", "andale", "terminal", "monospace")
 CODE_STYLE_HINTS = ("code", "preformatted", "source text", "verbatim", "listing")
@@ -5640,24 +5863,29 @@ def md_escape(s):
     s = s.replace("\u00a0", " ").replace("\\", "\\\\")
     s = re.sub(r"([`*\[\]])", r"\\\1", s)
     s = re.sub(r"&(?=#?\w+;)", "&amp;", s).replace("<", "&lt;")
+    s = re.sub(r"~(?=~)", "&#126;", s)   # Python-Markdown knows no \~ and no \=
+    if math_extract(s)[1]:
+        s = s.replace("$", "\\$")
     return re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", r"\\_", s)
 
 
-def escape_line_start(line):
-    """Stop a plain line from turning into a heading, list item, quote or rule."""
+def escape_line_start(line, first=True):
+    """Stop a plain line from turning into a heading, list item, quote or rule, or the line above it into a heading."""
     m = re.match(r"^(\s*)(.*)$", line)
     lead, rest = m.group(1), m.group(2)
-    if re.match(r"^(#{1,6}(\s|$)|[-+](\s|$)|>)", rest):
+    if re.match(r"^(#|[-+](\s|$)|>)", rest):
         rest = "\\" + rest
     elif re.match(r"^\d+[.)](\s|$)", rest):
         rest = re.sub(r"^(\d+)([.)])", r"\1\\\2", rest)
-    elif re.match(r"^[-=_]{3,}\s*$", rest):
+    elif re.match(r"^(-+|_{3,})\s*$", rest):
         rest = "\\" + rest
+    elif not first and re.match(r"^=+\s*$", rest):
+        rest = "&#61;" + rest[1:]
     return lead + rest
 
 
 def escape_text_lines(text):
-    return "\n".join(escape_line_start(ln) for ln in text.split("\n"))
+    return "\n".join(escape_line_start(ln, not k) for k, ln in enumerate(text.split("\n")))
 
 
 def code_span(core):
@@ -5741,13 +5969,13 @@ class Media:
     """Copies images out of the document into a folder next to the Markdown file."""
 
     def __init__(self, zf, media_dir=None, media_rel="media"):
-        self.zf, self.dir, self.rel, self.done, self.used = zf, media_dir, media_rel, {}, set()
+        self.zf, self.dir, self.rel, self.done, self.used = zf, media_dir, media_rel, {}, set()   # done: {member: link}
         self.names = set(zf.namelist())
 
     def add(self, member):
         if member in self.done:
             return self.done[member]
-        if member not in self.names:
+        if member not in self.names or self.zf.getinfo(member).file_size > MAX_XML_BYTES:
             return None
         name = re.sub(r"[^\w.\- ]", "_", posixpath.basename(member)) or "image"
         stem, ext = os.path.splitext(name)
@@ -5758,8 +5986,8 @@ class Media:
         self.used.add(name.lower())
         if self.dir:
             os.makedirs(self.dir, exist_ok=True)
-            with open(os.path.join(self.dir, name), "wb") as f:
-                f.write(self.zf.read(member))
+            with open(os.path.join(self.dir, name), "wb") as f, self.zf.open(member) as data:
+                shutil.copyfileobj(data, f)
         self.done[member] = path = f"{urllib.parse.quote(self.rel)}/{urllib.parse.quote(name)}"
         return path
 
@@ -5786,6 +6014,9 @@ def render_table(rows):
 
 def cell_markup(text):
     """Make rendered inline Markdown safe inside a pipe-table cell."""
+    def code(m):   # entities aren't decoded between backticks
+        return f"<code>{md_escape(m[3])}</code>" if "|" in m[3] else m[0]
+    text = re.sub(r"(?<![\\`])(`+)( ?)(.+?)\2\1(?!`)", code, text)
     return text.replace("|", "&#124;").replace("  \n", "<br>").replace("\n", "<br>")
 
 
@@ -5809,7 +6040,7 @@ def render_blocks(blocks):
                 top_ordered = ordered
             indent = "    " * lvl
             cont = "\n" + indent + "    "
-            text = cont.join(escape_line_start(ln) if k == 0 else ln for k, ln in enumerate(text.split("\n")))
+            text = cont.join(escape_text_lines(text).split("\n"))
             pieces.append(["li", f"{indent}{marker} {text}", sep])
         elif kind == "code":
             if prev == "code":
@@ -5817,8 +6048,8 @@ def render_blocks(blocks):
             else:
                 pieces.append(["code", blk[1], None])
         elif kind == "quote":
-            pieces.append(["quote", "\n".join("> " + escape_line_start(ln) if ln.strip() else ">"
-                                              for ln in blk[1].split("\n")), None])
+            pieces.append(["quote", "\n".join("> " + ln if ln.strip() else ">"
+                                              for ln in escape_text_lines(blk[1]).split("\n")), None])
         elif kind == "h":
             pieces.append(["h", "#" * max(1, min(6, blk[1])) + " " + blk[2], None])
         elif kind == "table":
@@ -5881,11 +6112,13 @@ class DocxConverter:
         self.note_ids, self.note_order = {}, []
 
     # --- setup
+    def read_rels(self, part):
+        """Targets of the links and images in one part of the document: each part has its own ids."""
+        rels = read_xml(self.zf, f"word/_rels/{part}.xml.rels")
+        return {r.get("Id"): (r.get("Target", ""), r.get("TargetMode", "")) for r in rels} if rels is not None else {}
+
     def load(self):
-        rels = read_xml(self.zf, "word/_rels/document.xml.rels")
-        if rels is not None:
-            for r in rels:
-                self.rels[r.get("Id")] = (r.get("Target", ""), r.get("TargetMode", ""))
+        self.rels = self.read_rels("document")
         styles = read_xml(self.zf, "word/styles.xml")
         if styles is not None:
             for st in styles.iter(W + "style"):
@@ -5909,6 +6142,10 @@ class DocxConverter:
                 if aid is not None:
                     for il, v in abstract.get(aid.get(W + "val"), {}).items():
                         self.num_fmt[(n.get(W + "numId"), il)] = v
+                for over in n.findall(W + "lvlOverride"):
+                    key, start = (n.get(W + "numId"), int(over.get(W + "ilvl", "0"))), over.find(W + "startOverride")
+                    if start is not None and key in self.num_fmt:
+                        self.num_fmt[key] = (self.num_fmt[key][0], int(start.get(W + "val", "1")))
 
     def style(self, sid, seen=()):
         """Resolved properties of a paragraph/character style, following basedOn."""
@@ -6073,6 +6310,8 @@ class DocxConverter:
                 rid = ch.get(R + "id")
                 if rid and rid in self.rels and self.rels[rid][1] == "External":
                     target = self.rels[rid][0]
+                    if ch.get(W + "anchor") and "#" not in target:   # Word keeps the part after # there
+                        target += "#" + ch.get(W + "anchor")
                 self.runs(ch, inline, base, target, st)
             elif t == W + "fldSimple":
                 m = re.search(r'HYPERLINK\s+"([^"]+)"', ch.get(W + "instr", ""))
@@ -6166,7 +6405,7 @@ class DocxConverter:
                 if tcpr is not None:
                     gs = tcpr.find(W + "gridSpan")
                     if gs is not None:
-                        span = max(1, int(gs.get(W + "val", "1")))
+                        span = max(1, min(int(gs.get(W + "val", "1")), MAX_SPAN))
                     vm = tcpr.find(W + "vMerge")
                     vmerge_cont = vm is not None and vm.get(W + "val") != "restart"
                 cells.append("" if vmerge_cont else self.cell_text(tc, bold=bool(rows)))   # header row is bold anyway
@@ -6191,10 +6430,10 @@ class DocxConverter:
         blocks = []
         roots = {}
         for kind, fname in (("footnote", "word/footnotes.xml"), ("endnote", "word/endnotes.xml")):
-            roots[kind] = read_xml(self.zf, fname)
+            roots[kind] = read_xml(self.zf, fname), self.read_rels(kind + "s")
         for key in self.note_order:
             kind, nid = key
-            root, texts = roots.get(kind), []
+            (root, self.rels), texts = roots[kind], []
             if root is not None:
                 for note in root.findall(W + kind):
                     if note.get(W + "id") == nid:
@@ -6230,6 +6469,7 @@ class OdtConverter:
     def __init__(self, zf, media):
         self.zf, self.media = zf, media
         self.fonts_mono, self.styles, self.list_styles = set(), {}, {}
+        self.list_starts, self.list_counts = {}, {}
         self.notes, self.style_cache = [], {}
 
     def load(self, *roots):
@@ -6250,6 +6490,7 @@ class OdtConverter:
                         levels[n] = "number"
                     else:
                         levels[n] = "bullet"
+                    self.list_starts[ls.get(STYLE + "name"), n] = int(lv.get(TEXT + "start-value", "1"))
                 self.list_styles[ls.get(STYLE + "name")] = levels
 
     def style(self, name, seen=()):
@@ -6303,9 +6544,11 @@ class OdtConverter:
                 f2["mono"] = sf["mono"] or fmt["mono"]
                 self.walk_inline(ch, inline, f2, href)
             elif t == TEXT + "a":
-                self.walk_inline(ch, inline, fmt, ch.get(XLINK + "href") or href)
+                link = ch.get(XLINK + "href") or href
+                # relative to the inside of the .odt: ../other.md is next to it
+                self.walk_inline(ch, inline, fmt, link[3:] if link and link.startswith("../") else link)
             elif t == TEXT + "s":
-                self.emit(" " * int(ch.get(TEXT + "c", "1")), inline, fmt, href)
+                self.emit(" " * min(int(ch.get(TEXT + "c", "1")), 1000), inline, fmt, href)
             elif t == TEXT + "tab":
                 self.emit(" ", inline, fmt, href)
             elif t == TEXT + "line-break":
@@ -6372,7 +6615,7 @@ class OdtConverter:
                 out.append(el.text)
             for ch in el:
                 if ch.tag == TEXT + "s":
-                    out.append(" " * int(ch.get(TEXT + "c", "1")))
+                    out.append(" " * min(int(ch.get(TEXT + "c", "1")), 1000))
                 elif ch.tag == TEXT + "tab":
                     out.append("    ")
                 elif ch.tag == TEXT + "line-break":
@@ -6403,16 +6646,20 @@ class OdtConverter:
             return [("quote", text)]
         return [("p", text)]
 
-    def list_blocks(self, el, depth, lstyle):
+    def list_blocks(self, el, depth, lstyle, count=None):
+        """count: {depth: the next number}, kept for a later list that continues this one."""
         sname = el.get(TEXT + "style-name") or lstyle
         kind = self.list_styles.get(sname, {}).get(depth + 1, "bullet")
-        n = 1
+        if count is None:
+            before = el.get(TEXT + "continue-list") or (sname if el.get(TEXT + "continue-numbering") == "true" else None)
+            count = dict(self.list_counts.get(before, {})) if before else {}
+            self.list_counts[sname] = self.list_counts[el.get("{http://www.w3.org/XML/1998/namespace}id")] = count
         out = []
         for item in el:
             if item.tag not in (TEXT + "list-item", TEXT + "list-header"):
                 continue
             if item.get(TEXT + "start-value"):
-                n = int(item.get(TEXT + "start-value"))
+                count[depth] = int(item.get(TEXT + "start-value"))
             texts, subs = [], []
             for ch in item:
                 if ch.tag in (TEXT + "p", TEXT + "h"):
@@ -6420,10 +6667,14 @@ class OdtConverter:
                     if t:
                         texts.append(t)
                 elif ch.tag == TEXT + "list":
-                    subs += self.list_blocks(ch, depth + 1, sname)
+                    if texts or subs:   # else the item only wraps a deeper list, which may be continued
+                        for k in [k for k in count if k > depth]:
+                            del count[k]
+                    subs += self.list_blocks(ch, depth + 1, sname, count)
             if texts:
+                n = count.get(depth, self.list_starts.get((sname, depth + 1), 1))
                 out.append(("li", depth, kind == "number", n, "  \n".join(texts)))
-                n += 1
+                count[depth] = n + 1
             out += subs
         return out
 
@@ -6449,17 +6700,19 @@ class OdtConverter:
         def collect(parent):
             for ch in parent:
                 if ch.tag == TABLE + "table-row":
-                    cells = []
+                    cells, covered = [], 0   # covered: cells that follow a merged one and are filled in already
                     for c in ch:
+                        rep = min(int(c.get(TABLE + "number-columns-repeated", "1")), 50)
                         if c.tag == TABLE + "table-cell":
                             text = self.cell_text(c, bold=bool(rows))
-                            rep = min(int(c.get(TABLE + "number-columns-repeated", "1")), 50)
-                            span = int(c.get(TABLE + "number-columns-spanned", "1"))
+                            span = min(int(c.get(TABLE + "number-columns-spanned", "1")), MAX_SPAN)
+                            covered = span - 1
                             for _ in range(rep):
                                 cells.append(text)
                                 cells.extend([""] * (span - 1))
                         elif c.tag == TABLE + "covered-table-cell":
-                            cells.append("")
+                            cells.extend([""] * (rep - covered))
+                            covered = max(0, covered - rep)
                     rows.append(cells)
                 elif ch.tag in (TABLE + "table-header-rows", TABLE + "table-row-group", TABLE + "table-rows"):
                     collect(ch)
@@ -6498,9 +6751,9 @@ class OdtConverter:
         return render_blocks(blocks)
 
 
-def convert_to_markdown(src, media_dir=None, media_rel="media"):
+def convert_to_markdown(src, media_dir=None, media_rel="media", images=None):
     """Markdown text for a .docx or .odt file. Images are copied into media_dir (if given) and
-    referenced as media_rel/<name>."""
+    referenced as media_rel/<name>. images: a list that gets these references."""
     ext = os.path.splitext(src)[1].lower()
     if ext not in CONVERT_EXTS:
         raise ConvertError("Only .docx and .odt files can be converted")
@@ -6508,50 +6761,66 @@ def convert_to_markdown(src, media_dir=None, media_rel="media"):
         with zipfile.ZipFile(src) as zf:
             media = Media(zf, media_dir, media_rel)
             conv = DocxConverter(zf, media) if ext == ".docx" else OdtConverter(zf, media)
-            return conv.convert()
+            text = conv.convert()
+            if images is not None:
+                images += media.done.values()
+            return text
+    except ConvertError:
+        raise
     except zipfile.BadZipFile:
         raise ConvertError(f"{os.path.basename(src)} is not a valid {ext[1:]} file")
     except ET.ParseError as e:
         raise ConvertError(f"The document's XML could not be read: {e}")
     except OSError as e:
         raise ConvertError(str(e))
+    except Exception as e:   # damaged compression or numbers, unknown encoding, nested too deep, ...
+        log_error("Convert: " + type(e).__name__)
+        raise ConvertError("The document is damaged, or has something in it that mdview can't read")
 
 
 def convert_file(src, dest=None):
     """Convert src next to itself (or to dest). Returns (dest_path, number_of_images)."""
     stem = os.path.splitext(os.path.basename(src))[0]
     dest = os.path.abspath(dest or os.path.join(os.path.dirname(os.path.abspath(src)), stem + ".md"))
-    media_name = os.path.splitext(os.path.basename(dest))[0] + "_media"
+    if same_source(src, dest):
+        raise ConvertError("Choose a different name to avoid overwriting the source file.")
+    media_name = stem = os.path.splitext(os.path.basename(dest))[0] + "_media"
     media_dir = os.path.join(os.path.dirname(dest), media_name)
-    existed = os.path.isdir(media_dir)
-    text = convert_to_markdown(src, media_dir, media_name)
+    n = 1
+    while not os.path.exists(dest) and os.path.lexists(media_dir):   # images of another document (or a renamed one)
+        n += 1
+        media_name = f"{stem}{n}"
+        media_dir = os.path.join(os.path.dirname(dest), media_name)
+    images = []
+    text = convert_to_markdown(src, media_dir, media_name, images)
     try:
         with open(dest, "w", encoding="utf-8") as f:
             f.write(text)
     except OSError as e:
         raise ConvertError(f"Could not write {dest}: {e}")
-    count = len(os.listdir(media_dir)) if os.path.isdir(media_dir) else 0
-    if not existed and count == 0 and os.path.isdir(media_dir):
-        os.rmdir(media_dir)
-    return dest, count
+    return dest, len(images)
 
 
 def convert_cli(args):
     """mdview --convert INPUT.docx|.odt [-o OUTPUT.md | -o -] [--force]"""
-    src, out, force = None, None, False
+    src, out, force, wrong = None, None, False, False
     it = iter(args)
     for a in it:
         if a in ("-o", "--output"):
-            out = next(it, None)
+            out = next(it, "")
         elif a in ("-f", "--force"):
             force = True
-        elif src is None:
+        elif src is None and (a[:1] != "-" or os.path.exists(a)):
             src = a
-    if not src or out == "":
+        else:
+            wrong = True
+    if not src or out == "" or wrong:
         sys.stderr.write(convert_cli.__doc__.strip() + "\n")
         return 2
     try:
         if out == "-":
+            if hasattr(sys.stdout, "reconfigure"):   # like the file it would write, whatever the terminal uses
+                sys.stdout.reconfigure(encoding="utf-8")
             sys.stdout.write(convert_to_markdown(src, None, "media"))
             return 0
         dest = os.path.abspath(out) if out else os.path.join(
@@ -6563,6 +6832,8 @@ def convert_cli(args):
     except ConvertError as e:
         sys.stderr.write(f"mdview: {e}\n")
         return 1
+    if hasattr(sys.stdout, "reconfigure"):   # a file name can have characters that can't be printed
+        sys.stdout.reconfigure(errors="backslashreplace")
     print(f"Wrote {dest}" + (f" and {count} image(s)" if count else ""))
     return 0
 
@@ -6595,22 +6866,15 @@ class ReadingHistory:
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             data = {}
         if not isinstance(data, dict):
             data = {}
         self.recent = self.existing(data.get("recent"))[:10]
         self.tabs = self.existing(data.get("tabs"))
         self.active = data.get("active") if data.get("active") in self.tabs else None
-        self.bookmarks = {}
-        saved = data.get("bookmarks")
-        if isinstance(saved, dict):
-            for path, entries in saved.items():
-                if os.path.isabs(path) and isinstance(entries, list):
-                    marks = {m[0]: m[1] for m in entries[:100] if isinstance(m, list) and len(m) == 2
-                             and type(m[0]) is int and 0 <= m[0] < 2**31 and isinstance(m[1], str)}
-                    if marks:
-                        self.bookmarks[path] = marks
+        self.bookmarks = self.read_bookmarks(data)
+        self.unsaved = False   # bookmarks that couldn't be stored
         self.positions = {}
         positions = data.get("positions")
         if isinstance(positions, dict):
@@ -6618,6 +6882,19 @@ class ReadingHistory:
                 if (os.path.isabs(p) and os.path.isfile(p) and isinstance(pos, list) and len(pos) == 2 and
                         all(isinstance(n, (float, int)) and 0 <= n < 1e12 for n in pos)):
                     self.positions[p] = pos
+
+    @staticmethod
+    def read_bookmarks(data):
+        bookmarks = {}
+        saved = data.get("bookmarks")
+        if isinstance(saved, dict):
+            for path, entries in saved.items():
+                if os.path.isabs(path) and isinstance(entries, list):
+                    marks = {m[0]: m[1] for m in entries[:100] if isinstance(m, list) and len(m) == 2
+                             and type(m[0]) is int and 0 <= m[0] < 2**31 and isinstance(m[1], str)}
+                    if marks:
+                        bookmarks[path] = marks
+        return bookmarks
 
     @staticmethod
     def existing(paths):
@@ -6633,14 +6910,18 @@ class ReadingHistory:
         return pos
 
     def toggle(self, path, line, label):
-        marks = self.bookmarks.setdefault(path, {})
-        if line in marks:
-            del marks[line]
-        else:
-            if len(marks) >= 100:
-                del marks[next(iter(marks))]
-            marks[line] = label
-        self.save()
+        def change():
+            marks = self.bookmarks.setdefault(path, {})
+            if line in marks:
+                del marks[line]
+            else:
+                if len(marks) >= 100:
+                    del marks[next(iter(marks))]
+                marks[line] = label
+        self.save(change)
+
+    def clear_bookmarks(self, path):
+        self.save(lambda: self.bookmarks.pop(path, None))
 
     def remember(self, path, line, ratio):
         self.positions.pop(path, None)
@@ -6648,14 +6929,28 @@ class ReadingHistory:
         if len(self.positions) > 200:
             del self.positions[next(iter(self.positions))]
 
-    def save(self):
-        data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active,
-                    bookmarks={p: list(m.items()) for p, m in self.bookmarks.items()})
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            write_doc(self.path, json.dumps(data), DEFAULT_FMT)
-        except OSError:
-            pass
+    def save(self, change=None):
+        """change: what to do to the bookmarks. It is done to the ones on disk now, so that a window that was opened
+        earlier doesn't bring back or lose what another one changed."""
+        with file_lock(os.path.join(cache_home(), "reading.lock"), 0.5):
+            if not self.unsaved:
+                try:
+                    with open(self.path, encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        self.bookmarks = self.read_bookmarks(data)
+                except (OSError, ValueError, RecursionError):
+                    pass
+            if change:
+                change()
+            data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active,
+                        bookmarks={p: list(m.items()) for p, m in self.bookmarks.items()})
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                write_atomic(self.path, json.dumps(data).encode("ascii"))
+                self.unsaved = False
+            except OSError:
+                self.unsaved = True
 
 
 # ---------- GitHub (API only, including raw Contents responses) ----------
@@ -6919,6 +7214,7 @@ class ReadingDoc:
     pending_place = None
     reading_ready = updating_preview = False
     preview_missed = False   # edits or a reload came while the page was still loading (see page_ready)
+    late_scroll = False   # the editor was scrolled while the preview still had the lines from before an edit
 
     repo = repo_path = None
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
@@ -7422,6 +7718,16 @@ class ReadingDoc:
         else:
             self.pending_place = place
 
+    def scroll_preview(self, line, ratio):
+        self.js("mdScroll(%f,%f)" % (line, ratio))
+        self.late_scroll = bool(self.updating_preview or self.preview_busy())
+
+    def catch_up_scroll(self):
+        """The preview shows the edited text now: go to where the editor was scrolled in the meantime."""
+        if self.late_scroll:
+            self.late_scroll = False
+            self.sync_from_editor()
+
     def record_scroll(self, line, ratio):
         if not self.reading_ready or self not in self.win.docs:
             return
@@ -7467,6 +7773,7 @@ class ReadingDoc:
             self.chunk_headings(starts)
             if not self.preview_busy() and self.current_text() != text:   # edited and undone meanwhile
                 self.update_large()
+            self.catch_up_scroll()
         return False
 
     def chunk_headings(self, starts):
@@ -7493,8 +7800,9 @@ class ReadingDoc:
                     link.href = 'https://mdview.invalid/?' + encodeURIComponent(href);
             }
             """ % json.dumps(list(self.repo_images.items()))
-        self.js("var a=document.querySelector('article'); if(a){a.innerHTML=%s;%s}"
+        self.js("var a=mdArticle(); if(a){mdSet(a,%s);%s}"
                 % (json.dumps(body), tag))
+        self.catch_up_scroll()
 
 
 def comment_key(path):
@@ -7538,6 +7846,7 @@ class PrintJob:
                         data = f.read()
                     if not data.startswith(b"%PDF"):
                         raise OSError("No PDF was written.")
+                    check_writable(self.dest)
                     write_atomic(self.dest, data)   # with the permissions of other files, and through a link
             except OSError as exc:
                 error = str(exc)
@@ -7559,7 +7868,7 @@ def bookmark_label(text, headings, line):
     return (lines[line].strip()[:40] if line < len(lines) else "") or f"Line {line + 1}"
 
 
-FOLDER_EXTS = (".md", ".markdown", ".txt")
+FOLDER_EXTS = MD_EXTS + (".txt",)
 
 
 def folder_stamp(path):
@@ -7681,7 +7990,7 @@ class ReadingWindow:
             url = target.url()
             recent = self.settings["recent_repos"]
             self.settings["recent_repos"] = [url] + [p for p in recent if p != url][:9]
-            save_settings(self.settings)
+            save_settings(self.settings, keys=["recent_repos"])
             self.repo_tree = tree
             self.folder_visible = True
             self.show_folder(True)
@@ -7777,7 +8086,7 @@ class ReadingWindow:
     def save_folder_width(self):
         # Use the existing window timer to avoid writing on every pixel of a drag.
         if self.width_changed:
-            save_settings(self.settings)
+            save_settings(self.settings, keys=["folder_width"])
             self.width_changed = False
 
     def open_folder(self, path):
@@ -7791,7 +8100,7 @@ class ReadingWindow:
         recent = [p for p in self.settings["recent_folders"] if p != path]
         self.settings["recent_folders"] = [path] + recent[:9]
         self.settings["last_folder"] = path
-        save_settings(self.settings)
+        save_settings(self.settings, keys=["recent_folders", "last_folder"])
         self.folder_visible = True
         self.show_folder(True)
 
@@ -8017,8 +8326,7 @@ class ReadingWindow:
         yield "Remove all for this file", self.clear_bookmarks
 
     def clear_bookmarks(self):
-        self.history_store.bookmarks.pop(self.doc.path, None)
-        self.history_store.save()
+        self.history_store.clear_bookmarks(self.doc.path)
 
     def jump_bookmark(self, line):
         d = self.doc
@@ -8030,7 +8338,7 @@ class ReadingWindow:
     def clear_recent(self):
         self.settings["recent_folders"] = []
         self.settings["recent_repos"] = []
-        save_settings(self.settings)
+        save_settings(self.settings, keys=["recent_folders", "recent_repos"])
         self.history_store.recent = []
         self.flush_history()
 
@@ -8273,7 +8581,7 @@ def run(argv, server=None):
                 pass
         state = ev.state
         if ch.isprintable() and not ch.isspace() and ch != "\0":
-            name = ch.upper()
+            name = ch.upper() if len(ch.upper()) == 1 else ch   # as in norm_key
             if not ch.isalpha():
                 state &= ~SHIFT
         else:
@@ -8815,13 +9123,16 @@ def run(argv, server=None):
             """Links: Markdown files open in mdview; web and e-mail links in the default app; anything
             else only after asking (see link_action). Navigations that weren't a click (a page redirect,
             a frame, a replaced load) are ignored."""
-            if dtype != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            if dtype == WebKit2.PolicyDecisionType.RESPONSE:
                 return False
             act = decision.get_navigation_action()
             uri = act.get_request().get_uri()
+            clicked = act.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED
+            newtab = (dtype == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION   # target="_blank"
+                      or act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL))
             base = "https://mdview.invalid/" if self.repo else self.base_uri()
-            if uri.startswith("about:") or uri == base or uri.startswith(base + "#"):
-                return False
+            if uri.startswith(base + "#") or (not clicked and (uri.startswith("about:") or uri == base)):
+                return False   # (a click on a link to this very file would show the page as it was first loaded)
             decision.ignore()
             scheme = GLib.uri_parse_scheme(uri) or ""
             path = host = ""
@@ -8831,15 +9142,15 @@ def run(argv, server=None):
                 except GLib.Error:
                     return True
             what = link_action(scheme, path, host or "")
-            if act.get_navigation_type() != WebKit2.NavigationType.LINK_CLICKED:
+            if not clicked:
                 # Only clicks switch files (like Qt). A page replaced while still loading makes WebKit send an
                 # "other" navigation back to the old file; following it looped between the two files forever.
                 # Dropped files are handled by the window (on_drop), not by WebKit navigation.
                 return True
-            if self.repo_link(uri, act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL)):
+            if self.repo_link(uri, newtab):
                 return True
             if what == "md":
-                newtab = act.get_mouse_button() == 2 or bool(act.get_modifiers() & CTRL) or not self.path
+                newtab = newtab or not self.path
                 anchor = urllib.parse.unquote(uri.partition("#")[2])
                 if uri.partition("#")[0].endswith("?wiki"):
                     GLib.idle_add(lambda: self.follow_note(path, anchor, newtab) and False)
@@ -8863,6 +9174,9 @@ def run(argv, server=None):
             frac = min(1.0, max(0.0, (y - ly) / lh)) if lh > 0 else 0.0
             return it.get_line() + frac
 
+        def sync_from_editor(self):
+            self.on_editor_scroll(self.editor_sw.get_vadjustment())
+
         def on_editor_scroll(self, adj):
             if self.ready and not self.hl_id and self.buffer.get_char_count() > HL_MAX_CHARS:
                 self.hl_id = GLib.timeout_add(60, self.run_highlight)   # colour what scrolls into view
@@ -8871,7 +9185,7 @@ def run(argv, server=None):
             self.lock, self.lock_until = "editor", time.monotonic() + 0.25
             rng = adj.get_upper() - adj.get_page_size()
             ratio = min(1.0, max(0.0, adj.get_value() / rng)) if rng > 0 else 0.0
-            self.view.run_javascript("mdScroll(%f,%f)" % (self.top_line(), ratio), None, None, None)
+            self.scroll_preview(self.top_line(), ratio)
 
         def on_copy(self, ucm, result):   # copy button on a code block
             val = result.get_js_value() if hasattr(result, "get_js_value") else result
@@ -8933,6 +9247,7 @@ def run(argv, server=None):
                 ly, lh = self.editor.get_line_yrange(iter_at_line(self.buffer, min(ln, last)))
                 w = max(0.0, min(1.0, (ratio - 0.9) * 10 + 1e-9))   # glide to the true end of the editor
                 y = (ly + frac * lh) * (1 - w) + y * w
+            self.late_scroll = False
             self.lock, self.lock_until = "preview", time.monotonic() + 0.25
             adj.set_value(max(0.0, min(rng, y)))
 
@@ -9155,7 +9470,7 @@ def run(argv, server=None):
                 return
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
-            save_settings(self.settings)
+            save_settings(self.settings, keys=[key])
             if key == "outline":
                 self.show_outline(value)
                 self.refresh_outline()
@@ -9438,6 +9753,7 @@ def run(argv, server=None):
         def reset_shortcuts(self):
             self.capturing = None
             self.set_setting("shortcuts", {})
+            save_settings(self.settings, keys=["shortcuts"])   # also if another window changed them
             if getattr(self, "keys_win", None):
                 self.keys_status.set_text("All shortcuts are back to their defaults.")
 
@@ -9884,6 +10200,9 @@ def run(argv, server=None):
                 return None
             if not dest.lower().endswith((".md", ".markdown", ".mdown")):
                 dest += ".md"
+                if os.path.exists(dest):   # the dialog only checked the name as typed
+                    self.message(f"{os.path.basename(dest)} already exists.")
+                    return None
             try:
                 dest, _ = convert_file(src, dest)
             except ConvertError as e:
@@ -10787,8 +11106,10 @@ def run_qt(argv, single=False):
     MAC = sys.platform == "darwin"
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
     # JS posts to window.webkit.messageHandlers.* (the GTK API). Here that object is a shim that
-    # writes "__mdview__:<name>:<data>" to the console, which Page.javaScriptConsoleMessage reads.
-    TAG = "__mdview__:"
+    # writes "__mdview__<secret>:<name>:<data>" to the console, which Page.javaScriptConsoleMessage reads. It gets the
+    # messages of web pages in an <iframe> too, and those run scripts: the secret (which only the bridge in the main
+    # frame has) keeps them from filling the clipboard or opening links in mdview's name.
+    TAG = "__mdview__%s:" % secrets.token_hex(16)
     # It also catches clicks on links to other apps' URL schemes (steam:, ms-settings:, ...): Qt WebEngine hands
     # those to the system itself, without asking the page, so they come to Python as a "link" message instead
     # (Doc.on_message asks first). http(s), file, data, about, javascript and blob links still navigate and go
@@ -10803,7 +11124,7 @@ def run_qt(argv, single=False):
               "  if (!m || own.indexOf(m[1].toLowerCase()) >= 0) return;"
               "  e.preventDefault(); console.log('" + TAG + "link:' + a.href); }, true); })();")
     ASTRAL = re.compile("[\U00010000-\U0010ffff]")
-    HTML_LIMIT = 1800000   # setHtml() refuses pages over 2 MB: bigger ones get their body by script
+    HTML_LIMIT = 1900000   # setHtml() refuses pages over 2 MB as a data: URL: bigger ones get their body by script
 
     class OffMap:
         """Python string offsets <-> Qt (UTF-16) positions, which differ after emoji and other
@@ -11079,6 +11400,7 @@ def run_qt(argv, single=False):
             s = self.page.settings()
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
             s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False)   # web pages in frames
             s.setUnknownUrlSchemePolicy(QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes)
             script = QWebEngineScript()
             script.setName("mdview-bridge")
@@ -11182,7 +11504,7 @@ def run_qt(argv, single=False):
             """Show `text` rendered as a whole page."""
             html = render(text, title, self.win.page_theme(), self.win.settings["preview_width"], self)
             self.pending_text = None
-            if len(html) > HTML_LIMIT:
+            if data_url_size(html) > HTML_LIMIT:
                 self.pending_text = text
                 html = render("", title, self.win.page_theme(), self.win.settings["preview_width"])
             self.page.setBackgroundColor(QColor("#0d1117" if self.win.is_dark() else "#ffffff"))
@@ -11550,6 +11872,9 @@ def run_qt(argv, single=False):
             frac = min(1.0, max(0.0, -g.top() / g.height())) if g.height() > 0 else 0.0
             return b.blockNumber() + frac
 
+        def sync_from_editor(self):
+            self.on_editor_scroll(self.editor.verticalScrollBar().value())
+
         def on_editor_scroll(self, value):
             if self.ready and not self.hl_timer.isActive() and self.editor.document().characterCount() > HL_MAX_CHARS:
                 self.hl_timer.start(60)   # colour what scrolls into view
@@ -11558,7 +11883,7 @@ def run_qt(argv, single=False):
             self.lock, self.lock_until = "editor", time.monotonic() + 0.25
             sb = self.editor.verticalScrollBar()
             ratio = min(1.0, max(0.0, sb.value() / sb.maximum())) if sb.maximum() > 0 else 0.0
-            self.js("mdScroll(%f,%f)" % (self.top_line(), ratio))
+            self.scroll_preview(self.top_line(), ratio)
 
         def focus_view(self):
             self.view.setFocus()
@@ -11616,6 +11941,7 @@ def run_qt(argv, single=False):
                 ly, lh = b.firstLineNumber(), max(1, b.lineCount())
                 w = max(0.0, min(1.0, (ratio - 0.9) * 10 + 1e-9))   # glide to the true end of the editor
                 y = (ly + frac * lh) * (1 - w) + y * w
+            self.late_scroll = False
             self.lock, self.lock_until = "preview", time.monotonic() + 0.25
             sb.setValue(int(round(max(0.0, min(rng, y)))))
 
@@ -12134,6 +12460,9 @@ def run_qt(argv, single=False):
                 return None
             if not dest.lower().endswith(MD_EXTS):
                 dest += ".md"
+                if os.path.exists(dest):   # the dialog only checked the name as typed
+                    self.message(f"{os.path.basename(dest)} already exists.")
+                    return None
             try:
                 dest, _ = convert_file(src, dest)
             except ConvertError as e:
@@ -12311,7 +12640,7 @@ def run_qt(argv, single=False):
                 return
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
-            save_settings(self.settings)
+            save_settings(self.settings, keys=[key])
             if key == "outline":
                 self.show_outline(value)
                 self.refresh_outline()
@@ -12581,6 +12910,7 @@ def run_qt(argv, single=False):
 
         def reset_shortcuts(self):
             self.set_setting("shortcuts", {})
+            save_settings(self.settings, keys=["shortcuts"])   # also if another window changed them
             if getattr(self, "keys_win", None):
                 self.keys_status.setText("All shortcuts are back to their defaults.")
 
@@ -13142,14 +13472,25 @@ def run_qt(argv, single=False):
                     prog.setLabelText(f"Downloading mdview {rel['version']}... "
                                       "%.1f of %.1f MB" % (done / 1e6, total / 1e6))
 
+            trouble = []   # the disk is full, ...
+
+            def store(step):
+                try:
+                    step()
+                except OSError as e:
+                    trouble.append(str(e))
+
             def finished():
-                out.write(bytes(reply.readAll()))
-                out.close()
+                store(lambda: out.write(bytes(reply.readAll())))
+                store(out.close)
                 cancelled = reply.error() == QNetworkReply.NetworkError.OperationCanceledError
                 err = None if reply.error() == QNetworkReply.NetworkError.NoError else reply.errorString()
                 reply.deleteLater()
-                if not err:
+                if not err and not trouble:
                     err = verify_download(dest + ".part", rel)
+                    if not err:
+                        store(lambda: os.replace(dest + ".part", dest))
+                err = err or next(iter(trouble), None)
                 if err:
                     try:
                         os.remove(dest + ".part")
@@ -13157,10 +13498,9 @@ def run_qt(argv, single=False):
                         pass
                     self.install_done(rel, None, None, None if cancelled else f"Could not download the update: {err}")
                     return
-                os.replace(dest + ".part", dest)
                 self.run_installer(rel, dest)
 
-            reply.readyRead.connect(lambda: out.write(bytes(reply.readAll())))
+            reply.readyRead.connect(lambda: store(lambda: out.write(bytes(reply.readAll()))))
             reply.downloadProgress.connect(progress)
             reply.finished.connect(finished)
             prog.canceled.connect(reply.abort)
@@ -13625,6 +13965,7 @@ def export_docx_cli(args):
         if not opts.force and os.path.lexists(dest):
             raise FileExistsError(f"{dest} exists (use --force to overwrite)")
         text, _ = read_doc(opts.source)
+        check_writable(dest)
         write_atomic(dest, export_docx(text, os.path.basename(opts.source), os.path.dirname(opts.source),
                                        load_settings()["show_front"]))
         return 0
