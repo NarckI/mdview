@@ -145,7 +145,7 @@ def checkbox_checks(w, M, folder, check, until, js, click, key, insert, undo):
         settled(d)
 
         # ---- what must not tick
-        ask(d, "T.all().forEach(function (b) { b.click(); b.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); }); return 1")
+        ask(d, "T.all().filter(function (b) { return !b.disabled; }).forEach(function (b) { b.click(); b.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); }); return 1")
         click(d, *ask(d, "return T.spot(document.getElementById('words'))"))
         click(d, *ask(d, "return T.spot(document.getElementById('raw'))"))
         pause(0.4)
@@ -270,6 +270,11 @@ def large_checks(w, M, check, until, js, open_md, ask, tick, on, settled, key, i
         check(kept == [True, 100], "large tasks: no part is laid out again: %r" % kept)
         key(d, "Ctrl+Z")
         check(until(lambda: "[ ] task 3" in d.text(), 5) and settled(d) and on(d, "task 3") is False, "large tasks: undone")
+        tick(d, "task 3")
+        until(lambda: "[x] task 3" in d.text(), 5)
+        key(d, "Ctrl+Z")   # before the page has it
+        check(until(lambda: "[ ] task 3" in d.text() and on(d, "task 3") is False, 5) and settled(d) and on(d, "task 3") is False,
+              "large tasks: undone at once")
         insert(d, "# New\n\n- [ ] first\n\n")
         settled(d)
         want = d.text().replace("[ ] task 7", "[x] task 7")

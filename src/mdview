@@ -272,12 +272,12 @@ function mdTaskName(box) {   /* the item's own text, without the lists and block
 function mdTaskLine(box) {   /* its line in the whole document */
   var art = mdArticle(), el = box, up;
   while ((up = DOM.parentNode(el)) && up !== art) el = up;
-  return MDT.lines.get(box) + (up && el._l || 0);
+  return MDT.lines.get(box) + (MD.chunked && up && el._l || 0);
 }
-function mdTaskAll() { return Array.prototype.filter.call(mdAll('input.task'), function (b) { return MDT.lines.has(b); }); }
-function mdTaskShow(el) {
-  mdTaskAll().forEach(function (b) { if (DOM.contains(el, b)) b.checked = el._tasks.on[MDT.lines.get(b)]; });
+function mdTaskAll(el) {
+  return Array.prototype.filter.call(DOM.querySelectorAll(el || MDROOT, 'input.task'), function (b) { return MDT.lines.has(b); });
 }
+function mdTaskShow(el) { mdTaskAll(el).forEach(function (b) { b.checked = el._tasks.on[MDT.lines.get(b)]; }); }
 function mdTaskFocus() {   /* the box that has the focus, to find it again in the new page */
   var b = DOM.activeElement(document);
   return b && MDT.lines.has(b) ? {box: b, line: mdTaskLine(b), name: DOM.getAttribute(b, 'aria-label')} : null;
@@ -291,11 +291,16 @@ function mdTaskRefocus(at) {
 function mdTaskSet(line, on) { mdTaskAll().forEach(function (b) { if (mdTaskLine(b) === line) b.checked = on; }); }
 function mdTaskKey(key, done) {   /* after each change of the page: the text it shows now, with the ticks up to `done` */
   MDT.key = key; MDT.n = Math.max(MDT.n, done);
-  MDT.ticks = MDT.ticks.filter(function (t) { return t.n > done; });
-  MDT.ticks.forEach(function (t) { mdTaskSet(t.line, t.on); });
+  mdTaskDraw(function (t) { return t.n > done; });
 }
-function mdTaskBack(n) {   /* Python didn't take this one */
-  MDT.ticks = MDT.ticks.filter(function (t) { if (t.n === n) mdTaskSet(t.line, !t.on); return t.n !== n; });
+function mdTaskBack(n) { mdTaskDraw(function (t) { return t.n !== n; }); }   /* Python didn't take this one */
+function mdTaskDrop(n) { mdTaskDraw(function (t) { return t.n > n; }); }     /* undone, maybe before it was rendered */
+function mdTaskDraw(keep) {   /* the boxes as they were rendered, with the ticks that aren't in there yet */
+  var art = mdArticle();
+  if (!MDT.ticks.length) return;
+  MDT.ticks = MDT.ticks.filter(keep);
+  (MD.chunked ? Array.prototype.slice.call(DOM.children(art)) : [art]).forEach(function (el) { if (el._tasks) mdTaskShow(el); });
+  MDT.ticks.forEach(function (t) { mdTaskSet(t.line, t.on); });
 }
 function mdTaskPost(m) {
   var w = window.webkit, h = w && w.messageHandlers && w.messageHandlers.task;
@@ -8398,6 +8403,7 @@ class ReadingDoc:
         if self is self.win.doc and (self.win.editing() or (self.undo_depth(), text_key(self.current_text())) in (
                 self.tick_undo if undo else self.tick_redo)):
             self.step_history(undo)
+            self.js("mdTaskDrop(%d)" % self.tick_last)
 
     def disk_changed(self):
         """True if the file on disk isn't the one this tab loaded or last saved (missing: False)."""
