@@ -6,6 +6,7 @@ import codecs
 import collections
 import contextlib
 import difflib
+import errno
 import functools
 import hashlib
 import html as htmlmod
@@ -1382,7 +1383,7 @@ def config_home():
         return os.environ.get("APPDATA") or os.path.expanduser("~")
     if sys.platform == "darwin":
         return os.path.expanduser("~/Library/Application Support")
-    return os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 
 
 CONFIG = os.path.join(config_home(), "mdview", "theme")
@@ -1395,7 +1396,7 @@ def repo_source():
     `mdview --set-repo`, else the checkout this copy is running from. None if there is none."""
     cands = [os.environ.get("MDVIEW_REPO", "")]
     try:
-        cands.append(open(REPO_FILE, encoding="utf-8").read().strip())
+        cands.append(open(REPO_FILE, encoding="utf-8", errors="surrogateescape").read().strip())
     except OSError:
         pass
     cands.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -1557,7 +1558,8 @@ def take_reopen(path=None):
         pass
     if not isinstance(data, dict) or not isinstance(data.get("until"), (int, float)) or data["until"] < time.time():
         return [], 0
-    files = [p for p in data.get("files") or [] if isinstance(p, str) and os.path.isfile(p)]
+    files = data.get("files")
+    files = [p for p in (files if isinstance(files, list) else []) if isinstance(p, str) and os.path.isfile(p)]
     active = data.get("active") if isinstance(data.get("active"), int) else 0
     return files, active if 0 <= active < len(files) else 0
 
@@ -1605,9 +1607,13 @@ def set_repo_cli(args):
     if not os.path.isfile(os.path.join(path, "src", "mdview")):
         sys.stderr.write(f"mdview: {path} has no src/mdview, so it is not the mdview repo\n")
         return 1
-    os.makedirs(os.path.dirname(REPO_FILE), exist_ok=True)
-    with open(REPO_FILE, "w", encoding="utf-8") as f:
-        f.write(path)
+    try:
+        os.makedirs(os.path.dirname(REPO_FILE), exist_ok=True)
+        with open(REPO_FILE, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(path)
+    except OSError as e:
+        sys.stderr.write(f"mdview: could not save the setting: {e}\n")
+        return 1
     print(f"mdview: watching {path} for updates")
     return 0
 
@@ -2878,7 +2884,8 @@ def export_docx(text, title, base_dir, show_front=True):
 def document_head(title, attr, csp):
     return (f"<!doctype html><html{attr}><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"{csp}\">"
-            f"<title>{htmlmod.escape(title)}</title><style>{CSS}</style></head>")
+            # a file name that isn't valid UTF-8 has characters that can't be written
+            f"<title>{htmlmod.escape(title.encode('utf-8', 'replace').decode())}</title><style>{CSS}</style></head>")
 
 
 def render(text, title="Markdown", theme="auto", width="normal", doc=None):
@@ -2910,7 +2917,7 @@ def link_action(scheme, path="", host=""):
     if scheme == "file":
         if network_share(scheme, host):
             return "ask"
-        return "md" if path.lower().endswith((".md", ".markdown")) else "ask"
+        return "md" if path.lower().endswith(MD_EXTS) else "ask"
     if scheme in ("", "javascript", "data", "blob", "about", "filesystem"):
         return "block"
     return "ask"
@@ -3283,7 +3290,7 @@ def load_theme():
     try:
         t = open(CONFIG).read().strip()
         return t if t in THEMES else "auto"
-    except OSError:
+    except (OSError, ValueError):
         return "auto"
 
 
@@ -3359,18 +3366,26 @@ def load_settings(path=None):
     try:
         with open(path or SETTINGS_FILE, encoding="utf-8") as f:
             return clean_settings(json.load(f))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return clean_settings({})
 
 
-def save_settings(s, path=None):
+def save_settings(s, path=None, keys=None):
+    """keys: the settings that were changed; the others stay as they are on disk, where another window may have
+    changed them. None: save all of `s`."""
     path = path or SETTINGS_FILE
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(clean_settings(s), f, indent=1, sort_keys=True)
-        os.replace(tmp, path)
+        with file_lock(os.path.join(cache_home(), "settings.lock"), 0.5):
+            if keys is not None:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        disk = json.load(f)
+                    if isinstance(disk, dict):
+                        s = dict(clean_settings(disk), **{k: s[k] for k in keys})
+                except (OSError, ValueError, RecursionError):
+                    pass   # nothing usable there: save all
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_atomic(path, json.dumps(clean_settings(s), indent=1, sort_keys=True).encode("ascii"))
     except OSError:
         pass
 
@@ -3425,12 +3440,14 @@ def write_atomic(path, data, mode=None):
     path = os.path.realpath(path)   # replace the target, preserving the link
     try:
         mode = mode or os.stat(path).st_mode
+        if os.path.exists(path) and not os.access(path, os.W_OK):   # replacing it only needs access to the folder
+            raise PermissionError(errno.EACCES, "The file is read-only", path)
     except FileNotFoundError:
         mask = os.umask(0)
         os.umask(mask)
         mode = 0o666 & ~mask
-    folder, name = os.path.split(path)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + name + ".", suffix=".tmp")
+    # not named after the file, whose name can already be as long as names may be
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".mdview-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -3588,7 +3605,7 @@ def norm_key(k):
     if len(key) == 1:
         if not key.isprintable() or key.isspace():
             return None
-        key = key.upper()
+        key = key.upper() if len(key.upper()) == 1 else key   # "ß".upper() is "SS"
     else:
         key = KEY_NAMES.get(key.strip().lower())
         if key is None:
@@ -6577,22 +6594,15 @@ class ReadingHistory:
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             data = {}
         if not isinstance(data, dict):
             data = {}
         self.recent = self.existing(data.get("recent"))[:10]
         self.tabs = self.existing(data.get("tabs"))
         self.active = data.get("active") if data.get("active") in self.tabs else None
-        self.bookmarks = {}
-        saved = data.get("bookmarks")
-        if isinstance(saved, dict):
-            for path, entries in saved.items():
-                if os.path.isabs(path) and isinstance(entries, list):
-                    marks = {m[0]: m[1] for m in entries[:100] if isinstance(m, list) and len(m) == 2
-                             and type(m[0]) is int and 0 <= m[0] < 2**31 and isinstance(m[1], str)}
-                    if marks:
-                        self.bookmarks[path] = marks
+        self.bookmarks = self.read_bookmarks(data)
+        self.unsaved = False   # bookmarks that couldn't be stored
         self.positions = {}
         positions = data.get("positions")
         if isinstance(positions, dict):
@@ -6600,6 +6610,19 @@ class ReadingHistory:
                 if (os.path.isabs(p) and os.path.isfile(p) and isinstance(pos, list) and len(pos) == 2 and
                         all(isinstance(n, (float, int)) and 0 <= n < 1e12 for n in pos)):
                     self.positions[p] = pos
+
+    @staticmethod
+    def read_bookmarks(data):
+        bookmarks = {}
+        saved = data.get("bookmarks")
+        if isinstance(saved, dict):
+            for path, entries in saved.items():
+                if os.path.isabs(path) and isinstance(entries, list):
+                    marks = {m[0]: m[1] for m in entries[:100] if isinstance(m, list) and len(m) == 2
+                             and type(m[0]) is int and 0 <= m[0] < 2**31 and isinstance(m[1], str)}
+                    if marks:
+                        bookmarks[path] = marks
+        return bookmarks
 
     @staticmethod
     def existing(paths):
@@ -6615,14 +6638,18 @@ class ReadingHistory:
         return pos
 
     def toggle(self, path, line, label):
-        marks = self.bookmarks.setdefault(path, {})
-        if line in marks:
-            del marks[line]
-        else:
-            if len(marks) >= 100:
-                del marks[next(iter(marks))]
-            marks[line] = label
-        self.save()
+        def change():
+            marks = self.bookmarks.setdefault(path, {})
+            if line in marks:
+                del marks[line]
+            else:
+                if len(marks) >= 100:
+                    del marks[next(iter(marks))]
+                marks[line] = label
+        self.save(change)
+
+    def clear_bookmarks(self, path):
+        self.save(lambda: self.bookmarks.pop(path, None))
 
     def remember(self, path, line, ratio):
         self.positions.pop(path, None)
@@ -6630,14 +6657,28 @@ class ReadingHistory:
         if len(self.positions) > 200:
             del self.positions[next(iter(self.positions))]
 
-    def save(self):
-        data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active,
-                    bookmarks={p: list(m.items()) for p, m in self.bookmarks.items()})
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            write_doc(self.path, json.dumps(data), DEFAULT_FMT)
-        except OSError:
-            pass
+    def save(self, change=None):
+        """change: what to do to the bookmarks. It is done to the ones on disk now, so that a window that was opened
+        earlier doesn't bring back or lose what another one changed."""
+        with file_lock(os.path.join(cache_home(), "reading.lock"), 0.5):
+            if not self.unsaved:
+                try:
+                    with open(self.path, encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        self.bookmarks = self.read_bookmarks(data)
+                except (OSError, ValueError, RecursionError):
+                    pass
+            if change:
+                change()
+            data = dict(recent=self.recent, positions=self.positions, tabs=self.tabs, active=self.active,
+                        bookmarks={p: list(m.items()) for p, m in self.bookmarks.items()})
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                write_doc(self.path, json.dumps(data), DEFAULT_FMT)
+                self.unsaved = False
+            except OSError:
+                self.unsaved = True
 
 
 # ---------- GitHub (API only, including raw Contents responses) ----------
@@ -7530,7 +7571,7 @@ def bookmark_label(text, headings, line):
     return (lines[line].strip()[:40] if line < len(lines) else "") or f"Line {line + 1}"
 
 
-FOLDER_EXTS = (".md", ".markdown", ".txt")
+FOLDER_EXTS = MD_EXTS + (".txt",)
 
 
 def folder_stamp(path):
@@ -7652,7 +7693,7 @@ class ReadingWindow:
             url = target.url()
             recent = self.settings["recent_repos"]
             self.settings["recent_repos"] = [url] + [p for p in recent if p != url][:9]
-            save_settings(self.settings)
+            save_settings(self.settings, keys=["recent_repos"])
             self.repo_tree = tree
             self.folder_visible = True
             self.show_folder(True)
@@ -7748,7 +7789,7 @@ class ReadingWindow:
     def save_folder_width(self):
         # Use the existing window timer to avoid writing on every pixel of a drag.
         if self.width_changed:
-            save_settings(self.settings)
+            save_settings(self.settings, keys=["folder_width"])
             self.width_changed = False
 
     def open_folder(self, path):
@@ -7762,7 +7803,7 @@ class ReadingWindow:
         recent = [p for p in self.settings["recent_folders"] if p != path]
         self.settings["recent_folders"] = [path] + recent[:9]
         self.settings["last_folder"] = path
-        save_settings(self.settings)
+        save_settings(self.settings, keys=["recent_folders", "last_folder"])
         self.folder_visible = True
         self.show_folder(True)
 
@@ -7987,8 +8028,7 @@ class ReadingWindow:
         yield "Remove all for this file", self.clear_bookmarks
 
     def clear_bookmarks(self):
-        self.history_store.bookmarks.pop(self.doc.path, None)
-        self.history_store.save()
+        self.history_store.clear_bookmarks(self.doc.path)
 
     def jump_bookmark(self, line):
         d = self.doc
@@ -8000,7 +8040,7 @@ class ReadingWindow:
     def clear_recent(self):
         self.settings["recent_folders"] = []
         self.settings["recent_repos"] = []
-        save_settings(self.settings)
+        save_settings(self.settings, keys=["recent_folders", "recent_repos"])
         self.history_store.recent = []
         self.flush_history()
 
@@ -8243,7 +8283,7 @@ def run(argv, server=None):
                 pass
         state = ev.state
         if ch.isprintable() and not ch.isspace() and ch != "\0":
-            name = ch.upper()
+            name = ch.upper() if len(ch.upper()) == 1 else ch   # as in norm_key
             if not ch.isalpha():
                 state &= ~SHIFT
         else:
@@ -9088,7 +9128,7 @@ def run(argv, server=None):
                 return
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
-            save_settings(self.settings)
+            save_settings(self.settings, keys=[key])
             if key == "outline":
                 self.show_outline(value)
                 self.refresh_outline()
@@ -12244,7 +12284,7 @@ def run_qt(argv, single=False):
                 return
             self.settings[key] = value
             self.settings = clean_settings(self.settings)
-            save_settings(self.settings)
+            save_settings(self.settings, keys=[key])
             if key == "outline":
                 self.show_outline(value)
                 self.refresh_outline()
