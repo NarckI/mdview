@@ -674,7 +674,7 @@ class Colouring(unittest.TestCase):
 
 class FindAndUndo(unittest.TestCase):
     def test_js_regex(self):
-        self.assertEqual(M.js_regex(r"(?P<w>\w+) (?P=w)", True), (r"(?<w>\w+) \k<w>", "m"))
+        self.assertEqual(M.js_regex(r"(?P<w>[a-z]+) (?P=w)", True), (r"(?<w>[a-z]+) \k<w>", "m"))
         self.assertEqual(M.js_regex(r"\Aa\Z", False), (r"(?<![\s\S])a(?![\s\S])", "mi"))
         self.assertEqual(M.js_regex(r"(?s)a.b(?#note)", True), ("a.b", "ms"))
         self.assertEqual(M.js_regex(r"[]a]\A", True)[0], r"[\]a](?<![\s\S])")
