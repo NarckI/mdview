@@ -194,7 +194,7 @@ Download from the [latest release](https://github.com/NarckI/mdview/releases/lat
   xdg-mime default mdview.desktop text/markdown   # optional: make it the default for .md files
   ```
 - **Android (7.0+):** `mdview-<version>-android.apk`. Open it on the phone and allow installing from your browser
-  or file manager when Android asks. Later versions install over it (same signature), keeping your settings.
+  or file manager when Android asks. After that mdview updates itself (tap **⬆**), keeping your settings.
 
 ## Update notifications
 
@@ -299,7 +299,10 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Choose **☰ → Print or save as PDF…** to print the rendered document or select **Save as PDF** in Android’s print dialog.
 - Use **☰ → Share…** to send the current edits as a Markdown file, standalone HTML, or plain text.
 - If the WebView stops unexpectedly, mdview tries to reopen the document and recover its latest draft.
-- Shows **⬆ x.y.z** when a newer release is out; **Download** fetches the APK in the browser.
+- Shows **⬆ x.y.z** when a newer release is out. **Update** downloads it inside the app, checks it against GitHub's
+  SHA-256 checksum and opens Android's installer: confirm there, then tap **Open**. The first time, Android asks you to allow
+  installing apps from mdview. Your document, with unsaved changes, opens
+  again afterwards. (Up to 1.37.0 the button opened the browser instead.)
 - Choose **Open folder** on the welcome screen or in ☰ and grant access once. Under **Folders**, browse the folder
   and its subfolders. Relative Markdown links and images work inside that tree. Back returns to the previous file.
   To forget a folder and release access, tap **✕** beside it. If you opened a file separately, tap a relative link
@@ -326,11 +329,12 @@ cd mobile
 npm ci
 npm test                          # renderer, find, version checks
 npm run sync                      # bundles src/ into www/ and copies it into android/
-cd android && ./gradlew assembleDebug   # app/build/outputs/apk/debug/app-debug.apk
+cd android && ./gradlew assembleGithubDebug   # app/build/outputs/apk/github/debug/app-github-debug.apk
 ```
 
 The version is the desktop's (`VERSION` in `src/mdview`): Gradle reads it, so a release covers every platform.
 CI (`.github/workflows/android.yml`) builds and signs the APK and installs it on an emulator as a smoke test.
+On branches it also lets an old build update itself to the latest release (`mobile/tools/update-test.py`).
 `node build.mjs --dev` plus any static server on `mobile/www` runs the UI in a desktop browser (with a file-input
 fallback instead of the native plugin).
 

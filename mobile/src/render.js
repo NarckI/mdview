@@ -429,8 +429,10 @@ export function parseRelease(data) {
   const version = String(data.tag_name || "").replace(/^[vV]/, "");
   if (!versionTuple(version)) return null;
   const apk = (data.assets || []).find((a) => a && /\.apk$/i.test(String(a.name || "")) && a.browser_download_url);
+  const digest = /^sha256:([0-9a-f]{64})$/i.exec(apk?.digest || "");
   return { version, page: data.html_url || "https://github.com/NarckI/mdview/releases",
-    notes: String(data.body || "").trim(), download: apk ? apk.browser_download_url : null };
+    notes: String(data.body || "").trim(), download: apk ? apk.browser_download_url : null,
+    sha256: digest ? digest[1].toLowerCase() : null };
 }
 
 export { findAll, replacer } from "./find.js";

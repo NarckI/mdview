@@ -37,6 +37,12 @@ android {
             }
         }
     }
+    // github: the APK on the releases page, which can update itself. play: the bundle for Google Play, which may not.
+    flavorDimensions = ["store"]
+    productFlavors {
+        github { dimension "store" }
+        play { dimension "store" }
+    }
     buildTypes {
         release {
             if (System.getenv('MDVIEW_KEYSTORE')) signingConfig signingConfigs.release

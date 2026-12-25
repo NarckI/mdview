@@ -45,7 +45,10 @@ test("version compare and release parsing", () => {
   assert.ok(!newer("bad", "1.0.0"));
   const rel = parseRelease({ tag_name: "v1.16.0", html_url: "page", body: " notes ",
     assets: [{ name: "mdview_1.16.0_all.deb", browser_download_url: "deb" }, { name: "mdview-1.16.0.apk", browser_download_url: "apk" }] });
-  assert.deepEqual(rel, { version: "1.16.0", page: "page", notes: "notes", download: "apk" });
+  assert.deepEqual(rel, { version: "1.16.0", page: "page", notes: "notes", download: "apk", sha256: null });
+  const asset = { name: "mdview-1.16.0.apk", browser_download_url: "apk" };
+  const sum = (digest) => parseRelease({ tag_name: "v1.16.0", assets: [{ ...asset, digest }] }).sha256;
+  assert.deepEqual([sum("sha256:" + "AB".repeat(32)), sum("sha256:12"), sum("md5:" + "ab".repeat(32))], ["ab".repeat(32), null, null]);
   assert.equal(parseRelease({ tag_name: "v2.0.0", prerelease: true }), null);
   assert.equal(parseRelease({ tag_name: "v2.0.0", assets: [] }).download, null);
 });

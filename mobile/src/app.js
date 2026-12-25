@@ -5,7 +5,7 @@ import { exportHtml, shareName } from "./exporthtml.js";
 import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
-import { SystemBars } from "@capacitor/core";
+import { SystemBars, registerPlugin } from "@capacitor/core";
 import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, parseRelease, newer, plainHref } from "./render.js";
 import { searcher, replacement } from "./find.js";
 import { editorHistory, putText } from "./undo.js";
@@ -19,6 +19,7 @@ import { markChanges, unmarkChanges, replaceMarked } from "./changemarks.js";
 const VERSION = __VERSION__;
 const REPO = "https://github.com/NarckI/mdview";
 const LATEST = "https://api.github.com/repos/NarckI/mdview/releases/latest";
+const LATEST_KEY = "mdview.latest", INSTALLING = "mdview.installing";
 const UPDATE_EVERY = 6 * 3600 * 1000;
 const MAX_RECENT = 15;
 const READ_AGAIN_MS = 10000;
@@ -1497,16 +1498,22 @@ function onEditorKey(ev) {
 }
 
 // ---------- update check ----------
-let latest = null;
+// Downloads and installs a release (UpdatePlugin.java, only in the GitHub APK). In a browser there is none.
+const MdUpdate = __PLAY__ ? null : isNative ? registerPlugin("MdUpdate") : {};
+let latest = null, updating = "";
+function showLatest(rel) {
+  latest = rel;
+  el.update.hidden = !rel;
+  if (rel) el.update.querySelector("span").textContent = updating || rel.version;
+}
 async function checkUpdates(manual) {
   try {
     const r = await fetch(LATEST, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
     if (!r.ok) throw new Error("GitHub answered " + r.status);
     const rel = parseRelease(await r.json());
     if (rel && newer(rel.version, VERSION)) {
-      latest = rel;
-      el.update.hidden = false;
-      el.update.querySelector("span").textContent = rel.version;
+      showLatest(rel);
+      store(LATEST_KEY, JSON.stringify(rel));
       if (manual) showUpdate();
     } else if (manual) {
       toast(`mdview ${VERSION} is the latest version`);
@@ -1518,14 +1525,53 @@ async function checkUpdates(manual) {
 }
 async function showUpdate() {
   if (!latest) return;
+  if (updating) return toast(`Downloading the update: ${updating}`);
+  const rel = latest, own = !!(rel.download && rel.sha256 && MdUpdate.download);   // else the browser downloads it
   const notes = latest.notes ? latest.notes.slice(0, 1500) : "";
   const c = await ask(`mdview ${latest.version} is available`, `You have ${VERSION}.` + (notes ? "\n\n" + notes : ""),
-    latest.download ? ["Later", "Release page", "Download"] : ["Later", "Release page"], { pre: true });
-  if (c === 2) openUrl(latest.download);
-  else if (c === 1) openUrl(latest.page);
+    latest.download ? ["Later", "Release page", own ? "Update" : "Download"] : ["Later", "Release page"], { pre: true });
+  if (c === 2) own ? installUpdate(rel) : openUrl(rel.download);
+  else if (c === 1) openUrl(rel.page);
+}
+async function installUpdate(rel) {
+  if (updating) return;
+  const progress = (s) => { updating = s; showLatest(latest); };
+  let listener;
+  progress("…");
+  toast(`Downloading mdview ${rel.version}…`);
+  try {
+    listener = await MdUpdate.addListener("progress", ({ percent }) => { if (percent >= 0) progress(percent + "%"); });
+    await MdUpdate.download({ url: rel.download, sha256: rel.sha256 });
+    // Android ignores an installer opened by an app in the background.
+    while (document.hidden) await new Promise((ok) => document.addEventListener("visibilitychange", ok, { once: true }));
+    if (isDirty()) {   // Android stops the app to update it: the draft brings the edits back
+      writeDraft();
+      if (draftFailed && isDirty()) {
+        if (await ask("Save your changes first", `${doc.name} has unsaved changes that would be lost during the update.`, ["Cancel", "Save"]) !== 1
+          || !(await save()) || isDirty()) return;
+      }
+    }
+    rememberSession();
+    store(INSTALLING, "1");   // still there at the next start: Android stopped the app to update it
+    await MdUpdate.install();
+  } catch (e) {
+    localStorage.removeItem(INSTALLING);
+    const problem = "The update did not work: " + msg(e);
+    if (!el.dialog.hidden) toast(problem);   // don't take the place of another question
+    else if (await ask("Update", problem, ["Close", "Download in browser"]) === 1) openUrl(rel.download);
+  } finally {
+    listener?.remove();
+    progress("");
+  }
 }
 function maybeCheck() {
   if (!settings.checkUpdates) return;
+  if (!latest) {   // found before the app was last closed
+    try {
+      const rel = JSON.parse(localStorage.getItem(LATEST_KEY));
+      if (rel && newer(rel.version, VERSION)) showLatest(rel); else localStorage.removeItem(LATEST_KEY);
+    } catch { localStorage.removeItem(LATEST_KEY); }
+  }
   const last = +localStorage.getItem("mdview.lastCheck") || 0;
   if (Date.now() - last > UPDATE_EVERY || latest) checkUpdates(false);
 }
@@ -1785,10 +1831,12 @@ async function restoreSession() {
   if (uri && !file.uri) comments.moved(uri);
 }
 
+const updated = !__PLAY__ && localStorage.getItem(INSTALLING);   // read before "resume" can remove it
+if (!__PLAY__ && updated) localStorage.removeItem(INSTALLING);
 async function launch(crashed, incoming) {
   if (incoming?.error) return openIncoming(incoming);
   if (typeof incoming?.text === "string") openIncoming(incoming);
-  else if (crashed) await restoreSession();
+  else if (crashed || updated) await restoreSession();
   else localStorage.removeItem(SESSION);
   if (crashed) toast("The page stopped unexpectedly and was reloaded.");
 }
@@ -1802,6 +1850,7 @@ async function start() {
     $("#d-updates").remove();
   } else {
     el.update.onclick = showUpdate;
+    if (isNative) App.addListener("resume", () => localStorage.removeItem(INSTALLING));   // back without updating
     $("#d-updates").onclick = () => { closeDrawer(); checkUpdates(true); };
     $("#s-updates").onchange = (e) => { setSetting("checkUpdates", e.target.checked); if (e.target.checked) checkUpdates(false); };
     document.addEventListener("visibilitychange", () => { if (!document.hidden) maybeCheck(); });
@@ -1823,6 +1872,7 @@ window.mdviewTest = {
   shareDoc, snapshotHtml,
   simulateCrashRestart: incoming => launch(true, incoming),
   MdFile, confirmLeave, checkDisk, onBack,
+  ...(__PLAY__ ? {} : { MdUpdate, checkUpdates, maybeCheck }),
   showDoc, setMode, doc, render, nextChange, openFind, runFind, goFind, findState, save, settings: () => settings,
 };
 start();
