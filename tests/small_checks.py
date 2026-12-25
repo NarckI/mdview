@@ -5,6 +5,10 @@ from unittest.mock import patch
 SIDES = ("return [MDS.n, scrollY, mdSlideRoom(), innerHeight].concat([...document.querySelectorAll('.mermaid-block')].map(function (e) {"
          "var r = e.getBoundingClientRect(); return [e.scrollLeft, e.scrollWidth, e.clientWidth, r.top, r.bottom]; }))")
 
+WIDE = '<svg viewBox="0 0 9000 60" style="width:9000px"><rect width="9000" height="60"/></svg>'
+TRAP = ('<div class="mermaid-block mermaid-done" dir="rtl">%s</div>\n\n'
+        '<form class="mermaid-block mermaid-done"><input name="style"><input name="scrollLeft">%s</form>') % (WIDE, WIDE)
+
 
 def wide_diagram_checks(w, M, folder, check, until, js, key):
     """A diagram that is too wide for one screen scrolls from side to side, with the same keys as the rest."""
@@ -12,7 +16,8 @@ def wide_diagram_checks(w, M, folder, check, until, js, key):
     path = os.path.join(folder, "small-wide.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write("# First\n\n---\n\n# Wide\n\n" + "Words before it. " * 110 + "\n\n" + diagram(12, "LR") + "\n" + "Words between them. " * 200 +
-                "\n\n" + diagram(20, "LR") + "\n" + "Words after it. " * 150 + "\n\nLASTWORDS\n\n---\n\n# Last\n")
+                "\n\n" + diagram(20, "LR") + "\n" + "Words after it. " * 150 + "\n\nLASTWORDS\n\n---\n\n# Trap\n\n" + TRAP +
+                "\n\n---\n\n# Last\n")
     w.open_path(path)
     until(lambda: w.doc.reading_ready, 10)
     w.actions["slideshow"]()
@@ -60,6 +65,14 @@ def wide_diagram_checks(w, M, folder, check, until, js, key):
             drawn()
             now = js(show.ui, SIDES)
             check(now[1] >= now[2] - 2 and all(x[0] + x[2] >= x[1] - 2 for x in now[4:]), "small: back begins at the end of the diagrams: %s" % now)
+    show.go(2, "top")
+    until(lambda: at() == 2, 5)
+    drawn()
+    for _ in range(8):
+        if at() == 2:
+            key(show, "PgDown")
+            until(lambda: at() == 3, 1)
+    check(at() == 3, "small: a document can't stop the keys with a diagram that doesn't scroll")
     w.end_slides()
 
 

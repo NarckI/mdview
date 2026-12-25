@@ -1713,7 +1713,7 @@ function mdSlideFit() {
   small = 0.4 * H / most; big = 0.86 * H;   /* the height of a picture: the least while there is text, and the most on screen */
   var forms = mdAll('.math-block, .math-display'), wides = mdAll('article pre, article table, article iframe'), i;
   for (i = 0; i < forms.length; i++) forms[i].style.zoom = '';
-  var sides = Array.prototype.map.call(mdAll('article .mermaid-block > svg'), function (svg) {
+  var sides = Array.prototype.map.call(mdAll('article div.mermaid-block > svg'), function (svg) {
     var el = DOM.parentNode(svg), was = [el, el.scrollLeft / Math.max(1, el.scrollWidth - el.clientWidth)];
     var box = (DOM.getAttribute(svg, 'viewBox') || '').trim().split(/[\\s,]+/), high = +box[3];
     if (!(high > 0)) return was;
@@ -1786,17 +1786,18 @@ function mdSlideGo(n, place) {
 }
 /* Go on to the right in a wide diagram that is on the screen, or back to the left. False if there is none, or it is at its end. */
 function mdSlideAside(next) {
-  var all = Array.prototype.slice.call(mdAll('article .mermaid-block')), H = window.innerHeight, i, el, left, r, d;
+  var all = Array.prototype.slice.call(mdAll('article div.mermaid-block')), H = window.innerHeight, i, el, left, r, d, was;
   if (!next) all.reverse();
   for (i = 0; i < all.length; i++) {
     el = all[i]; r = DOM.getBoundingClientRect(el);
     left = next ? el.scrollWidth - el.clientWidth - el.scrollLeft : el.scrollLeft;
     if (!(left > 2) || (next ? r.top < -2 || r.top >= H : r.bottom > H + 2 || r.bottom <= 0)) continue;
-    MDS.place = null;
+    was = [el.scrollLeft, window.scrollY];
     d = next ? Math.min(r.bottom - H, r.top, mdSlideRoom() - window.scrollY) : Math.min(-r.top, H - r.bottom, window.scrollY);
     if (d > 2) window.scrollBy(0, next ? d : -d);   /* first all of its height */
     else el.scrollLeft += (next ? 0.85 : -0.85) * el.clientWidth;
-    return true;
+    /* styles of the document can keep it where it is: then the slide has to go on */
+    if (Math.abs(el.scrollLeft - was[0]) > 1 || Math.abs(window.scrollY - was[1]) > 1) { MDS.place = null; return true; }
   }
   return false;
 }
