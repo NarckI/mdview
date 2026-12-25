@@ -10,6 +10,7 @@ import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, r
 import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
+import { commentsUi } from "./comments-ui.js";
 
 const VERSION = __VERSION__;
 const REPO = "https://github.com/NarckI/mdview";
@@ -126,6 +127,7 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
   el.preview.scrollTop = 0; el.editor.scrollTop = 0;
   updateTitle();
+  comments.open();
   restorePlace();
   if (doc.uri) {
     if (file.persisted !== false) addRecent(doc.uri, doc.name);
@@ -149,6 +151,7 @@ function closeDoc() {
   closeFind();
   setMode("view", { keepPlace: false });
   updateTitle(); renderRecent();
+  comments.open();
 }
 
 function updateTitle() {
@@ -519,7 +522,7 @@ function renderMath(root) {
     document.head.appendChild(link);
   }
   for (const m of els) {
-    const tex = m.textContent;
+    const tex = m.mdTex = m.textContent;
     try {
       katex.render(tex, m, { displayMode: !m.classList.contains("math-inline"), throwOnError: false, trust: false,
         strict: "ignore", maxSize: 50, maxExpand: 1000 });
@@ -1009,7 +1012,7 @@ async function newDoc() {
       const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
       if (c < 0 || id !== doc.id) return;
       if (c === 1) {
-        doc.newKey = key; el.editor.value = d.text; updateTitle(); rememberSession();
+        doc.newKey = key; el.editor.value = d.text; updateTitle(); rememberSession(); comments.open();
         if (document.body.dataset.mode === "split") render();
         break;
       }
@@ -1060,6 +1063,7 @@ async function saveDoc() {
       if (id !== doc.id) return true;   // t is saved; the document open now has its own state
       doc.saved = t; doc.base = textId(t); doc.writable = true;
       writeDraft();   // removes the draft, or keeps what was typed while saving
+      comments.follow();
       updateTitle(); toast("Saved");
       return true;
     } catch (e) {
@@ -1085,6 +1089,7 @@ async function saveAs() {
     if (doc.folder?.github) historyStack.length = 0;
     doc.folder = null;
     rememberSession();
+    comments.moved();
     images.clear();
     render(true);
     addRecent(doc.uri, doc.name);
@@ -1457,9 +1462,20 @@ function about() {
   });
 }
 
+// ---------- comments on passages ----------
+const comments = commentsUi({
+  doc, text, isDirty, ask, toast, msg, closeDrawer, rendered: () => renderedText, share: (o) => MdFile.share(o),
+  goTo(line) {
+    restoring = null;
+    if (doc.mode === "edit") scrollEditorToLine(line, true);
+    if (document.body.dataset.mode !== "edit") scrollPreviewToLine(line);
+  },
+});
+
 // ---------- back button ----------
 async function onBack() {
   if (!el.dialog.hidden) return finishDialog(-1);
+  if (comments.back()) return;
   if (browsing) return upFolder();
   if (el.drawer.classList.contains("open")) return closeDrawer();
   if (findState.open) return closeFind();
@@ -1497,7 +1513,7 @@ function wire() {
   browser.querySelector("button").onclick = closeBrowser;
   for (const id of ["#w-folder", "#d-folder"]) $(id).onclick = () => openFolder();
   document.addEventListener("keydown", e => {
-    if (e.key === "Escape" && (browsing || dialogResolve || findState.open || el.drawer.classList.contains("open"))) {
+    if (e.key === "Escape" && (browsing || dialogResolve || comments.isOpen() || findState.open || el.drawer.classList.contains("open"))) {
       e.preventDefault();
       onBack();
     }
@@ -1635,6 +1651,7 @@ async function restoreSession() {
   }
   showDoc(file, { mode, draft });
   if (!file.uri && draft) writeDraft();
+  if (uri && !file.uri) comments.moved(uri);
 }
 
 async function launch(crashed, incoming) {

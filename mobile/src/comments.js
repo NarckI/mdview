@@ -3,7 +3,8 @@
 // Which lines were selected: passages.js; buttons and sheets: comments-ui.js.
 //
 // c = { id, line, end, quote, note, ... }: line and end are source lines (0-based, end not included), quote is the
-// passage as it was shown. nth, of: which one, if the quote is in the passage more than once, and how often it is.
+// passage as it was shown. nth, of: which one, if the quote is in the passage more than once, and how often it is
+// (0: not known, then only its blocks are marked).
 // To find it again: source (its Markdown), more (lines after the ones in source), now (its Markdown today, if it was
 // edited since), before and after (the lines around it, nearest first), copy and copies (which of how many equal
 // passages). stale: it isn't in the text any more, line and end are its last place.
@@ -247,7 +248,7 @@ export function validComment(raw, draft = false) {
   if (!raw || typeof raw !== "object" || !count(raw.line) || !count(raw.end) || raw.end <= raw.line) return null;
   if (!(count(raw.id) && (raw.id || draft)) || !str(raw.note).trim()) return null;
   const keys = (v) => Array.isArray(v) ? v.filter((k) => typeof k === "string").slice(0, AROUND_COPY) : [];
-  const copies = Math.max(count(raw.copies) ? raw.copies : 1, 1), of = Math.max(count(raw.of) ? raw.of : 1, 1);
+  const copies = Math.max(count(raw.copies) ? raw.copies : 1, 1), of = count(raw.of) ? raw.of : 1;
   return { id: raw.id, line: raw.line, end: raw.end, quote: str(raw.quote), note: raw.note, nth: count(raw.nth) ? raw.nth : 0, of,
     source: str(raw.source), more: count(raw.more) ? raw.more : 0, now: str(raw.now), before: keys(raw.before), after: keys(raw.after),
     copy: Math.min(count(raw.copy) ? raw.copy : 0, copies - 1), copies, stale: raw.stale === true };
