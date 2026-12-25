@@ -201,6 +201,28 @@ def checkbox_test(w):
     covered_box_checks(w, M, D, check, until, js, click)
 
 
+def slideshow_test(w):
+    from types import SimpleNamespace
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
+    from slideshow_checks import slideshow_checks
+
+    def key(show, name):
+        combination = QKeySequence(name)[0]
+        QTest.keyClick(show.ui.view.focusProxy(), combination.key(), combination.keyboardModifiers())
+        pump(0.01)
+
+    def click(show, x, y):
+        QTest.mouseClick(show.ui.view.focusProxy(), Qt.MouseButton.LeftButton, pos=QPoint(round(x), round(y)))
+        pump(0.02)
+
+    slideshow_checks(w, M, D, check, until, js, SimpleNamespace(
+        key=key, click=click, full=lambda show: show.ui.isFullScreen(),
+        edit=lambda d, text: QTextCursor(d.editor.document()).insertText(text),
+        crash=lambda show: os.kill(show.ui.page.renderProcessPid(), 9)))
+
+
 def finish():
     print("\n%d failure(s)" % len(fails))
     for d in w.docs:
@@ -210,7 +232,7 @@ def finish():
 
 
 # Without MDVIEW_QT_PART everything runs in one window. run_all.py runs the parts at the same time:
-# 2 = new_reading_test, comments_test, page_race_test, checkbox_test and leftovers_test, 1 = the rest.
+# 2 = new_reading_test, comments_test, page_race_test, checkbox_test, leftovers_test and slideshow_test, 1 = the rest.
 PART = os.environ.get("MDVIEW_QT_PART")
 if PART == "2":
     new_reading_test(w)
@@ -218,6 +240,7 @@ if PART == "2":
     page_race_test(w)
     checkbox_test(w)
     leftovers_test(w)
+    slideshow_test(w)
     finish()
 
 
@@ -1017,6 +1040,7 @@ if not PART:
     page_race_test(w)
     checkbox_test(w)
     leftovers_test(w)
+    slideshow_test(w)
 from qt_checks import qt_checks
 qt_checks(w, M, D, check, until, js, pump)
 from github_checks import github_checks

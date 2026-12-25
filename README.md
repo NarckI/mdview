@@ -38,6 +38,12 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   aren't text are skipped. A search lists up to 100 lines per file and 10,000 in all, and says so when it stops early.
   It searches the Markdown source, so a match in a link address, for example, can't be marked in the preview.
   It doesn't work for GitHub repositories, whose files would all have to be downloaded.
+- **Slideshow** (`F5` or the ☰ menu, desktop). Shows the current document as full-screen slides, unsaved edits included.
+  A line with `---` between two empty lines starts a new slide. Without such lines, each heading of level 1 or 2 does.
+  It starts at the place you are reading, and the preview is at the last slide shown when you close it.
+  Go on with the arrow keys, `Space`, `Enter` or a click, back with `Backspace`, and close it with `Esc`.
+  Text is as large as fits on the screen. A slide that is still too long scrolls before the next one comes.
+  Footnotes are at the bottom of the slide that uses them. Links work, and a click on one doesn't turn the slide.
 - **Print…** and **Export PDF…** use the live desktop preview, including rendered math and Mermaid diagrams.
   Both use light colours on paper, even in dark mode.
 - Choose **Export Word (.docx)…** from the desktop ☰ menu to save an editable Word copy, including
@@ -401,6 +407,11 @@ it is an F key, so it can't get in the way of typing.
 | `Ctrl+F8` | Hide change marks |
 | `Ctrl+Shift+M` | Comment on the selected text |
 | `Ctrl+Shift+C` | Copy comments as a prompt |
+| `F5` | Slideshow (full screen) |
+| `Right` / `Down` / `PgDown` / `Space` / `Enter` / click | In the slideshow: scroll down a long slide, then the next slide |
+| `Left` / `Up` / `PgUp` / `Shift+Space` / `Backspace` | In the slideshow: the same, back |
+| `Home` / `End` | In the slideshow: first / last slide |
+| `Esc` / `F5` | In the slideshow: close it |
 | `Ctrl+D` | Cycle theme (Auto, Light, Dark) |
 | `Ctrl+=` (or `Ctrl++`) / `Ctrl+-` | Zoom in / out (also `Ctrl+scroll`) |
 | `Ctrl+0` | Reset zoom to 100% |

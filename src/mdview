@@ -1594,9 +1594,10 @@ article > :first-child, article > .mdchunk:first-child > :first-child { margin-t
 article > :last-child, article > .mdchunk:last-child > :last-child { margin-bottom:0; }
 article img, article video, article .mermaid-block svg { max-height:var(--md-tall); }
 article iframe { max-width:100%; }
-/* shrinking isn't enough: long lines go on below */
+.md-fits { overflow:hidden; }   /* no scroll bar for a rounding error */
+/* shrinking isn't enough: long lines go on below, and only then long words in tables */
 .md-wrap pre { white-space:pre-wrap; overflow-wrap:anywhere; }
-.md-wrap article table { display:table; } .md-wrap article :is(th, td) { overflow-wrap:anywhere; }
+.md-wrap article table { display:table; } .md-break article :is(th, td) { overflow-wrap:anywhere; }
 .md-wait article { visibility:hidden; }
 .md-idle, .md-idle * { cursor:none !important; }
 body > .md-slide-count { position:fixed; right:0; bottom:0; padding:.3em .9em; border-top-left-radius:6px; background:var(--bg);
@@ -1608,13 +1609,13 @@ SLIDE_JS = """
    while pictures and diagrams come in ('top', 'end', an element, or null once the user scrolled), turn: counts the slides
    shown, tabbed: the user moved the focus with Tab (a document can take the focus with autofocus). */
 var MDS = {n: -1, want: -1, count: 0, zoom: 1, whole: true, many: false, place: 'top', turn: 0, tabbed: false, bar: null,
-           down: null, x: null, y: null, idle: 0, frame: 0};
+           libs: [], down: null, x: null, y: null, idle: 0, frame: 0};
 function mdSlidePost(m) {
   var w = window.webkit, h = w && w.messageHandlers && w.messageHandlers.slide;
   if (h) h.postMessage(JSON.stringify(m));
 }
-function mdSlides(count, zoom) {
-  MDS.count = count; MDS.zoom = zoom;
+function mdSlides(count, zoom, libs) {   /* libs: what later slides need, to have it in time */
+  MDS.count = count; MDS.zoom = zoom; MDS.libs = libs;
   MDS.bar = DOM.createElement(document, 'div'); MDS.bar.className = 'md-slide-count'; MDS.bar.setAttribute('role', 'status');
   DOM.body(document).appendChild(MDS.bar);
 }
@@ -1655,8 +1656,9 @@ function mdSlideSettle() {
     if (wait && (!drawing || time > 2000)) { wait = false; mdSlideFit(); DOM.classList(MDROOT).remove('md-wait'); }
     if (mdLayoutPending() && time < 8000) { setTimeout(check, 40); return; }
     mdSlideFit();
+    MDS.libs.splice(0).forEach(mdNeed);
   }
-  if (wait || mdLayoutPending()) setTimeout(check, 20);
+  setTimeout(check, 20);
 }
 function mdSlideLater() {   /* a picture came in, the window or a <details> changed */
   if (!MDS.frame) MDS.frame = requestAnimationFrame(function () { MDS.frame = 0; mdSlideFit(); });
@@ -1674,22 +1676,21 @@ function mdSlideFit() {
   var forms = mdAll('.math-block, .math-display'), wides = mdAll('article pre, article table, article iframe'), i;
   for (i = 0; i < forms.length; i++) forms[i].style.zoom = '';
   function over(el) { return el.scrollWidth > el.clientWidth + 1; }
+  /* wrap: 1 = long lines of code and tables go on below, 2 = words in tables too */
   function set(zoom, tall, wrap) {
     now = zoom;
-    DOM.classList(MDROOT).toggle('md-wrap', wrap);
+    DOM.classList(MDROOT).toggle('md-wrap', wrap > 0);
+    DOM.classList(MDROOT).toggle('md-break', wrap > 1);
     art.style.zoom = zoom; art.style.setProperty('--md-tall', tall + 'px');
   }
+  function narrow() { return MDROOT.scrollWidth <= W + 1; }
   function fits(wrap) {
-    if (MDROOT.scrollHeight > H + 1) return false;
-    return wrap || !(MDROOT.scrollWidth > W + 1 || Array.prototype.some.call(wides, over) || Array.prototype.some.call(forms, over));
+    if (MDROOT.scrollHeight > H + 1 || (wrap < 2 && !narrow())) return false;
+    return !!wrap || !(Array.prototype.some.call(wides, over) || Array.prototype.some.call(forms, over));
   }
   function largest(a, b, use, wrap) {   /* a fits */
     for (var k = 0; k < 6; k++) { var m = (a + b) / 2; use(m); if (fits(wrap)) a = m; else b = m; }
     use(a);
-  }
-  function shrink(wrap) {
-    largest(least, most, function (z) { set(z, small, wrap); }, wrap);
-    pictures(wrap);
   }
   function pictures(wrap) {
     if (!DOM.querySelector(document, 'article img, article video, article .mermaid-block svg')) return;
@@ -1697,18 +1698,24 @@ function mdSlideFit() {
     set(zoom, big / zoom, wrap);
     if (!fits(wrap)) largest(small, big / zoom, function (t) { set(zoom, t, wrap); }, wrap);
   }
-  function choose() {
+  function choose() {   /* true if all of it is on the screen */
     if (!MDS.many) {
-      set(most, small, false);
-      if (fits(false)) { pictures(false); return; }
-      set(least, small, false);
-      if (fits(false)) { shrink(false); return; }
-      set(least, small, true);
-      if (fits(true)) { shrink(true); return; }
+      set(most, small, 0);
+      if (fits(0)) { pictures(0); return true; }
+      for (var wrap = 0; wrap < 3; wrap++) {
+        set(least, small, wrap);
+        if (!fits(wrap)) continue;
+        largest(least, most, function (z) { set(z, small, wrap); }, wrap);
+        pictures(wrap);
+        return true;
+      }
     }
-    set(least, big / least, true);
+    set(least, big / least, 1);
+    if (!narrow()) set(least, big / least, 2);
+    return false;
   }
-  choose();
+  DOM.classList(MDROOT).remove('md-fits');
+  if (choose() && narrow()) DOM.classList(MDROOT).add('md-fits');
   for (i = 0; i < forms.length; i++)   /* a formula can't go on below */
     if (over(forms[i])) forms[i].style.zoom = Math.max(0.2, 0.98 * forms[i].clientWidth / forms[i].scrollWidth);
   if (MDS.place === 'top') window.scrollTo(0, 0);
@@ -9448,8 +9455,10 @@ def slide_spans(text, tree=None):
     if tree is None:
         tree = scan_tree(text, show_front=False)[0]
 
+    formulas = "$$" in text
+
     def in_formula(k):   # a line of $$...$$ can look like a rule, or like what makes a heading of the line above
-        if "$$" not in text:
+        if not formulas:
             return False
         a = b = k
         while a and lines[a - 1].strip():
@@ -9553,15 +9562,15 @@ class SlideDeck:
     @staticmethod
     def with_ids(html, ids):
         """The headings of a slide get their ids in the document; takes them off the list. Boxes can't be ticked."""
-        def plain(slug):
-            return re.sub(r"-\d+$", "", slug)
-
         def repl(m):
-            k = next((k for k, slug in enumerate(ids) if plain(slug) == plain(m.group(2))), None)
-            slug = m.group(2) if k is None else ids[k]
-            del ids[:0 if k is None else k + 1]
-            return m.group(1) + slug + '">'
-        html = re.sub(r'(<h[1-6] id=")([^"]*)">', repl, html)
+            level, slug, inner = m.groups()
+            same = re.compile(re.escape(gh_slug(inner)) + r"(-\d+)?")
+            k = next((k for k, wanted in enumerate(ids) if same.fullmatch(wanted)), None)
+            if k is not None:
+                slug = ids[k]
+                del ids[:k + 1]
+            return f'<h{level} id="{slug}">{inner}</h{level}>'
+        html = re.sub(r'<h([1-6]) id="([^"]*)">(.*?)</h\1>', repl, html, flags=re.S)
         return re.sub(r' data-mdtask="\d+"', "", html)
 
 
@@ -9630,7 +9639,8 @@ class Slideshow:
 
     def begin(self):
         if self.loaded and self.deck and self.at is None and not self.closed:
-            self.ui.js("mdSlides(%d,%f)" % (len(self.deck), self.win.zoom))
+            libs = [name for name, sign in (("katex", r"\$|[`~]{3}\s*math"), ("mermaid", r"[`~]{3}\s*mermaid")) if re.search(sign, self.text)]
+            self.ui.js("mdSlides(%d,%f,%s)" % (len(self.deck), self.win.zoom, json.dumps(libs)))
             self.began = self.deck.at_line(self.line)
             self.go(self.began, "top")
 
