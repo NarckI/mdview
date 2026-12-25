@@ -312,8 +312,10 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Use **☰ → Share…** to send the current edits as a Markdown file, standalone HTML, or plain text.
 - If the WebView stops unexpectedly, mdview tries to reopen the document and recover its latest draft.
 - When Android restarts the app's screen (you changed the font size, or it needed memory while mdview was in the
-  background), the document comes back as it was, with unsaved text, mode and place. Files from GitHub have to be opened
-  again. Swiping mdview away in the recent apps ends it: the next start shows the start page.
+  background), the document comes back as it was, with unsaved text, mode and place, and so do undo and redo (the newest
+  steps, up to about 300,000 characters), the files **Back** returns to and the find bar. A file you were picking or saving
+  at that moment is still opened or saved. Files from GitHub have to be opened again. Swiping mdview away in the recent
+  apps ends it: the next start shows the start page.
 - Shows **⬆ x.y.z** when a newer release is out. **Update** downloads it inside the app, checks it against GitHub's
   SHA-256 checksum and opens Android's installer: confirm there, then tap **Open**. The first time, Android asks you to allow
   installing apps from mdview. Your document, with unsaved changes, opens

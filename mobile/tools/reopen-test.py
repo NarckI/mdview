@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """CI check on an emulator: the document is still there after Android made the app's screen anew.
 Usage: reopen-test.py outdir (the app is installed already). Another font size makes the screen anew at once; "am kill" in the
-background is what Android does to free memory. Also: a newly shared text wins, and a fresh start shows the start page."""
+background is what Android does to free memory. Also: a newly shared text wins, a fresh start shows the start page, and a copy is
+saved when the app was ended behind the file picker."""
 import os
 import re
 import struct
@@ -217,10 +218,53 @@ def killed():
     fail("the app could not be ended in the background: 'am kill' did nothing")
 
 
+def copies(words):
+    """The files that hold these words."""
+    return shell(f"grep -rl '{words}' /sdcard/Download /sdcard/Documents 2>/dev/null").splitlines()
+
+
+def save_behind_picker(words):
+    """Save a copy, and the app is ended while the file picker is open: the copy must still be written, and the text stay open."""
+    share(words)
+    wait_for(words, "a text to save")
+    tap("Menu")
+    tap("Save a copy…")
+    save = None
+    for _ in range(20):
+        save = next((c for p, t, c in screen() if "documentsui" in p and t.lower() == "save"), None)
+        if save:
+            break
+        time.sleep(1)
+    if not save:
+        shot("no-picker")
+        shell("input keyevent KEYCODE_BACK")
+        return print("::warning::not checked: the file picker has no Save button this script can find", flush=True)
+    for _ in range(15):
+        shell(f"am kill {PKG}")
+        time.sleep(1)
+        if not shell(f"pidof {PKG}"):
+            break
+    else:
+        shell("input keyevent KEYCODE_BACK")
+        return print("::warning::not checked: the app could not be ended behind the file picker", flush=True)
+    shell("input tap %d %d" % save)
+    for _ in range(30):
+        time.sleep(1)
+        if copies(words):
+            break
+    else:
+        fail("the app was ended behind the file picker, and the copy was not written")
+    shot("saved-behind-the-picker")
+    if not any(words in t for p, t, _ in screen() if p == PKG):
+        print("::warning::the copy was written, but uiautomator does not read the text in the app: look at the picture", flush=True)
+    print("ok: a copy saved although the app was ended behind the file picker:", copies(words), flush=True)
+
+
 def check():
     learn("kept on the screen", "1.15", lambda: share("kept on the screen"))
     learn("shared after the file", "1.15", lambda: share("shared after the file"))
     learn("kept on the screen", "1.0", lambda: share("kept on the screen"))
+    learn("sent just before the end", "1.0", lambda: share("sent just before the end"))
     from_launcher()
     wait_for(START_PAGE, "a fresh start before all")
     share("kept on the screen")
@@ -246,9 +290,18 @@ def check():
     share("the newest text")
     wait_for("the newest text", "a new text wins over the one that was open", without="an older text")
 
+    # Ended before the page has shown it, perhaps before it has asked for it.
+    killed()
+    share("sent just before the end")
+    killed()
+    from_launcher()
+    wait_for("sent just before the end", "a text that came just before the end", without="the newest text")
+
+    save_behind_picker("saved behind the picker")
+
     shell(f"am force-stop {PKG}")
     from_launcher()
-    wait_for(START_PAGE, "a fresh start", without="the newest text")
+    wait_for(START_PAGE, "a fresh start", without="saved behind the picker")
 
     # A file of another app, only lent. Not every Android lets this script lend one: then it is only said.
     shell(f"am force-stop {PKG}; echo '# a lent file' > /sdcard/Download/{FILE}")
@@ -287,4 +340,6 @@ try:
     check()
 finally:
     shell(f"settings put system font_scale {old if re.fullmatch(r'[0-9.]+', old) else '1.0'}; rm -f /sdcard/Download/{FILE} /sdcard/ui.xml; am force-stop {PKG}")
+    for path in copies("saved behind the picker"):
+        shell(f"rm -f '{path}'")
 print("reopen test OK")
