@@ -115,8 +115,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   tab with `Ctrl+Shift+T`) and `Ctrl+Z` still works, even for changes you discarded when closing
 - Convert Word (`.docx`) and OpenDocument (`.odt`) files to Markdown: just open them (`Ctrl+O`), or run
   `mdview --convert file.docx` from a terminal. No extra software needed
-- Large-file mode (over ~1 MB): the window opens immediately and the preview fills in progressively. While
-  editing, only the part of the preview around your edit is rendered again (and, when you change a link
+- Large-file mode (over ~1 MB): the window opens immediately and the preview fills in progressively. You can
+  edit meanwhile: what is already shown follows first. While editing, only the part of the preview around your edit is rendered again (and, when you change a link
   definition, only the parts that use it), so live preview, colouring and scroll sync keep working. Rendered
   parts are cached, so a large file opens almost instantly the next time
 - Regular-expression find (in the editor and the preview, verbose `(?x)` mode included) and replace, with

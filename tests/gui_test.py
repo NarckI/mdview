@@ -1104,6 +1104,12 @@ def checkbox_test(w):
                       lambda d: d.step_history(True))
 
 
+def big_edit_test(w):
+    from big_edit_checks import big_edit_checks
+    big_edit_checks(w, M, D, check, until, js, lambda d, at, text: d.buffer.insert(d.buffer.get_iter_at_offset(at), text), lambda d: d.step_history(True),
+                    lambda fn: GLib.timeout_add(10, lambda: fn() and False))
+
+
 def search_keys_test(w):
     from search_checks import search_key_checks
     names = {"Esc": "Escape"}
@@ -1179,7 +1185,7 @@ SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_t
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
             (3, new_reading_test), (2, github_test), (1, comment_keys_test), (1, checkbox_test), (1, search_keys_test),
             (2, search_test), (4, comments_test), (4, leftovers_test), (4, slideshow_test),
-            (3, page_race_test)]
+            (3, page_race_test), (2, big_edit_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 
 
