@@ -1045,8 +1045,14 @@ def comment_keys_test(w):
     comment_key_checks(w, M, D, check, until, js, key, w.findbar.get_visible, clipboard)
 
 
+def leftovers_test(w):
+    from leftovers_checks import leftovers_checks
+    leftovers_checks(w, M, D, check, until, js, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text))
+
+
 def checkbox_test(w):
     from checkbox_checks import checkbox_checks
+    from leftovers_checks import covered_box_checks
     names = {"Tab": "Tab", " ": "space"}
 
     def key(d, k):
@@ -1072,6 +1078,7 @@ def checkbox_test(w):
     w.present()
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
                     lambda d: d.step_history(True))
+    covered_box_checks(w, M, D, check, until, js, click)
 
 
 def search_keys_test(w):
@@ -1110,7 +1117,7 @@ def page_test(w):
 SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test), (3, page_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
             (3, new_reading_test), (2, github_test), (1, comment_keys_test), (1, checkbox_test), (1, search_keys_test),
-            (2, search_test), (4, comments_test),
+            (2, search_test), (4, comments_test), (4, leftovers_test),
             (3, page_race_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 
