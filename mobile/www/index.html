@@ -37,7 +37,13 @@
 <section id="browser" hidden aria-label="Folder browser">
   <div class="recentbox">
     <header><strong></strong><button class="recent-x" aria-label="Close folder browser"></button></header>
+    <div id="fs-top">
+      <div id="fs-box"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L21 21"/></svg>
+        <input id="fs-q" type="search" placeholder="Search text in this folder" aria-label="Search text in this folder" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></div>
+      <p id="fs-status" role="status" hidden></p>
+    </div>
     <ul></ul>
+    <div id="fs-found" hidden></div>
   </div>
 </section>
 

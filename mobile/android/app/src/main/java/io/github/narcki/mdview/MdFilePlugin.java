@@ -410,7 +410,9 @@ public class MdFilePlugin extends Plugin {
         io.execute(() -> {
             try {
                 Uri tree = Uri.parse(call.getString("tree"));
-                Entry file = walk(tree, call.getArray("path"));
+                // A search gives the id from the folder's list: finding a file by name lists every folder above it, whole.
+                String id = image ? null : call.getString("id");
+                Entry file = id != null ? new Entry(id, "", false, 0) : walk(tree, call.getArray("path"));
                 if (file.dir) throw new IOException("Not found");
                 Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, file.id);
                 if (!image) {
