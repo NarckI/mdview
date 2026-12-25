@@ -174,8 +174,10 @@ body:not(.has-doc) .doc-only { display: none; }
 .n-line { white-space: nowrap; font-size: 13px; color: var(--muted); }
 .n-says { white-space: pre-line; overflow-wrap: anywhere; max-height: 4.5em; }
 #n-list .dbuttons { position: sticky; bottom: calc(-14px - var(--sb)); margin: 0 -16px calc(-14px - var(--sb)); padding: 10px 16px calc(var(--sb) + 14px); background: var(--bg); }
-::highlight(mdnote) { background-color: var(--note-bg); }
-::highlight(mddraft) { background-color: var(--note-on); }
+/* On the article only, the text in it inherits them: a plain ::highlight() is worked out for every element, a tenth of the
+   time a large file takes to open. */
+article::highlight(mdnote) { background-color: var(--note-bg); }
+article::highlight(mddraft) { background-color: var(--note-on); }
 .mdnote { outline: 2px dashed var(--note); outline-offset: 2px; }
 
 /* ---------- rendered Markdown (desktop CSS, scoped to the article) ---------- */

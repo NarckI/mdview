@@ -37,9 +37,18 @@ const el = {
 // for a part of the app) or that DOMPurify drops because it hides a property. Those ids get a prefix.
 const DOC_ID = "doc:", APP_IDS = new Set(["katex-css", ...Array.from(document.querySelectorAll("[id]"), e => e.id)]);
 const form = document.createElement("form");
+// The source lines of a block (data-lines="key:first-end", see render.js) become element.mdLines = [first, end] while
+// DOMPurify passes by: checking and removing one more attribute on every block took a large file a quarter longer.
+// Only with the key of this render: raw HTML in a document can have the attribute as well.
+let linesKey = "";
 DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
   const v = data.attrValue;
-  if ((data.attrName === "id" || data.attrName === "name") && (APP_IDS.has(v) || v in document || v in form)) data.attrValue = DOC_ID + v;
+  if (data.attrName === "data-lines") {
+    const [key, range] = v.split(":");
+    if (key === linesKey) node.mdLines = range.split("-").map(Number);
+    node.removeAttribute("data-lines");
+    data.forceKeepAttr = true;   // it is gone already, nothing to check
+  } else if ((data.attrName === "id" || data.attrName === "name") && (APP_IDS.has(v) || v in document || v in form)) data.attrValue = DOC_ID + v;
 });
 
 // ---------- settings ----------
@@ -495,8 +504,8 @@ function render(force) {
   if (!force && t === renderedText) return;
   renderedText = t;
   // Keep relative URLs inert until the folder provider supplies their bytes.
-  const key = "k" + Math.random().toString(36).slice(2);
-  const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront, key), {
+  linesKey = "k" + Math.random().toString(36).slice(2);
+  const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront, linesKey), {
     RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
     ...(doc.folder?.github ? {
@@ -505,12 +514,6 @@ function render(force) {
       FORBID_ATTR: ["srcset", "data-rel-src", "style", "background", "poster", "ping"],
     } : {}),
   });
-  // Which source lines an element shows: element.mdLines = [first, end]. Not set for raw HTML in the document.
-  for (const block of fragment.querySelectorAll("[data-lines]")) {
-    const [mine, range] = block.dataset.lines.split(":");
-    if (mine === key) block.mdLines = range.split("-").map(Number);
-    block.removeAttribute("data-lines");
-  }
   // Raw HTML in a document must not look like the app's marks.
   for (const x of fragment.querySelectorAll(".mdnew, .mdcut, .mdcut-end, .mdnote")) x.classList.remove("mdnew", "mdcut", "mdcut-end", "mdnote");
   for (const img of fragment.querySelectorAll("img[src]")) {
