@@ -1050,6 +1050,21 @@ def leftovers_test(w):
     leftovers_checks(w, M, D, check, until, js, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text))
 
 
+def click_at(view, x, y):
+    window = view.get_window()
+    for kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+        event = Gdk.Event.new(kind)
+        event.window = window
+        event.set_device(Gdk.Display.get_default().get_default_seat().get_pointer())
+        event.button.button, event.button.x, event.button.y = 1, x, y
+        _, rx, ry = window.get_origin()
+        event.button.x_root, event.button.y_root = rx + x, ry + y
+        event.button.state = Gdk.ModifierType.BUTTON1_MASK if kind == Gdk.EventType.BUTTON_RELEASE else 0
+        event.button.time = int(time.monotonic() * 1000) % (2**32)
+        Gtk.main_do_event(event)
+    pump(0.02)
+
+
 def checkbox_test(w):
     from checkbox_checks import checkbox_checks
     from leftovers_checks import covered_box_checks
@@ -1062,18 +1077,7 @@ def checkbox_test(w):
         pump(0.05)
 
     def click(d, x, y):
-        window = d.view.get_window()
-        for kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
-            event = Gdk.Event.new(kind)
-            event.window = window
-            event.set_device(Gdk.Display.get_default().get_default_seat().get_pointer())
-            event.button.button, event.button.x, event.button.y = 1, x, y
-            _, rx, ry = window.get_origin()
-            event.button.x_root, event.button.y_root = rx + x, ry + y
-            event.button.state = Gdk.ModifierType.BUTTON1_MASK if kind == Gdk.EventType.BUTTON_RELEASE else 0
-            event.button.time = int(time.monotonic() * 1000) % (2**32)
-            Gtk.main_do_event(event)
-        pump(0.02)
+        click_at(d.view, x, y)
 
     w.present()
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
@@ -1111,13 +1115,43 @@ def page_test(w):
     for d in w.docs: d.dirty = False
 
 
+def slideshow_test(w):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from slideshow_checks import slideshow_checks
+    names = {"PgDown": "Page_Down", "PgUp": "Page_Up", "Esc": "Escape", "Backspace": "BackSpace", "Space": "space", "P": "p"}
+    masks = {"Ctrl": Gdk.ModifierType.CONTROL_MASK, "Shift": Gdk.ModifierType.SHIFT_MASK, "Alt": Gdk.ModifierType.MOD1_MASK}
+    asked = []
+
+    def key(show, name):
+        *mods, name = name.split("+")
+        press(show.ui, Gdk.keyval_from_name(names.get(name, name)), Gdk.ModifierType(sum(int(masks[m]) for m in mods)))
+
+    def full(show):   # all there is to see without a window manager
+        return asked == [show.ui]
+
+    def spy(real):
+        def full_screen(win, *args):
+            asked.append(win)
+            win.set_opacity(0)   # in case this runs on somebody's desktop
+            real(win, *args)
+        return full_screen
+
+    methods = ("fullscreen", "fullscreen_on_monitor")   # the second one if the main window is on the screen
+    with patch.multiple(Gtk.Window, **{n: spy(getattr(Gtk.Window, n)) for n in methods}):
+        slideshow_checks(w, M, D, check, until, js, SimpleNamespace(
+            key=key, click=lambda show, x, y: click_at(show.ui.view, x, y), full=full,
+            edit=lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+            crash=lambda show: show.ui.view.terminate_web_process()))
+
+
 # (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
 # parts at the same time, each in its own process. keyboard_checks, comment_keys_test, checkbox_test and search_keys_test
 # need the focus and doc_files_test opens real windows that would take it, so those stay in one part.
 SECTIONS = [(1, keyboard_checks), (2, main_test), (3, release_test), (3, prefs_test), (3, update_test), (3, safety_test), (3, page_test),
             (1, math_test), (1, mermaid_test), (1, doc_files_test), (1, print_test), (2, reading_test), (2, folder_test),
             (3, new_reading_test), (2, github_test), (1, comment_keys_test), (1, checkbox_test), (1, search_keys_test),
-            (2, search_test), (4, comments_test), (4, leftovers_test),
+            (2, search_test), (4, comments_test), (4, leftovers_test), (4, slideshow_test),
             (3, page_race_test)]
 PART = os.environ.get("MDVIEW_GTK_PART")
 

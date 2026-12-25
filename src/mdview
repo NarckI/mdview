@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import posixpath
+import queue
 import re
 import secrets
 import shutil
@@ -1581,6 +1582,216 @@ window.addEventListener('scroll', function () {
     if (ok) { var p = mdPoints(); line = mdInterp(p[1], p[0], window.scrollY); }
     w.messageHandlers.scroll.postMessage(JSON.stringify({ratio: ratio, line: line, ok: ok}));
   });
+});
+"""
+
+# The page of the slideshow has JS too, and this after it. One slide is in its <article> at a time.
+SLIDE_CSS = """
+body { padding:0; min-height:100vh; display:flex; flex-direction:column; }
+article { flex:none; box-sizing:border-box; width:100%; max-width:none !important; margin:auto 0; padding:26px 46px 34px;
+          overflow-wrap:break-word; }
+article > :first-child, article > .mdchunk:first-child > :first-child { margin-top:0; }
+article > :last-child, article > .mdchunk:last-child > :last-child { margin-bottom:0; }
+article img, article video, article .mermaid-block svg { max-height:var(--md-tall); }
+article iframe { max-width:100%; }
+.md-fits { overflow:hidden; }   /* no scroll bar for a rounding error */
+/* shrinking isn't enough: long lines go on below, and only then long words in tables */
+.md-wrap pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.md-wrap article table { display:table; } .md-break article :is(th, td) { overflow-wrap:anywhere; }
+.md-wait article { visibility:hidden; }
+.md-idle, .md-idle * { cursor:none !important; }
+body > .md-slide-count { position:fixed; right:0; bottom:0; padding:.3em .9em; border-top-left-radius:6px; background:var(--bg);
+                         color:var(--muted); font-size:max(12px, 1.7vh); -webkit-user-select:none; user-select:none; }
+"""
+
+SLIDE_JS = """
+/* n: the slide in the page, want: the one Python was asked for, whole: all of its pieces are here, place: where to stay
+   while pictures and diagrams come in ('top', 'end', an element, or null once the user scrolled), turn: counts the slides
+   shown, tabbed: the user moved the focus with Tab (a document can take the focus with autofocus). */
+var MDS = {n: -1, want: -1, count: 0, zoom: 1, whole: true, many: false, place: 'top', turn: 0, tabbed: false, bar: null,
+           libs: [], down: null, x: null, y: null, idle: 0, frame: 0};
+function mdSlidePost(m) {
+  var w = window.webkit, h = w && w.messageHandlers && w.messageHandlers.slide;
+  if (h) h.postMessage(JSON.stringify(m));
+}
+function mdSlides(count, zoom, libs) {   /* libs: what later slides need, to have it in time */
+  MDS.count = count; MDS.zoom = zoom; MDS.libs = libs;
+  MDS.bar = DOM.createElement(document, 'div'); MDS.bar.className = 'md-slide-count'; MDS.bar.setAttribute('role', 'status');
+  DOM.body(document).appendChild(MDS.bar);
+}
+/* Show slide n, or its first piece. place: 'top', 'end' or ['id of a heading']. */
+function mdSlide(n, html, whole, place) {
+  mdStatus('');
+  MDS.n = MDS.want = n; MDS.turn++; MDS.tabbed = false; MDS.many = !whole; MDS.whole = whole;
+  mdArticle().textContent = '';
+  MDS.bar.textContent = (n + 1) + ' / ' + MDS.count;
+  mdSlideAdd(html);
+  MDS.place = Array.isArray(place) ? mdTarget(place[0]) || 'top' : place;
+  if (MDS.place instanceof Element) mdUnfold(MDS.place);
+  mdSlideSettle();
+}
+function mdSlidePiece(n, html, whole) {
+  if (n !== MDS.n) return;
+  MDS.whole = whole;
+  mdSlideAdd(html);
+  mdSlideSettle();
+}
+function mdSlideAdd(html) {
+  var s = DOM.createElement(document, 'section');
+  s.className = 'mdchunk'; mdSet(s, html);
+  mdArticle().appendChild(s);
+  mdMath(); mdMermaid();
+}
+function mdSlideDrawing() {   /* formulas and diagrams that aren't there yet; without them the slide has another size */
+  return DOM.querySelector(document, '.math-inline:not(.math-done),.math-display:not(.math-done),.math-block:not(.math-done)') ||
+         Array.prototype.some.call(mdAll('.mermaid-block'), function (m) { return m.mdTheme !== (mdDark() ? 'dark' : 'default'); });
+}
+function mdSlideSettle() {
+  var turn = ++MDS.turn, began = Date.now(), wait = mdSlideDrawing();
+  DOM.classList(MDROOT).toggle('md-wait', !!wait);
+  mdSlideFit();
+  function check() {
+    if (turn !== MDS.turn) return;
+    var drawing = mdSlideDrawing(), time = Date.now() - began;
+    if (wait && (!drawing || time > 2000)) { wait = false; mdSlideFit(); DOM.classList(MDROOT).remove('md-wait'); }
+    if (mdLayoutPending() && time < 8000) { setTimeout(check, 40); return; }
+    mdSlideFit();
+    MDS.libs.splice(0).forEach(mdNeed);
+  }
+  setTimeout(check, 20);
+}
+function mdSlideLater() {   /* a picture came in, the window or a <details> changed */
+  if (!MDS.frame) MDS.frame = requestAnimationFrame(function () { MDS.frame = 0; mdSlideFit(); });
+}
+function mdSlideRoom() { return Math.max(0, MDROOT.scrollHeight - window.innerHeight); }
+/* The text is as large as the screen allows. If the slide is too tall or something in it too wide, first its pictures get
+   smaller, then everything, but not below a size that can be read. What is still too long then scrolls. */
+function mdSlideFit() {
+  var art = mdArticle(), H = window.innerHeight, W = window.innerWidth, room, at, most, least, big, small, now;
+  if (!art || MDS.n < 0 || !H || !W) return;
+  room = mdSlideRoom(); at = room ? window.scrollY / room : 0;
+  most = Math.max(Math.min(H / 480, W / 853), 1.25 * MDS.zoom);
+  least = Math.min(most, Math.max(0.6 * most, 1.15 * MDS.zoom));
+  small = 0.4 * H / most; big = 0.86 * H;   /* the height of a picture: the least while there is text, and the most on screen */
+  var forms = mdAll('.math-block, .math-display'), wides = mdAll('article pre, article table, article iframe'), i;
+  for (i = 0; i < forms.length; i++) forms[i].style.zoom = '';
+  function over(el) { return el.scrollWidth > el.clientWidth + 1; }
+  /* wrap: 1 = long lines of code and tables go on below, 2 = words in tables too */
+  function set(zoom, tall, wrap) {
+    now = zoom;
+    DOM.classList(MDROOT).toggle('md-wrap', wrap > 0);
+    DOM.classList(MDROOT).toggle('md-break', wrap > 1);
+    art.style.zoom = zoom; art.style.setProperty('--md-tall', tall + 'px');
+  }
+  function narrow() { return MDROOT.scrollWidth <= W + 1; }
+  function fits(wrap) {
+    if (MDROOT.scrollHeight > H + 1 || (wrap < 2 && !narrow())) return false;
+    return !!wrap || !(Array.prototype.some.call(wides, over) || Array.prototype.some.call(forms, over));
+  }
+  function largest(a, b, use, wrap) {   /* a fits */
+    for (var k = 0; k < 6; k++) { var m = (a + b) / 2; use(m); if (fits(wrap)) a = m; else b = m; }
+    use(a);
+  }
+  function pictures(wrap) {
+    if (!DOM.querySelector(document, 'article img, article video, article .mermaid-block svg')) return;
+    var zoom = now;
+    set(zoom, big / zoom, wrap);
+    if (!fits(wrap)) largest(small, big / zoom, function (t) { set(zoom, t, wrap); }, wrap);
+  }
+  function choose() {   /* true if all of it is on the screen */
+    if (!MDS.many) {
+      set(most, small, 0);
+      if (fits(0)) { pictures(0); return true; }
+      for (var wrap = 0; wrap < 3; wrap++) {
+        set(least, small, wrap);
+        if (!fits(wrap)) continue;
+        largest(least, most, function (z) { set(z, small, wrap); }, wrap);
+        pictures(wrap);
+        return true;
+      }
+    }
+    set(least, big / least, 1);
+    if (!narrow()) set(least, big / least, 2);
+    return false;
+  }
+  DOM.classList(MDROOT).remove('md-fits');
+  if (choose() && narrow()) DOM.classList(MDROOT).add('md-fits');
+  for (i = 0; i < forms.length; i++)   /* a formula can't go on below */
+    if (over(forms[i])) forms[i].style.zoom = Math.max(0.2, 0.98 * forms[i].clientWidth / forms[i].scrollWidth);
+  if (MDS.place === 'top') window.scrollTo(0, 0);
+  else if (MDS.place === 'end') window.scrollTo(0, mdSlideRoom());
+  else if (MDS.place) DOM.scrollIntoView(MDS.place);
+  else window.scrollTo(0, at * mdSlideRoom());
+}
+function mdSlideGo(n, place) {
+  n = Math.max(0, Math.min(MDS.count - 1, n));
+  if (n === MDS.want) {
+    if (n === MDS.n) { MDS.place = place; mdSlideFit(); }
+    return;
+  }
+  MDS.want = n;
+  mdSlidePost({op: 'go', n: n, end: place === 'end'});
+}
+/* A key, or a click. Forward and back scroll a slide that is taller than the screen before they turn it. */
+function mdSlideDo(what, key) {
+  var el = DOM.activeElement(document), room = mdSlideRoom(), y = window.scrollY, step = 0.85 * window.innerHeight;
+  if (MDS.n < 0) return;
+  if (MDS.tabbed && el && (/^(Return|Enter)$/.test(key) ? DOM.closest(el, 'a[href], summary, button') :
+                           key === 'Space' && DOM.closest(el, 'summary, button'))) { el.click(); return; }
+  if (what === 'first') mdSlideGo(0, 'top');
+  else if (what === 'last') mdSlideGo(MDS.count - 1, 'top');
+  else if (MDS.want !== MDS.n) mdSlideGo(MDS.want + (what === 'next' ? 1 : -1), 'top');   /* it is still on its way */
+  else if (what === 'next') {
+    if (y < room - 2) { MDS.place = null; window.scrollTo(0, Math.min(room, y + step)); }
+    else if (MDS.whole && MDS.n < MDS.count - 1) mdSlideGo(MDS.n + 1, 'top');
+  } else if (y > 2) { MDS.place = null; window.scrollTo(0, Math.max(0, y - step)); }
+  else if (MDS.n) mdSlideGo(MDS.n - 1, 'end');
+}
+function mdSlideTo(id) {
+  var h = id, el;
+  try { id = decodeURIComponent(h); } catch (err) {}
+  el = mdTarget(id) || mdTarget(h);
+  if (el) { mdUnfold(el); MDS.place = el; mdSlideFit(); }
+  else if (/^(top)?$/i.test(id)) mdSlideGo(0, 'top');
+  else mdSlidePost({op: 'to', id: id});
+}
+/* The part after # of a link to a place in this document, or null. */
+function mdSlideLink(a) {
+  var h = (DOM.getAttribute(a, 'href') || '').trim(), u;
+  if (h.charAt(0) === '#') return h.slice(1);
+  try { u = new URL(h, location.href); } catch (err) { return null; }
+  return u.hash && u.href.split('#')[0] === location.href.split('#')[0] ? u.hash.slice(1) : null;
+}
+window.addEventListener('click', function (e) {
+  var a = e.target instanceof Element && DOM.closest(e.target, 'a[href]'), id = a ? mdSlideLink(a) : null;
+  if (id === null) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  mdSlideTo(id);
+}, true);
+window.addEventListener('mousedown', function (e) { MDS.down = [e.clientX, e.clientY]; }, true);
+window.addEventListener('click', function (e) {
+  var d = MDS.down;
+  if (!e.isTrusted || e.button || e.defaultPrevented || !(e.target instanceof Element) ||
+      e.clientX >= DOM.documentElement(document).clientWidth ||   /* the scroll bar */
+      (d && Math.abs(d[0] - e.clientX) + Math.abs(d[1] - e.clientY) > 6) ||   /* text was selected */
+      DOM.closest(e.target, 'a, button, input, select, textarea, summary, label, audio, video')) return;
+  window.getSelection().removeAllRanges();   /* the second of two quick clicks selects a word */
+  mdSlideDo('next');
+});
+window.addEventListener('keydown', function (e) { if (e.isTrusted && e.key === 'Tab') MDS.tabbed = true; }, true);
+/* The pointer goes away until the mouse is moved. A new slide under it is reported as a move too. */
+function mdSlidePointer(e) {
+  if (e && MDS.x === e.screenX && MDS.y === e.screenY) return;
+  if (e) { MDS.x = e.screenX; MDS.y = e.screenY; }
+  DOM.classList(MDROOT).remove('md-idle');
+  clearTimeout(MDS.idle);
+  MDS.idle = setTimeout(function () { DOM.classList(MDROOT).add('md-idle'); }, 2000);
+}
+window.addEventListener('mousemove', mdSlidePointer, true);
+mdSlidePointer();
+window.addEventListener('resize', mdSlideLater);
+['load', 'error', 'toggle', 'loadedmetadata'].forEach(function (name) {
+  window.addEventListener(name, function (e) { if (e.target instanceof Element && MDS.n >= 0) mdSlideLater(); }, true);
 });
 """
 
@@ -4482,10 +4693,18 @@ SHORTCUTS = [
         ("hide_changes", ["Ctrl+F8"], None, "Hide change marks"),
         ("comment", ["Ctrl+Shift+M"], None, "Comment on the selected text"),
         ("copy_comments", ["Ctrl+Shift+C"], None, "Copy comments as a prompt"),
+        ("slideshow", ["F5"], None, "Slideshow (full screen)"),
         ("theme", ["Ctrl+D"], None, "Cycle theme (Auto, Light, Dark)"),
         ("zoom_in", ["Ctrl+=", "Ctrl++"], None, "Zoom in (also Ctrl+scroll)"),
         ("zoom_out", ["Ctrl+-"], None, "Zoom out"),
         ("zoom_reset", ["Ctrl+0"], None, "Reset zoom to 100%"),
+    ]),
+    ("Slideshow", [
+        (None, "Right / Down / PgDown / Space / Enter / click", "Right / Down / PgDown / Space / Enter / click",
+         "Scroll down a long slide, then the next slide"),
+        (None, "Left / Up / PgUp / Shift+Space / Backspace", "Left / Up / PgUp / Shift+Space / Backspace", "The same, back"),
+        (None, "Home / End", "Home / End", "First / last slide"),
+        (None, "Esc / F5", "Esc / F5", "Close the slideshow"),
     ]),
     ("Help", [
         ("menu", ["F10"], None, "Open menu"),
@@ -4582,7 +4801,7 @@ def action_keys(settings, aid, mac=False):
         return list(custom[aid])
     keys = default_keys(aid, mac)
     if aid in ("open_folder", "sidebar", "save_as", "next_change", "prev_change", "hide_changes",
-               "comment", "copy_comments", "search_folder"):  # older profiles may already use these keys
+               "comment", "copy_comments", "search_folder", "slideshow"):  # older profiles may already use these keys
         return [k for k in keys if not any(k in overrides for overrides in custom.values())]
     return keys
 
@@ -8052,12 +8271,18 @@ def convert_cli(args):
     return 0
 
 
-def heading_rows(body, tree):
-    """Use actual rendered IDs and labels, paired with the scanner's zero-based source lines."""
+def heading_rows(body, tree, text=None):
+    """Use actual rendered IDs and labels, paired with the scanner's zero-based source lines. With the text, headings
+    in raw HTML count too."""
+    text_lines = text.split("\n") if text else []
+
     def lines(nodes):
-        for line, kind, kids, _ in nodes:
+        for k, (line, kind, kids, _) in enumerate(nodes):
             if kind == "h":
                 yield line
+            elif kind == "html" and text_lines:
+                block = "\n".join(text_lines[line:nodes[k + 1][0] if k + 1 < len(nodes) else None])
+                yield from [line] * len(re.findall(r"<h([1-6])>.*?</h\1>", block, re.S))
             if kids:
                 yield from lines(kids)
 
@@ -8938,6 +9163,9 @@ class ReadingDoc:
                     self.win.message("No note called %s in this repository." % name[1:])
             if path in self.repo.markdown:
                 anchor = urllib.parse.unquote(href.partition("#")[2])
+                if anchor and path == self.repo_path and self.win.slides:
+                    self.win.slides.go_to(anchor)
+                    return True
                 self.win.open_repo_file(self.repo, path, anchor, None if newtab else self)
             return True
         return uri.lower().startswith("file:")
@@ -8978,9 +9206,12 @@ class ReadingDoc:
     def navigate(self, path, anchor=""):
         """Follow a link inside this tab, remembering where we came from."""
         if self.path and same_source(path, self.path):   # stay: loading it again would drop edits or the undo history
-            if anchor:
+            if anchor and self.win.slides:
+                self.win.slides.go_to(anchor)
+            elif anchor:
                 self.go_to_place(anchor)
             return
+        self.win.end_slides()
         if not self.win.confirm_discard(self):
             return
         if self.path:
@@ -9006,6 +9237,7 @@ class ReadingDoc:
         self.win.update_nav()
 
     def begin_reading(self, path, anchor):
+        self.win.end_slides(self)
         self.reading_ready = False
         self.reading_line = 0
         self.set_headings([])
@@ -9143,18 +9375,7 @@ class ReadingDoc:
             body = self.page_body(text)
         tag = self.change_script(text) + tag_call(text, body, self)
         if self.repo:
-            tag += """
-            const images = new Map(%s);
-            for (const img of a.querySelectorAll('img[src]')) {
-                const url = images.get(img.getAttribute('src'));
-                if (url) { img.removeAttribute('srcset'); img.src = url; }
-            }
-            for (const link of a.querySelectorAll('a[href]')) {
-                const href = link.getAttribute('href').trim();
-                if (!/^(#|[a-z][a-z0-9+.-]*:)/i.test(href))
-                    link.href = 'https://mdview.invalid/?' + encodeURIComponent(href);
-            }
-            """ % json.dumps(list(self.repo_images.items()))
+            tag += repo_script(list(self.repo_images.items()))
         self.js("var a=mdArticle(); if(a){mdSet(a,%s);%s}"
                 % (json.dumps(body), tag))
         self.catch_up_scroll()
@@ -9213,6 +9434,289 @@ class PrintJob:
         if error:
             action = "export PDF" if self.dest else "print"
             self.win.message(f"Could not {action}: {error}")
+
+
+# ---------- slideshow ----------
+class Slide(NamedTuple):
+    start: int   # its first line, or the line of the rule before it
+    first: int   # the line of its first block
+    end: int     # the line after its last one
+
+
+UNSEEN_RE = re.compile(r"\s*<(style|script|link|meta)\b", re.I)   # raw HTML that draws nothing
+STYLE_RE = re.compile(r"<style\b.*?</style\s*>", re.I | re.S)
+
+
+def slide_spans(text, tree=None):
+    """The Slides of a document: cut at its rules (---), or if it has none, before each heading of level 1 and 2.
+    Only blocks at the top level count, by scan_tree. Front matter is no slide; nor is a part that shows nothing."""
+    lines = text.split("\n")
+    fm = front_matter(text)
+    if tree is None:
+        tree = scan_tree(text, show_front=False)[0]
+    formulas = "$$" in text
+
+    def in_formula(k):   # a line of $$...$$ can look like a rule, or like what makes a heading of the line above
+        if not formulas:
+            return False
+        a = b = k
+        while a and lines[a - 1].strip():
+            a -= 1
+        while b < len(lines) and lines[b].strip():
+            b += 1
+        return "\n".join(lines[a:k + 1]).count("$$") % 2 == 1 and "$$" in "\n".join(lines[k + 1:b])
+
+    def level(k):
+        marks = re.match(r"#{1,6}", lines[k].lstrip())
+        return len(marks.group()) if marks else 1 if lines[k + 1].lstrip().startswith("=") else 2
+
+    rules = {line for line, kind, *_ in tree if kind == "hr" and not in_formula(line)}
+    cuts = sorted(rules) or [line for line, kind, *_ in tree if kind == "h" and level(line) < 3 and not in_formula(line)]
+    shown = [line for line, kind, *_ in tree
+             if line not in rules and not (kind == "html" and UNSEEN_RE.match(lines[line]))]
+    spans = []
+    for a, b in zip([fm[1] if fm else 0, *cuts], [*cuts, len(lines)]):
+        k = bisect.bisect_left(shown, a)
+        if k < len(shown) and shown[k] < b:
+            spans.append(Slide(a, shown[k], b))
+    return spans
+
+
+class SlideDeck:
+    """The slides of a document. Each is rendered on its own, when it is asked for, with what it uses of the rest: link
+    definitions, footnotes (they go below the slide, numbered from 1) and <style>s. Headings keep the ids they have in
+    the preview. rows: the heading_rows of the preview, or None to work them out from its HTML (body)."""
+
+    def __init__(self, text, rows=None, body=None):
+        self.text, self.chunk = text, CHUNK_CHARS
+        tree = scan_tree(text, show_front=False)[0]
+        self.slides = slide_spans(text, tree)
+        self.starts = [slide.start for slide in self.slides]
+        if rows is None:
+            rows = heading_rows(render_body(text, show_front=False) if body is None else body, tree, text)
+        rows = sorted(rows, key=lambda row: row[3])
+        self.id_lines, self.ids = [row[3] for row in rows], [row[2] for row in rows]
+        self.places = {}   # {id: slide}
+        for line, slug in zip(self.id_lines, self.ids):
+            self.places.setdefault(slug, self.at_line(line))
+        source, notes, _ = scan_notes(text, True)
+        self.lines = source.split("\n")   # without the footnotes, on the same lines
+        self.notes = dict(notes)
+        self.refs = ref_map(doc_refs(text))
+        self.styles = []
+        for k, node in enumerate(tree):
+            if node[1] == "html" and "<style" in self.lines[node[0]].lower():
+                self.styles += STYLE_RE.findall("\n".join(self.lines[node[0]:tree[k + 1][0] if k + 1 < len(tree) else None]))
+
+    def __len__(self):
+        return len(self.slides)
+
+    def at_line(self, line):
+        """The slide this line is on."""
+        return max(0, bisect.bisect_right(self.starts, line) - 1)
+
+    def find(self, anchor):
+        """The slide a link to #anchor goes to, or None. Not only headings: raw HTML can have ids and <a name>."""
+        for name in (anchor, anchor.lower()):
+            if name in self.places:
+                return self.places[name]
+        m = anchor and re.search(r"<[A-Za-z][^<>]*\s(?:id|name)\s*=\s*([\"']?)%s(?=[\s>/\"'])" % re.escape(anchor), self.text)
+        return self.at_line(self.text.count("\n", 0, m.start())) if m else None
+
+    def used_notes(self, source):
+        """The footnotes a text uses, also from inside other footnotes, in the order they are used."""
+        found, todo = {}, [source]
+        while todo and self.notes:
+            for label in scan_notes(todo.pop(0), False)[2]:
+                if label in self.notes and label not in found:
+                    found[label] = self.notes[label]
+                    todo.append(re.sub(NOTE_DEF, "", self.notes[label]))
+        return list(found.values())
+
+    def used_refs(self, source):
+        labels = {" ".join(x.split()).lower() for x in re.findall(r"\[([^\[\]]*)\]", source)} if self.refs else ()
+        return [ref for label, ref in self.refs.items() if label in labels]
+
+    def render(self, n):
+        """The HTML of slide n, in pieces if it is very long: (html, whether it is the last one)."""
+        slide = self.slides[n]
+        source = "\n".join(self.lines[slide.first:slide.end])
+        source = "\n\n".join([source, *self.used_notes(source)])
+        refs = "\n".join(self.used_refs(source))
+        a, b = (bisect.bisect_left(self.id_lines, line) for line in (slide.start, slide.end))
+        ids = self.ids[a:b]
+        if len(source) <= 1.5 * self.chunk:
+            pieces = [render_body(source + "\n\n" + refs, False)]
+        else:
+            chunks = split_chunks(source, self.chunk, False)
+            item = chunk_renderer(chunks, refs, True)
+            pieces = (item(k, k + 1)[0] for k in range(len(chunks)))   # line 0 could have front matter
+        pieces = iter(pieces)
+        html = "\n".join(self.styles) + next(pieces)
+        while html is not None:
+            after = next(pieces, None)
+            yield self.with_ids(html, ids), after is None
+            html = after
+
+    @staticmethod
+    def with_ids(html, ids):
+        """The headings of a slide get their ids in the document; takes them off the list. Boxes can't be ticked."""
+        def repl(m):
+            level, slug, inner = m.groups()
+            same = re.compile(re.escape(gh_slug(inner)) + r"(-\d+)?")
+            k = next((k for k, wanted in enumerate(ids) if same.fullmatch(wanted)), None)
+            if k is not None:
+                slug = ids[k]
+                del ids[:k + 1]
+            return f'<h{level} id="{slug}">{inner}</h{level}>'
+        html = re.sub(r'<h([1-6]) id="([^"]*)">(.*?)</h\1>', repl, html, flags=re.S)
+        return re.sub(r' data-mdtask="\d+"', "", html)
+
+
+SLIDE_KEYS = {**dict.fromkeys(("Right", "Down", "PgDown", "Space", "Return", "Enter"), "next"),
+              **dict.fromkeys(("Left", "Up", "PgUp", "Shift+Space", "Backspace"), "back"),
+              "Home": "first", "End": "last", "Esc": "close", "F5": "close"}
+
+
+class Slideshow:
+    """The full-screen slideshow of one tab. It shows the text as it was when it started. The window is made by
+    win.slide_window(self), which has js(code) and end(); it calls page_ready, key and on_message here. Rendering is
+    done in a thread. Which slide is next, the size of the text and scrolling: see mdSlideDo and mdSlideFit in the page."""
+
+    def __init__(self, win, doc, line):
+        self.win, self.doc, self.line = win, doc, line
+        self.text, self.images = doc.current_text(), doc.repo_images if doc.repo else {}
+        self.deck = self.at = self.began = None
+        self.loaded = self.closed = False
+        self.jobs = queue.SimpleQueue()
+        key, body = doc.body_memo
+        body = body if key[0] == text_key(self.text) else None
+        rows = list(doc.headings) if doc.large else None
+        self.ui = win.slide_window(self)
+        threading.Thread(target=self.work, args=(rows, body), daemon=True).start()
+
+    def page(self):
+        """The empty page that the slides are put into."""
+        nonce, head = page_head(self.doc.title(), page_attrs(self.win.page_theme()), self.doc.repo)
+        return (f"{head.replace('</head>', '<style>' + SLIDE_CSS + '</style></head>')}<body><article></article>"
+                f"<script nonce='{nonce}'>{JS}{SLIDE_JS}</script></body></html>")
+
+    def work(self, rows, body):
+        """The thread. Only `later` leaves it."""
+        try:
+            deck = SlideDeck(self.text, rows, body)
+        except Exception as e:
+            log_error("Slides: " + type(e).__name__)
+            return self.win.later(lambda: self.end("The slides could not be made."))
+        self.win.later(lambda: self.planned(deck))
+        while True:
+            n, place = self.jobs.get()
+            if self.closed:
+                return
+            try:
+                for k, (html, last) in enumerate(deck.render(n)):
+                    if self.closed or self.at != n:
+                        break
+                    self.win.later(functools.partial(self.show, n, html, last, place if not k else None))
+            except Exception as e:
+                log_error("Render slide: " + type(e).__name__)
+                self.win.later(functools.partial(self.show, n, "<p>This slide could not be shown.</p>", True, "top"))
+
+    def page_ready(self):
+        self.loaded = True
+        if self.deck is None:
+            self.ui.js("mdStatus('Preparing slides...')")
+        self.begin()
+
+    def planned(self, deck):
+        if self.closed:
+            return
+        if not deck:
+            return self.end(NO_SLIDES)
+        self.deck = deck
+        self.begin()
+
+    def begin(self):
+        if self.loaded and self.deck and self.at is None and not self.closed:
+            libs = [name for name, sign in (("katex", r"\$|[`~]{3}\s*math"), ("mermaid", r"[`~]{3}\s*mermaid")) if re.search(sign, self.text)]
+            self.ui.js("mdSlides(%d,%f,%s)" % (len(self.deck), self.win.zoom, json.dumps(libs)))
+            self.began = self.deck.at_line(self.line)
+            self.go(self.began, "top")
+
+    def go(self, n, place):
+        """place: "top", "end" or [id of a heading]."""
+        self.at = max(0, min(n, len(self.deck) - 1))
+        self.jobs.put((self.at, place))
+
+    def go_to(self, anchor):
+        """Follow a link to a heading of this document."""
+        n = self.deck.find(anchor) if self.deck and self.at is not None else None
+        if n is not None:
+            self.go(n, [anchor])
+
+    def show(self, n, html, last, place):
+        if self.closed or n != self.at:
+            return
+        end = "true" if last else "false"
+        code = json.dumps(html)
+        self.ui.js("mdSlide(%d,%s,%s,%s)" % (n, code, end, json.dumps(place)) if place else "mdSlidePiece(%d,%s,%s)" % (n, code, end))
+        if self.doc.repo:
+            images = [(src, url) for src, url in self.images.items() if src in html or htmlmod.escape(src) in html]
+            self.ui.js("(function(a){%s})(mdArticle())" % repo_script(images))
+
+    def key(self, name):
+        """A key was pressed in the window (see SHORTCUTS for the names). True if it is one of ours."""
+        what = SLIDE_KEYS.get(name) or name in action_keys(self.win.settings, "slideshow", sys.platform == "darwin") and "close"
+        if what == "close":
+            self.end()
+        elif what and self.at is not None:
+            self.ui.js("mdSlideDo('%s','%s')" % (what, name))
+        return bool(what)
+
+    def on_message(self, data):
+        """The page asks for a slide, by number or by the id of a heading."""
+        try:
+            msg = json.loads(data)
+            op, n, anchor = msg.get("op"), msg.get("n"), msg.get("id")
+        except (ValueError, AttributeError):
+            return
+        if self.closed or self.at is None:
+            return
+        if op == "go" and type(n) is int:
+            self.go(n, "end" if msg.get("end") is True else "top")
+        elif op == "to" and isinstance(anchor, str):
+            self.go_to(anchor)
+
+    def end(self, error=None):
+        """Close it; the preview goes to the slide that was shown last."""
+        if self.closed:
+            return
+        self.closed, self.win.slides = True, None
+        self.jobs.put((0, None))   # wakes the thread
+        self.ui.end()
+        if self.at != self.began and self.doc in self.win.docs:
+            self.win.jump_line(self.doc, self.deck.slides[self.at].first)
+        if error:
+            self.win.message(error)
+
+
+NO_SLIDES = "There is nothing to show: this document is empty."
+
+
+def repo_script(images):
+    """Script for a page with a GitHub file in the element `a`: its pictures, and links that repo_link gets."""
+    return """
+            const images = new Map(%s);
+            for (const img of a.querySelectorAll('img[src]')) {
+                const url = images.get(img.getAttribute('src'));
+                if (url) { img.removeAttribute('srcset'); img.src = url; }
+            }
+            for (const link of a.querySelectorAll('a[href]')) {
+                const href = link.getAttribute('href').trim();
+                if (!/^(#|[a-z][a-z0-9+.-]*:)/i.test(href))
+                    link.href = 'https://mdview.invalid/?' + encodeURIComponent(href);
+            }
+            """ % json.dumps(images)
 
 
 def bookmark_label(text, headings, line):
@@ -9490,6 +9994,8 @@ class ReadingWindow:
     github = repo_tree = None
     github_generation = 0
 
+    slides = None         # the Slideshow that is on
+
     slow_find = None      # (tab, expression, flags) of a search that took too long: not again before the find bar has another
     find_was = None       # what the find bar had: (text, match case, regex)
 
@@ -9574,6 +10080,7 @@ class ReadingWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def open_repo_file(self, tree, path, anchor="", doc=None, back=None):
+        self.end_slides()
         if doc is None:
             for other in self.docs:
                 if other.repo is tree and other.repo_path == path:
@@ -9901,6 +10408,30 @@ class ReadingWindow:
             return False
         return True
 
+    def show_slides(self):
+        """Full-screen slideshow of the current tab, from the place that is being read."""
+        d = self.doc
+        if self.slides or not d:
+            return
+        if d.load_failed:
+            return self.message("This file could not be opened, so it can't be shown as slides.")
+        if not d.reading_ready or (d.large and (d.streaming or d.updating_preview)):
+            return self.message("The preview is still loading. Please try again shortly.")
+        text = d.current_text()
+        fm = front_matter(text)
+        if not "".join(text.split("\n")[fm[1] if fm else 0:]).strip():
+            return self.message(NO_SLIDES)
+        self.slides = Slideshow(self, d, self.caret_line(d) if self.editing() else int(d.reading_line + 0.03))
+
+    def end_slides(self, d=None):
+        """End the slideshow, if there is one (of tab d)."""
+        if self.slides and d in (None, self.slides.doc):
+            self.slides.end()
+
+    def front_window(self):
+        """What a dialog goes on: it would be hidden behind the slideshow."""
+        return self.slides.ui if self.slides else self
+
     def export_dialog(self):
         d = self.doc
         if d and not d.load_failed:
@@ -10003,7 +10534,9 @@ class ReadingWindow:
         self.history_store.clear_bookmarks(self.doc.path)
 
     def jump_bookmark(self, line):
-        d = self.doc
+        self.jump_line(self.doc, line)
+
+    def jump_line(self, d, line):
         line = min(line, (d.text() if d.ready else d.text_cache).count("\n"))
         d.lock, d.lock_until = "jump", time.monotonic() + 0.4
         self.jump_editor(d, line)
@@ -10019,6 +10552,7 @@ class ReadingWindow:
     def open_path(self, path, anchor=""):
         if path.lower().endswith(CONVERT_EXTS):   # Word / OpenDocument: convert, then open the result
             return self.convert_and_open(path)
+        self.end_slides()
         path = os.path.realpath(path)
         for d in self.docs:
             if d.path and os.path.realpath(d.path) == path:
@@ -10167,6 +10701,7 @@ class ReadingWindow:
             d.js("mdChanges([])")
 
     def save_session(self):
+        self.end_slides()
         self.github_generation += 1
         for d in self.docs:
             d.mark_seen()
@@ -10999,6 +11534,59 @@ def run(argv, server=None):
             self.lock, self.lock_until = "preview", time.monotonic() + 0.25
             adj.set_value(max(0.0, min(rng, y)))
 
+    class SlideWindow(Gtk.Window):
+        """The full-screen window of a Slideshow."""
+
+        def __init__(self, parent, show):
+            super().__init__(title=show.doc.title() + " - slideshow", transient_for=parent)
+            self.slideshow = show
+            self.set_default_size(1280, 720)   # if the desktop doesn't do full screen
+            ucm = WebKit2.UserContentManager()
+            for name, handler in (("slide", show.on_message), ("lib", self.on_lib)):
+                ucm.register_script_message_handler(name)
+                ucm.connect("script-message-received::" + name, self.on_script, handler)
+            self.view = WebKit2.WebView.new_with_user_content_manager(ucm)
+            self.view.drag_dest_unset()
+            back = Gdk.RGBA()   # no white flash before the page is there
+            back.parse("#0d1117" if parent.is_dark() else "#ffffff")
+            self.view.set_background_color(back)
+            self.view.connect("decide-policy", show.doc.on_policy)
+            self.view.connect("load-changed", self.on_load_changed)
+            self.view.connect("context-menu", lambda *_: True)   # its Reload would empty the page
+            self.view.connect("web-process-terminated", lambda *_: show.end("The slideshow stopped: its page crashed."))
+            self.connect("key-press-event", lambda _, ev: show.key(event_key(ev)))   # before the page, whatever has the focus
+            self.connect("delete-event", lambda *_: show.end() or True)
+            self.add(self.view)
+            where = parent.get_window()
+            if where is not None:   # the screen that mdview is on
+                screen = parent.get_screen()
+                self.fullscreen_on_monitor(screen, screen.get_monitor_at_window(where))
+            else:
+                self.fullscreen()
+            self.show_all()
+            self.view.grab_focus()
+            self.view.load_html(show.page(), "https://mdview.invalid/" if show.doc.repo else show.doc.base_uri())
+
+        def on_script(self, ucm, result, handler):
+            val = result.get_js_value() if hasattr(result, "get_js_value") else result
+            handler(val.to_string())
+
+        def on_lib(self, name):
+            code = lib_js(name)
+            if code:
+                self.js(code)
+
+        def on_load_changed(self, view, event):
+            if event == WebKit2.LoadEvent.FINISHED and not self.slideshow.loaded:
+                self.slideshow.page_ready()
+
+        def js(self, code):
+            self.view.run_javascript(code, None, None, None)
+
+        def end(self):
+            self.hide()
+            GLib.idle_add(self.destroy)   # not now: this can be called by a signal of the page
+
     class Viewer(ReadingWindow, Gtk.Window):
         def __init__(self):
             super().__init__(title="mdview")
@@ -11111,7 +11699,7 @@ def run(argv, server=None):
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
                             "search_folder": self.search_folder,
-                            "outline": self.toggle_outline,
+                            "outline": self.toggle_outline, "slideshow": self.show_slides,
                             "save": self.save, "save_as": self.save_as, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
@@ -11164,6 +11752,7 @@ def run(argv, server=None):
                                    ("Open from GitHub…", None, self.github_dialog),
                                    ("Search in Folder…", "search_folder", self.search_folder),
                                    ("Outline", "outline", self.toggle_outline),
+                                   ("Slideshow", "slideshow", self.show_slides),
                                    ("Save", "save", self.save),
                                    ("Save As…", "save_as", self.save_as),
                                    ("Comment on Selection", "comment", self.new_comment),
@@ -11198,6 +11787,9 @@ def run(argv, server=None):
                 Gio.AppInfo.launch_default_for_uri(uri, None)
             except GLib.Error as e:
                 self.message(f"Could not open {uri}:\n{e.message}")
+
+        def slide_window(self, show):
+            return SlideWindow(self, show)
 
         def follow_link(self, uri, what):
             """A clicked link that isn't Markdown: web links open at once, others after asking."""
@@ -11601,6 +12193,8 @@ def run(argv, server=None):
             self.sync_theme_ui()
             for d in self.docs:
                 d.js(theme_js(self.theme))   # no reload: scroll position is kept
+            if self.slides:
+                self.slides.ui.js(theme_js(self.theme))
             GLib.idle_add(lambda: self.refresh_palette() or False)  # once GTK has restyled
 
         # ---------- zoom ----------
@@ -12122,6 +12716,7 @@ def run(argv, server=None):
             self.mru.remove(d)
             if d is self.doc:
                 self.select(self.mru[0])   # fall back to the most recently used tab
+            self.end_slides(d)
             self.notebook.remove_page(self.notebook.page_num(d.paned))
             self.notebook.set_show_tabs(len(self.docs) > 1)
             d.dispose()
@@ -12152,6 +12747,7 @@ def run(argv, server=None):
                 return False
             if not d.dirty:
                 return True
+            self.end_slides()   # the question would be hidden behind them
             self.select(d)
             name = d.title()
             dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.QUESTION,
@@ -12170,7 +12766,7 @@ def run(argv, server=None):
             return all(self.confirm_discard(d) for d in list(self.docs))
 
         def message(self, text):
-            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.ERROR,
+            dlg = Gtk.MessageDialog(parent=self.front_window(), modal=True, message_type=Gtk.MessageType.ERROR,
                                     buttons=Gtk.ButtonsType.OK, text=text)
             dlg.run()
             dlg.destroy()
@@ -12731,7 +13327,7 @@ def run(argv, server=None):
                 self.open_uri(rel["page"])
 
         def ask(self, text, secondary, yes, no, default_no=False):
-            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.QUESTION, text=text)
+            dlg = Gtk.MessageDialog(parent=self.front_window(), modal=True, message_type=Gtk.MessageType.QUESTION, text=text)
             dlg.format_secondary_text(secondary)
             dlg.add_buttons(no, Gtk.ResponseType.CANCEL, yes, Gtk.ResponseType.OK)
             dlg.set_default_response(Gtk.ResponseType.CANCEL if default_no else Gtk.ResponseType.OK)
@@ -13005,13 +13601,15 @@ def run_qt(argv, single=False):
     # through acceptNavigationRequest; unknown schemes are also disallowed in the page settings as a backstop.
     BRIDGE = ("(function(){ if (window.webkit && window.webkit.messageHandlers) return;"
               " function h(n){ return {postMessage: function(m){ console.log('" + TAG + "' + n + ':' + m); }}; }"
-              " window.webkit = {messageHandlers: {scroll: h('scroll'), copy: h('copy'), find: h('find'), lib: h('lib'), printReady: h('printReady'), changes: h('changes'), comment: h('comment'), task: h('task')}};"
+              " window.webkit = {messageHandlers: {}};"
+              " %s.forEach(function(n){ window.webkit.messageHandlers[n] = h(n); });"
               " var own = ['http', 'https', 'file', 'data', 'about', 'javascript', 'blob'];"
               " document.addEventListener('click', function(e){"
               "  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
               "  var m = a && /^([a-z][a-z0-9+.-]*):/i.exec(a.href);"
               "  if (!m || own.indexOf(m[1].toLowerCase()) >= 0) return;"
               "  e.preventDefault(); console.log('" + TAG + "link:' + a.href); }, true); })();")
+    HANDLERS = ["scroll", "copy", "find", "lib", "printReady", "changes", "comment", "task"]
     ASTRAL = re.compile("[\U00010000-\U0010ffff]")
     # setHtml() turns the page into a percent-encoded data: URL (see data_url_size) and never shows one over 2 MB.
     # Bigger pages get their body by script.
@@ -13240,9 +13838,25 @@ def run_qt(argv, single=False):
                 info.block(True)
 
     class Page(QWebEnginePage):
-        def __init__(self, doc, parent):
-            super().__init__(parent)
+        """The page of a preview or a slideshow (`doc`, which has on_message and on_navigate). handlers: the messages it sends."""
+
+        def __init__(self, doc, view, handlers):
+            super().__init__(view)
             self.doc = doc
+            s = self.settings()
+            s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+            s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+            s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False)   # web pages in frames
+            s.setUnknownUrlSchemePolicy(QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes)
+            script = QWebEngineScript()
+            script.setName("mdview-bridge")
+            script.setSourceCode(BRIDGE % json.dumps(handlers))
+            script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+            script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            script.setRunsOnSubFrames(False)
+            self.scripts().insert(script)
+            view.setPage(self)
+            view.setAcceptDrops(False)
 
         def javaScriptConsoleMessage(self, level, msg, line, source):
             if msg.startswith(TAG):
@@ -13306,21 +13920,7 @@ def run_qt(argv, single=False):
             self.editor.hide()
 
             self.view = QWebEngineView()
-            self.page = Page(self, self.view)
-            s = self.page.settings()
-            s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
-            s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-            s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False)   # web pages in frames
-            s.setUnknownUrlSchemePolicy(QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes)
-            script = QWebEngineScript()
-            script.setName("mdview-bridge")
-            script.setSourceCode(BRIDGE)
-            script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-            script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
-            script.setRunsOnSubFrames(False)
-            self.page.scripts().insert(script)
-            self.view.setPage(self.page)
-            self.view.setAcceptDrops(False)
+            self.page = Page(self, self.view, HANDLERS)
             self.page.loadFinished.connect(self.on_load_finished)
             self.page.renderProcessTerminated.connect(self.on_page_crash)
             self.page.setBackgroundColor(QColor("#0d1117" if win.is_dark() else "#ffffff"))
@@ -13946,6 +14546,74 @@ def run_qt(argv, single=False):
                 sels.append(sel)
             self.editor.setExtraSelections(sels)
 
+    class SlideWindow(QWidget):
+        """The full-screen window of a Slideshow."""
+
+        def __init__(self, parent, show):
+            super().__init__(parent, Qt.WindowType.Window)
+            self.slideshow, self.proxy = show, None
+            self.setWindowTitle(show.doc.title() + " - slideshow")
+            self.view = QWebEngineView()
+            self.page = Page(self, self.view, ["slide", "lib"])
+            self.page.setBackgroundColor(QColor("#0d1117" if parent.is_dark() else "#ffffff"))
+            self.page.loadFinished.connect(self.on_load_finished)
+            self.page.renderProcessTerminated.connect(self.on_page_crash)
+            self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)   # its Reload would empty the page
+            row = QHBoxLayout(self)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(self.view)
+            self.installEventFilter(self)
+            self.setGeometry(parent.screen().geometry())   # the screen that mdview is on
+            self.showFullScreen()
+            self.view.setFocus()
+            self.view.setHtml(show.page(), QUrl("https://mdview.invalid/") if show.doc.repo else show.doc.base_url())
+
+        def eventFilter(self, obj, ev):
+            """The keys, before the page gets them, whatever has the focus in it."""
+            t = ev.type()
+            if t == QEvent.Type.ShortcutOverride:
+                ev.accept()   # no shortcuts of the window behind it
+                return True
+            if t == QEvent.Type.KeyPress:
+                return self.slideshow.key(qt_event_key(ev))
+            return t == QEvent.Type.Wheel and bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)   # no zoom
+
+        def on_load_finished(self, ok):
+            fp = self.view.focusProxy()
+            if fp is not None and fp is not self.proxy:
+                fp.installEventFilter(self)
+                self.proxy = fp
+            if ok and not self.slideshow.loaded:
+                self.slideshow.page_ready()
+
+        def on_message(self, name, data):
+            if name == "slide":
+                self.slideshow.on_message(data)
+            elif name == "lib":
+                code = lib_js(data)
+                if code:
+                    self.js(code)
+            elif name == "link":
+                self.slideshow.doc.on_message(name, data)
+
+        def on_navigate(self, url, clicked, newtab):
+            return self.slideshow.doc.on_navigate(url, clicked, newtab)
+
+        def on_page_crash(self, status, code):
+            if status != QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus:
+                QTimer.singleShot(0, lambda: self.slideshow.end("The slideshow stopped: its page crashed."))
+
+        def js(self, code):
+            self.page.runJavaScript(code)
+
+        def closeEvent(self, ev):
+            self.slideshow.end()
+            ev.accept()
+
+        def end(self):
+            self.hide()
+            self.deleteLater()
+
     class Viewer(ReadingWindow, QMainWindow):
         def __init__(self):
             super().__init__()
@@ -14068,7 +14736,7 @@ def run_qt(argv, single=False):
                             "print": self.print_dialog, "export_pdf": self.pdf_dialog,
                             "open_folder": self.folder_dialog, "sidebar": self.toggle_folder,
                             "search_folder": self.search_folder,
-                            "outline": self.toggle_outline,
+                            "outline": self.toggle_outline, "slideshow": self.show_slides,
                             "save": self.save, "save_as": self.save_as, "reload": self.reload,
                             "close_tab": self.close_current, "reopen_tab": self.reopen_closed,
                             "next_tab": lambda: self.step_tab(1), "prev_tab": lambda: self.step_tab(-1),
@@ -14177,6 +14845,9 @@ def run_qt(argv, single=False):
             for d in self.docs:
                 d.page.setBackgroundColor(QColor("#0d1117" if self.is_dark() else "#ffffff"))
                 d.js(js)   # no reload: scroll position is kept
+            if self.slides:
+                self.slides.ui.page.setBackgroundColor(QColor("#0d1117" if self.is_dark() else "#ffffff"))
+                self.slides.ui.js(js)
 
         def cycle_theme(self):
             self.set_theme(THEMES[(THEMES.index(self.theme) + 1) % len(THEMES)])
@@ -14605,6 +15276,7 @@ def run_qt(argv, single=False):
             self.mru.remove(d)
             if d is self.doc:
                 self.select(self.mru[0])
+            self.end_slides(d)
             self.tabs.removeTab(self.tabs.indexOf(d.splitter))
             d.dispose()
             d.splitter.deleteLater()
@@ -14634,6 +15306,7 @@ def run_qt(argv, single=False):
                 return False
             if not d.dirty:
                 return True
+            self.end_slides()   # the question would be hidden behind them
             self.select(d)
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
@@ -14661,7 +15334,7 @@ def run_qt(argv, single=False):
             ev.accept()
 
         def message(self, text):
-            QMessageBox.critical(self, "mdview", text)
+            QMessageBox.critical(self.front_window(), "mdview", text)
 
         def info(self, text, secondary=""):
             box = QMessageBox(QMessageBox.Icon.Information, "mdview", text, QMessageBox.StandardButton.Ok, self)
@@ -14685,6 +15358,7 @@ def run_qt(argv, single=False):
                      ("Open from GitHub…", None, self.github_dialog, None),
                      ("Search in Folder…", "search_folder", self.search_folder, None),
                      ("Outline", "outline", self.toggle_outline, None),
+                     ("Slideshow", "slideshow", self.show_slides, None),
                      ("Save", "save", self.save, None),
                      ("Save As…", "save_as", self.save_as, None),
                      ("Comment on Selection", "comment", self.new_comment, None),
@@ -15549,13 +16223,16 @@ def run_qt(argv, single=False):
             elif box.clickedButton() is page:
                 QDesktopServices.openUrl(QUrl(rel["page"]))
 
+        def slide_window(self, show):
+            return SlideWindow(self, show)
+
         def follow_link(self, url, what):
             """A clicked link that isn't Markdown: web links open at once, others after asking."""
             if what == "web" or (what == "ask" and self.ask(*link_question(url.toString()), "Open", "Cancel")):
                 QDesktopServices.openUrl(url)
 
         def ask(self, text, secondary, yes, no, default_no=False):
-            box = QMessageBox(QMessageBox.Icon.Question, "mdview", text, parent=self)
+            box = QMessageBox(QMessageBox.Icon.Question, "mdview", text, parent=self.front_window())
             box.setInformativeText(secondary)
             y = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
             n = box.addButton(no, QMessageBox.ButtonRole.RejectRole)
