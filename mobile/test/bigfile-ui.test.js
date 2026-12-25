@@ -1,6 +1,6 @@
 // Large files are built in pieces (src/pieces.js): the reader's place first, then the rest. In the end, and for whatever
 // asks about more than what is on the screen, the page has to be the one that is built at once. Real page, see browser.js;
-// skipped when there is no Chromium. No times here: computers differ.
+// skipped when there is no Chromium. Hardly any times here: computers differ.
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { openPage } from "./browser.js";
@@ -286,6 +286,15 @@ ui("a piece that fails doesn't leave half a page", async (text, uri) => {
   delete B.article.append;
   return [B.look(), B.atOnce()];
 }, ([now, atOnce]) => same(now, atOnce));
+
+ui("a search in a large file doesn't take the square of its size", async (text, uri) => {
+  await T.open(uri, text);
+  T.render();
+  T.openFind(); T.$("#f-q").value = "word150x";
+  const began = performance.now();
+  T.runFind();
+  return [T.$("#f-count").textContent, performance.now() - began];
+}, ([count, ms]) => { assert.equal(count, "1 of 1"); assert.ok(ms < 4000, `${ms} ms`); }, { text: bigDoc(5 * LARGE) });   // was 10 s, is 0.2 s
 
 ui("beside the editor the page is there at once", async (text, uri) => {
   await T.open(uri, text);

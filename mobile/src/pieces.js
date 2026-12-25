@@ -5,7 +5,7 @@
 export const LARGE = 200000;   // characters of a text; smaller ones are built at once
 export const PART = 6000;      // characters of a part: the least that is built at a time
 const FIRST = 3;               // parts from the reader's place on that are built at once, with one before them
-const SLICE = 100;             // ms of work before the page can answer again, about: all of it takes longer with less
+const SLICE = [100, 400];      // ms of work before the page can answer again, about: the least and the most
 
 // Whether what follows this HTML would be outside of all its elements. A document can open a <details> in one block and
 // close it many blocks later, or leave a <b> open for good; the parser knows.
@@ -36,7 +36,8 @@ export function buildPieces({ view, article, parts, make, ready, failed, line })
     return groups[i];
   }
 
-  let lo = 0, hi = 0, size = 1, timer = 0, frame = 0;   // the groups [lo, hi) are on the page; size: how many come next
+  let lo = 0, hi = 0, size = 1, ended = Infinity, timer = 0, frame = 0;   // the groups [lo, hi) are on the page; size: how many come next;
+  // ended: when the last work did
   const above = () => lo > 0, below = () => !!group(hi);
   function fragment(from, to) {
     // After the first part something has to stand before the HTML: at the beginning of a page the parser treats white
@@ -75,7 +76,7 @@ export function buildPieces({ view, article, parts, make, ready, failed, line })
   const guarded = (work) => { try { work(); } catch { stop(); failed(); } };
   function step() {
     if (!view.getClientRects().length) return;   // in the editor: resume() goes on
-    const began = performance.now();
+    const began = performance.now(), slice = Math.min(SLICE[1], Math.max(SLICE[0], 3 * (began - ended)));   // most of the time is for work
     if (below()) {
       let to = hi + 1;
       while (to < hi + size && group(to)) to++;
@@ -84,7 +85,8 @@ export function buildPieces({ view, article, parts, make, ready, failed, line })
     if (above()) addAbove(Math.max(0, lo - size));
     if (!above() && !below()) return finish();
     article.getBoundingClientRect();   // the layout is part of the work
-    size = Math.max(1, Math.round(size * Math.min(2, SLICE / (performance.now() - began))));
+    ended = performance.now();
+    size = Math.max(1, Math.round(size * Math.min(2, slice / (ended - began))));
     later();
   }
 
