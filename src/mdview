@@ -228,7 +228,8 @@ function mdArticle() { return DOM.querySelector(document, 'article'); }
 function mdAll(sel) { return DOM.querySelectorAll(MDROOT, sel); }
 /* Put HTML of the document into el. Always this way, never as part of the page's own HTML: there a stray </article> or
    <body style="..."> would reach the page around it. It is read in a document that isn't shown first, to drop
-   <meta http-equiv="refresh">, which would replace the page with an empty one. */
+   <meta http-equiv="refresh">, which would replace the page with an empty one, and inert, which lets clicks through to what
+   is under the words (see mdTaskCovered). */
 var MDRAW = document.implementation.createHTMLDocument('');
 function mdSet(el, html) {
   var box = MDRAW.createElement('article'), meta, n, at, tasks = mdTaskRead(html);
@@ -236,6 +237,8 @@ function mdSet(el, html) {
   box.innerHTML = html;
   meta = box.querySelectorAll('meta[http-equiv]');
   for (n = 0; n < meta.length; n++) meta[n].remove();
+  meta = box.querySelectorAll('[inert]');
+  for (n = 0; n < meta.length; n++) Element.prototype.removeAttribute.call(meta[n], 'inert');
   if (tasks) mdTaskEnable(box);
   at = mdTaskFocus();
   el.textContent = '';
@@ -318,8 +321,8 @@ function mdTaskSeen(box, e) {
          (e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2 &&
           !mdTaskCovered(box, e.clientX, e.clientY));
 }
-/* With pointer-events:none a document can lay "click here" over a box, and the click still goes to the box. Such elements
-   take part in the pointer's search for a moment here. */
+/* With pointer-events:none (or interactivity:inert) a document can lay "click here" over a box, and the click still goes to
+   the box. Such elements take part in the pointer's search for a moment here. */
 function mdTaskCovered(box, x, y) {
   var changed = [], top;
   /* Without style sheets only elements with one of these attributes, and those in them, can have it. Asking for the style of
@@ -329,15 +332,18 @@ function mdTaskCovered(box, x, y) {
              '[style], [style] *, [pointer-events], [pointer-events] *' : '';
   if (!from) return false;
   Array.prototype.forEach.call(DOM.querySelectorAll(mdArticle(), from), function (el) {
-    if (getComputedStyle(el).pointerEvents !== 'none') return;
+    var now = getComputedStyle(el);
+    if (now.pointerEvents !== 'none' && now.interactivity !== 'inert') return;
     var d = Object.getOwnPropertyDescriptor((el instanceof SVGElement ? SVGElement : HTMLElement).prototype, 'style'), css;
     try { css = d.get.call(el); } catch (e) { return; }   /* a formula in MathML */
-    changed.push([css, css.getPropertyValue('pointer-events'), css.getPropertyPriority('pointer-events')]);
-    css.setProperty('pointer-events', 'auto', 'important');
+    ['pointer-events', 'interactivity'].forEach(function (name) {
+      changed.push([css, css.getPropertyValue(name), css.getPropertyPriority(name), name]);
+      css.setProperty(name, 'auto', 'important');
+    });
   });
   if (!changed.length) return false;
   top = DOM.elementFromPoint(document, x, y);
-  changed.forEach(function (c) { if (c[1]) c[0].setProperty('pointer-events', c[1], c[2]); else c[0].removeProperty('pointer-events'); });
+  changed.forEach(function (c) { if (c[1]) c[0].setProperty(c[3], c[1], c[2]); else c[0].removeProperty(c[3]); });
   return top !== box;
 }
 window.addEventListener('mousedown', function (e) {
@@ -2457,6 +2463,22 @@ def gfm_extension():
         def check_for_whole_start_tag(self, i):
             return super(HTMLExtractor, self).check_for_whole_start_tag(i) if self.rawdata.rfind(">") > i else -1
         HTMLExtractor.check_for_whole_start_tag = check_for_whole_start_tag
+
+    def unclosed_is_text(name):
+        """A "<?php", "<![CDATA[" or "<!DOCTYPE" that is never closed is text: the parser would take the rest of the document for a part of it."""
+        found = getattr(HTMLExtractor, name)
+
+        def parse(self, i):
+            end = found(self, i)
+            if end < 0:
+                self.handle_data(self.rawdata[i:i + 2])
+                end = i + 2
+            return end
+        parse.unclosed_is_text = True
+        if not hasattr(found, "unclosed_is_text"):
+            setattr(HTMLExtractor, name, parse)
+    unclosed_is_text("parse_pi")
+    unclosed_is_text("parse_html_declaration")
 
     class HtmlBlocks(HtmlBlockPreprocessor):
         """An element that is never closed ends at the next empty line, as on GitHub (and in _html_end), instead of keeping
@@ -9834,7 +9856,7 @@ class SlideDeck:
 
     def note_at(self, line):
         """The footnote that this line defines, or None."""
-        k = bisect.bisect_right(self.spans, (line, len(self.lines))) - 1
+        k = bisect.bisect_right(self.spans, (line, float("inf"))) - 1
         return self.spans[k][2] if k >= 0 and line < self.spans[k][1] else None
 
     def source(self, n):

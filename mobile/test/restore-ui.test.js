@@ -48,9 +48,10 @@ async function restart(notice, { incoming = {}, files = {}, slow = 0, during } =
 }
 const scrollTo = (n) => page.run(async (n) => {
   const p = [...document.querySelectorAll("article p")].find((p) => p.textContent === "Paragraph " + n);
+  const kept = () => localStorage.getItem("mdview.positions") + JSON.stringify(T.doc.place), before = kept();
   T.$("#preview").dispatchEvent(new Event("pointerdown"));
   T.$("#preview").scrollTop += p.getBoundingClientRect().top - T.$("#preview").getBoundingClientRect().top;
-  await T.wait(400);
+  await T.until(() => kept() !== before);   // it is stored a little later
 }, n);
 const RECREATED = { crashed: false, recreated: true }, CRASHED = { crashed: true, recreated: true }, FRESH = { crashed: false, recreated: false };
 

@@ -12,7 +12,7 @@ const SLICE = [100, 400];      // ms of work before the page can answer again, a
 let n = 0;
 function closed(html) {
   const id = "end" + ++n + Math.random().toString(36).slice(2);
-  return new DOMParser().parseFromString(`x${html}<i id="${id}"></i>`, "text/html").body?.lastChild?.id === id;
+  return new DOMParser().parseFromString(`x${html}<x-end id="${id}"></x-end>`, "text/html").body?.lastChild?.id === id;   // not a known element: those end an open <svg>
 }
 
 // view: scrolls, article: holds the document. parts: from renderParts. make(html): a fragment for the page.

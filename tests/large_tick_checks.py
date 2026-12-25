@@ -141,7 +141,9 @@ def cover_checks(w, M, folder, check, until, js, click):
     lay = '<div %s style="position:relative;height:0;%s">' + words + "</div>\n\n- [ ] hidden\n"
     for name, text in {"from an element around it": lay % ("", "pointer-events:none"),
                        "from a style sheet": "<style>.over { pointer-events:none }</style>\n\n" + lay % ('class="over"', ""),
-                       "with an escape in it": lay % ("", "pointer-\\65vents:none")}.items():
+                       "with an escape in it": lay % ("", "pointer-\\65vents:none"),
+                       "inert": lay % ("inert", ""),
+                       "inert, by its style": lay % ("", "interactivity:inert")}.items():
         path = os.path.join(folder, "over-%d.md" % len(name))
         Path(path).write_text("# T\n\n" + text, encoding="utf-8")
         d = w.open_path(path)
@@ -151,6 +153,6 @@ def cover_checks(w, M, folder, check, until, js, click):
                       " r.left <= %f && r.right >= %f && r.top <= %f && r.bottom >= %f]" % (x, x, y, y))
         click(d, x, y)
         until(lambda: d.dirty, .5)
-        check(there == ["none", True] and not d.dirty, "covered box: %s %r" % (name, there))
+        check(there == ["auto" if "inert" in name else "none", True] and not d.dirty, "covered box: %s %r" % (name, there))
         with patch.object(w, "confirm_discard", lambda d: True):
             w.close_doc(d)

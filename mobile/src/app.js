@@ -120,11 +120,14 @@ const SESSION = "mdview.session";
 let sessionDirty = false;
 function rememberSession(dirty = isDirty()) {
   sessionDirty = dirty;
-  const { uri, name, folder, mode, newKey, place } = doc;
-  try {
-    if (doc.open) put(SESSION, JSON.stringify({ uri, name, folder, mode, dirty, newKey, place }));
-    else localStorage.removeItem(SESSION);
-  } catch { /* storage full */ }
+  const { uri, name, folder, mode, newKey, place, unanswered } = doc;
+  const session = JSON.stringify({ uri, name, folder, mode, dirty, newKey, place, unanswered });
+  if (!doc.open) return localStorage.removeItem(SESSION);
+  try { put(SESSION, session); }
+  catch {   // storage full: another document must not come back instead of this one
+    localStorage.removeItem(SESSION);
+    try { localStorage.setItem(SESSION, session); } catch { /* then none does */ }
+  }
 }
 
 function keepFormat(file) {
@@ -598,6 +601,7 @@ function render(force, at) {
     if (at === undefined) wholePage(); else building?.resume();
     return;
   }
+  if (at === undefined) wholePage();   // the scroll position counts from the first piece until all of the document is there
   forgetPage();
   renderedText = t;
   linesKey = "k" + Math.random().toString(36).slice(2);
@@ -619,7 +623,11 @@ function renderPieces(t, line) {
         return fragment;
       },
       ready() { building = null; showChanges(); comments.paint(); },
-      failed: () => render(true),
+      failed() {
+        const line = previewTopLine();
+        forgetPage(); render(true);
+        scrollPreviewToLine(line);
+      },
     });
   } catch { building = null; }   // renderBody says what is wrong
   return !!building;
@@ -882,7 +890,9 @@ function rememberPlace() {
   if (!doc.open || restoring) return;
   let line = 0, offset = 0;
   if (document.body.dataset.mode === "edit") {
-    line = Math.floor(el.editor.scrollTop / Math.max(1, el.editor.scrollHeight) * text().split("\n").length);
+    // the reverse of scrollEditorToLine, or the place would go up a line each time
+    const { scrollTop, scrollHeight } = el.editor;
+    line = scrollTop ? Math.round((scrollTop + 8) / Math.max(1, scrollHeight) * text().split("\n").length) : 0;
   } else if (el.preview.scrollTop || building?.above()) {
     line = previewTopLine();
     const block = el.article.querySelector(`[data-line="${line}"]`);
@@ -2023,9 +2033,9 @@ function openIncoming(f) {
 async function restoreSession() {
   const session = readDraft(SESSION);
   if (!session) return true;
-  const { uri, name, folder, mode, dirty, newKey = "draft:new", place } = session;
+  const { uri, name, folder, mode, dirty, newKey = "draft:new", place, unanswered } = session;
   if (folder?.github) return true; // Reconnect only on explicit user action.
-  const draft = dirty && readDraft(uri ? "draft:" + uri : newKey);
+  const draft = dirty && !unanswered && readDraft(uri ? "draft:" + uri : newKey);   // one that was never answered for is offered again
   const { id } = doc, mine = ++opening;
   let file = { name, text: "", newKey: uri ? "" : newKey, place: uri ? placeOf(uri) : place };
   if (uri) {
