@@ -242,11 +242,20 @@ class LargeFiles(unittest.TestCase):
             d.changes = M.track_changes(d.changes, d.value)
             d.comment_text = d.value
             self.assertEqual(len(d.changes.new), 2)
-            with patch.object(d, "change_script", wraps=d.change_script) as script:
+            line = d.value.count("\n")
+            d.comments = [M.make_comment([], {"line": line, "end": line + 1, "quote": "News", "note": "n", "nth": 0}, d.value)]
+            kept, seen = (d.changes, d.comments, d.comment_text), []
+
+            def script(text, real=d.change_script):   # what is kept while the page gets each text
+                seen.append((text == d.value, (d.changes, d.comments, d.comment_text)))
+                return real(text)
+            with patch.object(d, "change_script", script):
                 d.waiting = True
                 d.settle()
-            self.assertEqual([call.args[0] for call in script.call_args_list], [d.value], large)
-            self.assertEqual(len(d.changes.new), 2, large)
+            # The page may show the older text first (else it never follows a file that is written to all the time)
+            self.assertEqual([newest for newest, _ in seen], [False, True], large)
+            self.assertTrue(all(a is b for _, now in seen for a, b in zip(kept, now)), large)
+            self.assertEqual((len(d.changes.new), d.comments[0].line, d.comments[0].stale), (2, line, False), large)
 
 
 class Footnotes(unittest.TestCase):
