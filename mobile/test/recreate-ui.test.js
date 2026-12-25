@@ -414,7 +414,7 @@ ui("unsaved text of a file that can't be read any more: Discard and Save As also
     let lo = 0, hi = 6e6;
     const fill = (n) => { try { localStorage.setItem("filler", "x".repeat(n)); return true; } catch { return false; } };
     while (hi - lo > 20) { const mid = (lo + hi) >> 1; if (fill(mid)) lo = mid; else hi = mid; }
-    fill(lo);
+    fill(lo - 500);   // the session fits, a copy of the text doesn't
   });
   const close = (answer) => page.run(async (answer) => { T.$("#d-close").click(); await T.press(answer); }, answer);
   await edit();
