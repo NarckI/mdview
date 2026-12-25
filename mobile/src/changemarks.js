@@ -11,24 +11,40 @@ export function unmarkChanges(groups) {
   }
 }
 
+// Puts one element in the place of another (a picture that isn't found, or is found after all), with its mark.
+export function replaceMarked(groups, old, fresh) {
+  old.replaceWith(fresh);
+  const marks = CLASSES.filter((c) => old.classList.contains(c));
+  if (!marks.length) return;
+  old.classList.remove(...marks);
+  fresh.classList.add(...marks);
+  for (const els of groups) if (els.includes(old)) els[els.indexOf(old)] = fresh;
+}
+
 // ranges: from changeRanges, for the source. Marks the smallest block of each line, a table by row, and returns the
 // elements of each change in the order of the page.
 export function markChanges(article, ranges, source) {
-  const groups = [];
+  const groups = [], notes = [];   // footnotes are drawn at the end of the page, so they are changes of their own
   if (!ranges.length) return groups;
   const inner = [], starts = new Map();   // line -> the smallest block it is in; line -> the largest block it begins
+  const place = new Map();
   for (const e of article.querySelectorAll(BLOCKS)) {
     if (!e.mdLines) continue;
+    place.set(e, place.size);
     const [first, end] = e.mdLines;
     for (let n = first; n < end; n++) inner[n] = e;   // parents come first
     if (!starts.has(first)) starts.set(first, e);
   }
   const raw = rawBlocks(article), text = source.split("\n");
   const add = (els, cls) => {
-    for (const e of els) e.classList.add(cls);
-    if (els.length) groups.push(els);
+    const body = [];
+    for (const e of els) {
+      e.classList.add(cls);
+      (e.parentNode.closest(".footnote") ? notes : body).push(e);
+    }
+    if (body.length) groups.push(body);
   };
-  let last = null;
+  let html = null;   // the raw HTML marked last: more changes in it are the same change
   for (const [a, b] of ranges) {
     if (a < 0) {
       const block = [...article.children].reverse().find((e) => !isNotes(e));
@@ -39,7 +55,7 @@ export function markChanges(article, ranges, source) {
       if (DEFINITION.test(text[a])) continue;
       if (starts.has(a)) add([starts.get(a)], "mdcut");
       else if (inner[a]) add([inner[a]], "mdnew");   // inside a paragraph or code: that changed
-      else add(raw(a, text).slice(0, 1), "mdcut");
+      else if (raw(a, text) !== html) add(raw(a, text).slice(0, 1), "mdcut");
       continue;
     }
     const els = new Set();
@@ -47,21 +63,19 @@ export function markChanges(article, ranges, source) {
       if (inner[n]) els.add(inner[n]);
       else {
         const more = raw(n, text);
-        if (more !== last || n === a) for (const e of more) els.add(e);
-        last = more;
+        if (!more.length || more === html) continue;
+        for (const e of more) els.add(e);
+        html = more;
       }
     }
     // The line below a table's heading draws nothing: only without a changed row it stands for the table.
     for (const e of els) if (e.tagName === "TR") els.delete(e.closest("table"));
-    const notes = [...els].filter((e) => e.parentNode.closest(".footnote"));   // at the end of the page: changes of their own
-    for (const e of notes) els.delete(e);
     add([...els], "mdnew");
-    for (const e of notes) add([e], "mdnew");
   }
-  groups.sort((x, y) => x[0] === y[0] ? 0 : x[0].compareDocumentPosition(y[0]) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-  return groups.reduce((out, els) => {
+  notes.sort((x, y) => place.get(x) - place.get(y));
+  return [...groups, ...notes.map((e) => [e])].reduce((out, els) => {
     const last = out[out.length - 1];
-    if (last && last[last.length - 1] === els[0]) last.push(...els.slice(1));   // two changes in one block
+    if (last && last[last.length - 1] === els[0]) els.forEach((e, i) => { if (i) last.push(e); });   // two changes in one block
     else out.push(els);
     return out;
   }, []);

@@ -84,7 +84,28 @@ ui("the button goes from change to change and starts over", async () => {
   T.$("#preview").scrollTop = 1e6; await T.wait(50);
   T.$("#c-next").click();   // nothing below: the first one
   return [...seen, T.bar()];
-}, (r) => assert.deepEqual(r, [["1 of 2 changes", ["Thirty."]], ["2 of 2 changes", ["Sixty."]], ["1 of 2 changes", ["Thirty."]], "1 of 2 changes"]));
+}, (r) => assert.deepEqual(r, [["1 of 2", ["Thirty."]], ["2 of 2", ["Sixty."]], ["1 of 2", ["Thirty."]], "1 of 2"]));
+
+ui("a change in closed details is opened, hidden HTML is passed over", async () => {
+  const text = "a\n\n<div hidden>x</div>\n\nb\n\n<details><summary>more</summary>\n\ninside\n\n</details>\n\nend";
+  await T.open("content://a/1.md", text);
+  await T.rewrite(text.replace(">x<", ">y<").replace("inside", "INSIDE").replace("end", "END"));
+  const all = T.bar(), steps = [];
+  for (let i = 0; i < 3; i++) { T.nextChange(); steps.push(T.bar()); }
+  return [all, steps, T.$("details").open];
+}, (r) => assert.deepEqual(r, ["3 changes", ["2 of 3", "3 of 3", "2 of 3"], true]));
+
+ui("a picture keeps its mark when it can't be loaded", async () => {
+  T.MdFile.readImage = async () => { await T.wait(50); throw new Error("gone"); };
+  const folder = { tree: "content://t", name: "N", path: ["1.md"] }, uri = "content://t/1.md";
+  T.files[uri] = { text: "a\n\n<img src=a.png>\n\nb", folder };
+  T.showDoc(await T.MdFile.read({ uri }));
+  await T.rewrite("a\n\n<img src=b.png>\n\nb");
+  const before = T.$(".mdnew").tagName;
+  await T.until(() => T.$("button.image-placeholder"));
+  T.nextChange();
+  return [before, T.$(".mdnew").tagName, T.bar()];
+}, (r) => assert.deepEqual(r, ["IMG", "BUTTON", "1 of 1"]));
 
 ui("own edits and saves aren't marked, and move the marks", async () => {
   await T.open("content://a/1.md", "one\n\ntwo\n\nthree");
@@ -182,8 +203,12 @@ ui("raw HTML, front matter, link definitions and code", async () => {
     await marks("a [x][x]\n\n<p>raw</p>\n\n[x]: http://a\n\nb", "a [x][x]\n\n<p>raw</p>\n\n[x]: http://b\n\nb"),
     await marks("a\n\n```\none\ntwo\n```\n", "a\n\n```\none\n```\n"),
     await marks("- a\n- b\n- c", "- a\n- c"),
+    // only raw HTML: which part changed can't be told, so it is one change
+    [...await marks("<p>1</p>\n<p>2</p>\n<p>3</p>", "<p>x</p>\n<p>2</p>\n<p>y</p>"), T.bar()],
+    // footnotes come last, wherever they are written
+    [...await marks("a[^2] b[^1]\n\n[^1]: one\n\n[^2]: two\n\nend", "a[^2] b[^1]\n\n[^1]: ONE\n\n[^2]: TWO\n\nEND"), T.bar()],
   ];
-}, (r) => assert.deepEqual(r, [[["y"], []], [["text"], []], [["t2"], []], [[], []], [["one"], []], [[], ["c"]]]));
+}, (r) => assert.deepEqual(r.splice(-2), [[["x", "2", "y"], [], "1 change"], [["END", "TWO ↩", "ONE ↩"], [], "3 changes"]]) || assert.deepEqual(r, [[["y"], []], [["text"], []], [["t2"], []], [[], []], [["one"], []], [[], ["c"]]]));
 
 ui("full storage: a draft wins over what was read", async () => {
   await T.open("content://a/1.md", "one\n\ntwo\n\n" + "words\n".repeat(40000));

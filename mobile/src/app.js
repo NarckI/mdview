@@ -11,7 +11,7 @@ import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 import { ReadingChanges, readSeen, addSeen, unpackKeys } from "./changes.js";
-import { markChanges, unmarkChanges } from "./changemarks.js";
+import { markChanges, unmarkChanges, replaceMarked } from "./changemarks.js";
 
 const VERSION = __VERSION__;
 const REPO = "https://github.com/NarckI/mdview";
@@ -448,7 +448,7 @@ function loadImages(root) {
   // A picker file can acquire a tree after its first render. Restore only its images,
   // preserving headings, search marks and any in-progress layout or print work.
   for (const button of root.querySelectorAll(".image-placeholder")) {
-    if (button.mdImage) button.replaceWith(button.mdImage);
+    if (button.mdImage) replaceMarked(changed, button, button.mdImage);
   }
   for (const img of root.querySelectorAll("img[data-rel-src]")) {
     const src = img.dataset.relSrc;
@@ -461,7 +461,7 @@ function loadImages(root) {
         "🖼 " + (img.alt || src.split("/").pop()) + " — tap to open its folder";
       if (folder?.github) b.disabled = true;
       else b.onclick = e => { e.preventDefault(); e.stopPropagation(); openFolder(true); };
-      img.replaceWith(b);
+      replaceMarked(changed, img, b);
     };
     const target = folder && resolveRel(folder.path.slice(0, -1), src);
     if (!target || !isImageName(target.path[target.path.length - 1])) { placeholder(); continue; }
@@ -552,23 +552,32 @@ function showChanges() {
   countChanges();
 }
 function countChanges() {
-  const n = changed.length, count = `${n} ${n === 1 ? "change" : "changes"}`;
-  $("#c-count").textContent = changeAt < 0 ? count : `${changeAt + 1} of ${count}`;
-  $("#c-next").setAttribute("aria-label", `${$("#c-count").textContent}, go to the next one`);
+  const n = changed.length, word = n === 1 ? "change" : "changes", at = changeAt < 0 ? "" : `${changeAt + 1} of `;
+  $("#c-count").textContent = at ? at + n : `${n} ${word}`;
+  $("#c-next").setAttribute("aria-label", `${at}${n} ${word}, go to the next one`);
 }
 // To the next change: from the current one while it is in view, else from the view. After the last comes the first.
 function nextChange() {
   const n = changed.length, view = el.preview.getBoundingClientRect();
   if (!n) return;
   restoring = null;
-  const box = (i) => changed[i][0].getBoundingClientRect();
+  // Of something in a closed <details>: the place of that. Hidden HTML has none.
+  const box = (i) => {
+    let e = changed[i][0];
+    while (e !== el.article && !e.getClientRects().length) e = e.parentElement;
+    return e.getBoundingClientRect();
+  };
   let i = changeAt + 1;
   if (changeAt < 0 || box(changeAt).bottom <= view.top || box(changeAt).top >= view.bottom) {
     for (i = 0; i < n && box(i).bottom <= view.top; i++);
   }
-  changeAt = i % n;
-  const target = changed[changeAt][0];
-  for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;   // or it has no place
+  let target;
+  for (let tries = 0; tries < n && !target?.getClientRects().length; tries++, i++) {
+    changeAt = i % n;
+    target = changed[changeAt][0];
+    for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+  }
+  if (!target.getClientRects().length) return;
   const r = target.getBoundingClientRect();
   el.preview.scrollTop += r.top - view.top - (r.height > view.height * 0.7 ? 8 : (view.height - r.height) / 2);
   countChanges();
