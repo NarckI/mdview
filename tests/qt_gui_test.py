@@ -200,6 +200,8 @@ def checkbox_test(w):
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
                     lambda d: d.editor.undo())
     covered_box_checks(w, M, D, check, until, js, click)
+    from small_checks import pseudo_box_checks
+    pseudo_box_checks(w, M, D, check, until, js, click)
     large_tick_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
                       lambda d: d.editor.undo())
 
@@ -232,6 +234,8 @@ def slideshow_test(w):
         key=key, click=click, full=lambda show: show.ui.isFullScreen(), parents=parents,
         edit=lambda d, text: QTextCursor(d.editor.document()).insertText(text),
         crash=lambda show: os.kill(show.ui.page.renderProcessPid(), 9)))
+    from small_checks import wide_diagram_checks
+    wide_diagram_checks(w, M, D, check, until, js, key)
 
 
 def finish():
@@ -880,6 +884,8 @@ colour_checks(M, w, D, check, lambda d: d.editor.appendPlainText("more"), until,
               lambda d, line, column: [n for a, b, n in d.hl_lines.get(line, []) if a <= column < b])
 from single_window_checks import single_window_checks
 single_window_checks(w, M, SRC, "qt", D, check, until)
+from small_checks import foreign_window_checks
+foreign_window_checks(w, M, SRC, D, check, until)
 from stdin_checks import stdin_checks
 
 

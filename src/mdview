@@ -324,7 +324,7 @@ function mdTaskSeen(box, e) {
 /* With pointer-events:none (or interactivity:inert) a document can lay "click here" over a box, and the click still goes to
    the box. Such elements take part in the pointer's search for a moment here. */
 function mdTaskCovered(box, x, y) {
-  var changed = [], top;
+  var changed = [], sheet, top;
   /* Without style sheets only elements with one of these attributes, and those in them, can have it. Asking for the style of
      every element of a large file takes a second. */
   function some(what) { return DOM.querySelectorAll(mdArticle(), what).length; }
@@ -341,8 +341,17 @@ function mdTaskCovered(box, x, y) {
       css.setProperty(name, 'auto', 'important');
     });
   });
-  if (!changed.length) return false;
+  /* The same for words of ::before and ::after. Their style can't be set on an element, but of !important rules those in the
+     first @layer win. Its name is random, so that no rule of the document is in it. */
+  if (from === '*') {
+    sheet = DOM.createElement(document, 'style');
+    sheet.textContent = '@layer md' + Math.random().toString(36).slice(2) +
+                        '{article *::before,article *::after{pointer-events:auto!important;interactivity:auto!important}}';
+    DOM.insertBefore(DOM.firstChild(MDROOT), sheet, DOM.firstChild(DOM.firstChild(MDROOT)));
+  }
+  if (!changed.length && !sheet) return false;
   top = DOM.elementFromPoint(document, x, y);
+  if (sheet) sheet.remove();
   changed.forEach(function (c) { if (c[1]) c[0].setProperty(c[3], c[1], c[2]); else c[0].removeProperty(c[3]); });
   return top !== box;
 }
@@ -1612,7 +1621,8 @@ article { flex:none; box-sizing:border-box; width:100%; max-width:none !importan
 article > :first-child, article > .mdchunk:first-child > :first-child { margin-top:0; }
 article > :last-child, article > .mdchunk:last-child > :last-child { margin-bottom:0; }
 article img, article video, article .mermaid-block svg { max-height:var(--md-tall); }
-article .mermaid-block > svg { max-height:max(var(--md-tall), calc(var(--md-high, 0px) * var(--md-least))); }   /* see mdSlideFit */
+article .mermaid-block > svg { max-height:max(var(--md-tall), calc(var(--md-high, 0px) * var(--md-least)));   /* see mdSlideFit */
+                               min-width:calc(var(--md-wide, 0px) * var(--md-least)); }
 article iframe { max-width:100%; }
 .md-fits { overflow:hidden; }   /* no scroll bar for a rounding error */
 /* shrinking isn't enough: long lines go on below, and only then long words in tables */
@@ -1692,7 +1702,8 @@ function mdSlideLater() {   /* a picture came in, the window or a <details> chan
 function mdSlideRoom() { return Math.max(0, MDROOT.scrollHeight - window.innerHeight); }
 /* The text is as large as the screen allows. If the slide is too tall or something in it too wide, first its pictures get
    smaller, then everything, but not below a size that can be read. What is still too long then scrolls. The words in a
-   diagram can be 0.45 times as large as that. One that isn't readable on one screen scrolls too, with words of 0.75. */
+   diagram can be 0.45 times as large as that. One that isn't readable on one screen scrolls too, with words of 0.75: a tall
+   one with the slide, a wide one from side to side (see mdSlideAside), as high as leaves room for a title. */
 function mdSlideFit() {
   var art = mdArticle(), H = window.innerHeight, W = window.innerWidth, room, at, most, least, big, small, now;
   if (!art || MDS.n < 0 || !H || !W) return;
@@ -1702,12 +1713,16 @@ function mdSlideFit() {
   small = 0.4 * H / most; big = 0.86 * H;   /* the height of a picture: the least while there is text, and the most on screen */
   var forms = mdAll('.math-block, .math-display'), wides = mdAll('article pre, article table, article iframe'), i;
   for (i = 0; i < forms.length; i++) forms[i].style.zoom = '';
-  Array.prototype.forEach.call(mdAll('article .mermaid-block > svg'), function (svg) {
+  var sides = Array.prototype.map.call(mdAll('article div.mermaid-block > svg'), function (svg) {
+    var el = DOM.parentNode(svg), was = [el, el.scrollLeft / Math.max(1, el.scrollWidth - el.clientWidth)];
     var box = (DOM.getAttribute(svg, 'viewBox') || '').trim().split(/[\\s,]+/), high = +box[3];
-    if (!(high > 0)) return;
-    /* its scale if all of its height is on the screen, and if all of its width is; if the width makes it small, scrolling is no help */
-    var whole = big / least / high, wide = Math.min(1, (W / least - 92) / box[2]);
-    svg.style.setProperty('--md-high', (wide < (whole < 0.45 ? Math.max(0.35, 1.5 * whole) : 0.45) ? 0 : whole < 0.45 ? high / 0.6 : high) + 'px');
+    if (!(high > 0)) return was;
+    /* its scale if all of its height is on the screen, and if all of its width is; if the width makes it small, scrolling down is no help */
+    var whole = big / least / high, wide = Math.min(1, (W / least - 92) / box[2]), pan = Math.min(0.75, Math.max(0.7 * whole, Math.min(0.45, whole)));
+    pan = wide < 0.45 && pan > 1.5 * wide ? pan / 0.45 : 0;
+    el.style.setProperty('--md-wide', pan * box[2] + 'px');
+    el.style.setProperty('--md-high', (pan ? pan * high : wide < (whole < 0.45 ? Math.max(0.35, 1.5 * whole) : 0.45) ? 0 : whole < 0.45 ? high / 0.6 : high) + 'px');
+    return was;
   });
   function over(el) { return el.scrollWidth > el.clientWidth + 1; }
   /* wrap: 1 = long lines of code and tables go on below, 2 = words in tables too */
@@ -1752,6 +1767,9 @@ function mdSlideFit() {
   if (choose() && narrow()) DOM.classList(MDROOT).add('md-fits');
   for (i = 0; i < forms.length; i++)   /* a formula can't go on below */
     if (over(forms[i])) forms[i].style.zoom = Math.max(0.2, 0.98 * forms[i].clientWidth / forms[i].scrollWidth);
+  sides.forEach(function (x) {
+    x[0].scrollLeft = (MDS.place === 'top' ? 0 : MDS.place === 'end' ? 1 : x[1]) * (x[0].scrollWidth - x[0].clientWidth);
+  });
   if (MDS.place === 'top') window.scrollTo(0, 0);
   else if (MDS.place === 'end') window.scrollTo(0, mdSlideRoom());
   else if (MDS.place) DOM.scrollIntoView(MDS.place);
@@ -1766,7 +1784,24 @@ function mdSlideGo(n, place) {
   MDS.want = n; MDS.asked = true;
   mdSlidePost({op: 'go', n: n, end: place === 'end'});
 }
-/* A key, or a click. Forward and back scroll a slide that is taller than the screen before they turn it. */
+/* Go on to the right in a wide diagram that is on the screen, or back to the left. False if there is none, or it is at its end. */
+function mdSlideAside(next) {
+  var all = Array.prototype.slice.call(mdAll('article div.mermaid-block')), H = window.innerHeight, i, el, left, r, d, was;
+  if (!next) all.reverse();
+  for (i = 0; i < all.length; i++) {
+    el = all[i]; r = DOM.getBoundingClientRect(el);
+    left = next ? el.scrollWidth - el.clientWidth - el.scrollLeft : el.scrollLeft;
+    if (!(left > 2) || (next ? r.top < -2 || r.top >= H : r.bottom > H + 2 || r.bottom <= 0)) continue;
+    was = [el.scrollLeft, window.scrollY];
+    d = next ? Math.min(r.bottom - H, r.top, mdSlideRoom() - window.scrollY) : Math.min(-r.top, H - r.bottom, window.scrollY);
+    if (d > 2) window.scrollBy(0, next ? d : -d);   /* first all of its height */
+    else el.scrollLeft += (next ? 0.85 : -0.85) * el.clientWidth;
+    /* styles of the document can keep it where it is: then the slide has to go on */
+    if (Math.abs(el.scrollLeft - was[0]) > 1 || Math.abs(window.scrollY - was[1]) > 1) { MDS.place = null; return true; }
+  }
+  return false;
+}
+/* A key, or a click. Forward and back scroll a slide that is larger than the screen before they turn it. */
 function mdSlideDo(what, key) {
   var el = DOM.activeElement(document), room = mdSlideRoom(), y = window.scrollY, step = 0.85 * window.innerHeight;
   if (MDS.n < 0) return;
@@ -1775,6 +1810,7 @@ function mdSlideDo(what, key) {
   if (what === 'first') mdSlideGo(0, 'top');
   else if (what === 'last') mdSlideGo(MDS.count - 1, 'top');
   else if (MDS.want !== MDS.n) mdSlideGo(MDS.want + (what === 'next' ? 1 : -1), 'top');   /* it is still on its way */
+  else if (mdSlideAside(what === 'next')) return;
   else if (what === 'next') {
     if (y < room - 2) { MDS.place = null; window.scrollTo(0, Math.min(room, y + step)); }
     else if (MDS.whole && MDS.n < MDS.count - 1) mdSlideGo(MDS.n + 1, 'top');
@@ -2302,7 +2338,7 @@ def gfm_extension():
 
         def written(self, target):
             """Without the placeholders that code spans and math have become by now."""
-            return math_source(self.unescape(target), self.md.math_sources)
+            return math_source(self.unescape(target), self.md.math_sources).replace(ANCHOR_PIPE, "|")
 
     class WikiLink(LinkTarget):
         def handleMatch(self, m, data):
@@ -5543,7 +5579,8 @@ def _html_end(lines, i, tag, depths):
     return j
 
 
-LAZY = "\x00"   # marks a list item's lazy continuation line, which never starts a block
+LAZY = "\x00"   # marks a list item's lazy continuation line, which never starts a block, and the text of a task
+LONE_TAG_RE = re.compile(r"<(/?)([a-z][\w-]*)(?:\s[^<>]*)?>|(?:<!--(?:(?!-->).)*-->\s*)+", re.I | re.S)
 
 
 def _scan(lines, base, top, item=False, depth=0):
@@ -5601,6 +5638,7 @@ def _scan(lines, base, top, item=False, depth=0):
             i += 1
             continue
         if FOOTNOTE_RE.match(ln):     # nor do footnotes (they go to the end): the paragraph, then indented blocks
+            first = i < tight         # of a list item: what comes later belongs to the item
             i += 1
             while True:
                 while i < n and lines[i].strip():
@@ -5608,7 +5646,7 @@ def _scan(lines, base, top, item=False, depth=0):
                 j = i
                 while j < n and not lines[j].strip():
                     j += 1
-                if j < n and INDENT_RE.match(lines[j]):
+                if j < n and INDENT_RE.match(lines[j]) and not first:
                     i = j
                     continue
                 break
@@ -5652,7 +5690,8 @@ def _scan(lines, base, top, item=False, depth=0):
                 last = add(i, "code")
             i = j
             continue
-        if not going and nxt and SETEXT_RE.match(nxt) and (HR_RE.match(ln) or not splits(i)):
+        joined = i + 1 < tight   # the next line keeps its indent, so it can't make this one a heading
+        if not going and not joined and nxt and SETEXT_RE.match(nxt) and (HR_RE.match(ln) or not splits(i)):
             add(i, "h", block_key(ln))
             last = None
             i += 2
@@ -5701,11 +5740,16 @@ def _scan(lines, base, top, item=False, depth=0):
                 j += 1
             i = j
             continue
-        add(i, "p", block_key(ln))   # a paragraph runs to the next blank or interrupting line
+        start = i
         last = None
         i += 1
-        while i < n and lines[i].strip() and not cuts(i):
+        while i < n and lines[i].strip() and not cuts(i):   # a paragraph runs to the next blank or interrupting line
             i += 1
+        tag = not top and "<" in ln and LONE_TAG_RE.fullmatch("\n".join(lines[start:i]).strip())
+        if not tag or tag[2] and tag[2].lower() not in BLOCK_TAGS:
+            add(start, "p", block_key(ln))
+        elif tag[2] and not tag[1]:   # <div> gets no <p>; </div> and comments give no element at all
+            add(start, "html")
         text = i
     for node, cont in conts:
         if node[1] == "quote":
@@ -5717,7 +5761,7 @@ def _scan(lines, base, top, item=False, depth=0):
             else:
                 node[2] = _scan(quoted, start, False, depth=depth + 1) or 0
         else:
-            node[2] = [[base + s, "li", _scan([TASK_PREFIX_RE.sub("", c[0])] + c[1:], base + s, False, True, depth + 1) or 0, ""]
+            node[2] = [[base + s, "li", _scan([TASK_PREFIX_RE.sub(LAZY, c[0])] + c[1:], base + s, False, True, depth + 1) or 0, ""]
                        for s, c in cont]   # a task item's "[ ]" becomes a checkbox, not words
     return out
 
@@ -8582,12 +8626,36 @@ def note_spans(text, front=True):
     return spans
 
 
+def note_text(raw):
+    """What a footnote says, on the same lines as in its source."""
+    first, *rest = NOTE_DEF.sub("", raw).split("\n")
+    return "\n".join([first.lstrip(), *map(_deindent, rest)])
+
+
 @functools.lru_cache(maxsize=1024)
 def note_headings(raw):
-    """The lines of the headings in a footnote, counted from its first line."""
-    first, *rest = NOTE_DEF.sub("", raw).split("\n")
-    text = "\n".join([first.lstrip(), *map(_deindent, rest)])
+    """The lines of the headings in a footnote, counted from its first line. Not those in footnotes defined in it."""
+    text = note_text(raw)
     return list(heading_lines(scan_tree(text, False)[0], text, False))
+
+
+def note_sources(chunks, starts):
+    """{label: (line, source, how many footnotes it is in)} in the order in which they are shown. The last definition of
+    a label counts, but one inside another footnote only until its label had its turn: see footnote_extension."""
+    found = {}
+    for k, (chunk, start) in enumerate(zip(chunks, starts)):
+        for at, _, label, raw in note_spans(chunk, not k):
+            found[label] = start + at, raw, 0
+    order = list(found)
+    for done, label in enumerate(order, 1):   # it grows
+        start, raw, depth = found[label]
+        if raw.count("]:") > 1:   # its own is one
+            for at, _, inner, text in note_spans(note_text(raw), False):
+                if inner not in found:
+                    order.append(inner)
+                if inner not in order[:done]:
+                    found[inner] = start + at, text, depth + 1
+    return {label: found[label] for label in order}
 
 
 def place_notes(rows, chunks, starts):
@@ -8595,12 +8663,8 @@ def place_notes(rows, chunks, starts):
     wanted = {row[3] for row in rows if isinstance(row[3], str)}
     if not wanted:
         return rows
-    found = {}
-    for k, (chunk, start) in enumerate(zip(chunks, starts)):
-        for at, _, label, raw in note_spans(chunk, not k):
-            if label in wanted:   # the last definition of a label counts
-                found[label] = start + at, raw
-    lines = {label: iter([at + line for line in note_headings(raw)]) for label, (at, raw) in found.items()}
+    found = {label: note for label, note in note_sources(chunks, starts).items() if label in wanted}
+    lines = {label: iter([at + line for line in note_headings(raw)]) for label, (at, raw, _) in found.items()}
     return [(*row[:3], next(lines[row[3]], found[row[3]][0]) if row[3] in lines else 0) if row[3] in wanted else row for row in rows]
 
 
@@ -9832,7 +9896,9 @@ class SlideDeck:
         self.notes = dict(notes)
         self.spans = [span[:3] for span in note_spans(text)]   # where they are defined
         rows, self.id_lines, self.ids = sorted(rows, key=lambda row: row[3]), [], []
-        self.places, self.note_ids = {}, {}   # {id: its line}, {footnote: [ids]}
+        self.places, self.note_ids = {}, {}   # {id: its line}, {footnote: [(see note_sources, id)]}
+        inner = {start + k: depth for start, raw, depth in sorted(note_sources([text], [0]).values(), key=lambda note: note[2])
+                 if depth for k in range(raw.count("\n") + 1)}   # {line: how many footnotes it is in}
         for _, _, slug, line in rows:
             self.places.setdefault(slug, line)
             note = self.note_at(line)
@@ -9840,7 +9906,7 @@ class SlideDeck:
                 self.id_lines.append(line)
                 self.ids.append(slug)
             else:
-                self.note_ids.setdefault(note, []).append(slug)
+                self.note_ids.setdefault(note, []).append((inner.get(line, 0), slug))
         self.refs = ref_map(doc_refs(text))
         self.styles = []
         for k, node in enumerate(tree):
@@ -9911,7 +9977,8 @@ class SlideDeck:
         source = "\n\n".join([source, *(self.notes[label] for label in notes)])
         refs = "\n".join(self.used_refs(source))
         a, b = (bisect.bisect_left(self.id_lines, line) for line in (slide.start, slide.end))
-        ids = self.ids[a:b] + [slug for label in notes for slug in self.note_ids.get(label, ())]
+        inner = sorted((x for label in notes for x in self.note_ids.get(label, ())), key=lambda x: x[0])   # shown after the others
+        ids = self.ids[a:b] + [slug for _, slug in inner]
         if len(source) <= 1.5 * self.chunk:
             pieces = [render_body(source + "\n\n" + refs, False)]
         else:
@@ -16901,6 +16968,10 @@ def run_qt(argv, single=False):
             s = QLocalSocket()
             s.connectToServer(name)
             if s.waitForConnected(1000):
+                if foreign_server(int(s.socketDescriptor())):   # then it gets nothing, and this launch has its own window
+                    s.abort()
+                    log_error("Single window: the pipe isn't this user's")
+                    return None, None
                 s.write(message)
                 end, reply = time.monotonic() + LAUNCH_WAIT, b""
                 while s.bytesToWrite() and s.waitForBytesWritten(max(1, int((end - time.monotonic()) * 1000))):
@@ -17062,6 +17133,62 @@ def instance_path(ui):
         folder = cache_home()
         os.makedirs(folder, exist_ok=True)
     return os.path.join(folder, instance_name(ui) + ".sock")
+
+
+def pipe_users(handle):
+    """Windows: (who owns the named pipe that this handle is connected to, who runs this process), as SIDs in text."""
+    import ctypes
+    from ctypes import byref, c_ulong, c_void_p
+    kernel, advapi = (ctypes.WinDLL(name, use_last_error=True) for name in ("kernel32", "advapi32"))
+    kernel.GetCurrentProcess.restype = c_void_p
+    of_kernel_object, owner_information, token_query, token_user, pipe = 6, 1, 8, 1, 3
+
+    def done(ok):
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def text(sid):
+        out = c_void_p()
+        done(advapi.ConvertSidToStringSidW(sid, byref(out)))
+        try:
+            return ctypes.wstring_at(out)
+        finally:
+            kernel.LocalFree(out)
+
+    if kernel.GetFileType(c_void_p(handle)) != pipe:
+        raise OSError("not a pipe")
+    owner, descriptor, token, size = c_void_p(), c_void_p(), c_void_p(), c_ulong()
+    failed = advapi.GetSecurityInfo(c_void_p(handle), of_kernel_object, owner_information, byref(owner), None, None, None, byref(descriptor))
+    if failed:
+        raise ctypes.WinError(failed)
+    try:
+        theirs = text(owner)
+    finally:
+        kernel.LocalFree(descriptor)
+    done(advapi.OpenProcessToken(c_void_p(kernel.GetCurrentProcess()), token_query, byref(token)))
+    try:
+        advapi.GetTokenInformation(token, token_user, None, 0, byref(size))   # only says how long the answer is
+        answer = ctypes.create_string_buffer(max(size.value, ctypes.sizeof(c_void_p)))
+        done(advapi.GetTokenInformation(token, token_user, answer, size, byref(size)))
+        return theirs, text(c_void_p.from_buffer(answer))   # it starts with a pointer to the SID
+    finally:
+        kernel.CloseHandle(token)
+
+
+def foreign_server(handle, windows=sys.platform == "win32", users=pipe_users):
+    """Whether the window that answers a launch may be somebody else's. On Windows every user can make a pipe with the name
+    of ours first, and would get what is piped in and the names of files. Only its owner can't be faked: Qt makes the
+    pipe's owner the user. True if that can't be found out. Elsewhere the socket is in a folder of the user."""
+    if not windows:
+        return False
+    if handle in (0, -1):   # -1 is no pipe, but to Windows it also means this process, which is ours
+        return True
+    try:
+        owner, me = users(handle)
+    except Exception as e:
+        log_error("Owner of the pipe: " + type(e).__name__)
+        return True
+    return not owner or owner != me
 
 
 def launch_message(files, forward=True):

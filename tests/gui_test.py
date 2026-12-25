@@ -1098,6 +1098,8 @@ def checkbox_test(w):
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
                     lambda d: d.step_history(True))
     covered_box_checks(w, M, D, check, until, js, click)
+    from small_checks import pseudo_box_checks
+    pseudo_box_checks(w, M, D, check, until, js, click)
     large_tick_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
                       lambda d: d.step_history(True))
 
@@ -1166,6 +1168,8 @@ def slideshow_test(w):
             key=key, click=lambda show, x, y: click_at(show.ui.view, x, y), full=full, parents=parents,
             edit=lambda d, text: (d.buffer.place_cursor(d.buffer.get_start_iter()), d.buffer.insert_at_cursor(text)),
             crash=lambda show: show.ui.view.terminate_web_process()))
+        from small_checks import wide_diagram_checks
+        wide_diagram_checks(w, M, D, check, until, js, key)
 
 
 # (part, section). Without MDVIEW_GTK_PART everything runs in one window, one after the other. run_all.py runs the
