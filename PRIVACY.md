@@ -1,12 +1,14 @@
 # mdview for Android privacy policy
 
-Effective December 17, 2026
+Effective December 25, 2026
 
 mdview has no accounts, advertising, analytics or developer-operated document storage. The developer does not receive your documents or track what you read.
 
 ## Files and local storage
 
 mdview reads files and folders you select or send to it. It saves edits where you choose. Android may remember access so you can reopen selected items. The app stores settings, recent names and file references, reading positions, session details and recovery drafts on your device. Drafts can include the full text of unsaved edits. Copies prepared for sharing may remain in the app cache.
+
+Comments you write on a passage are stored on your device in plain text, with the passage and a few lines around it, also for files opened from GitHub. They stay until you delete them (**☰ → Comments**) and leave the app only when you copy or share them. To mark what changed since you last read a file, mdview keeps a short fingerprint of each line, not the text. Turn off **Mark what changed** in the menu to delete the fingerprints.
 
 These records can remain until replaced or cleared. To erase local app data, clear mdview's storage in Android settings or uninstall it. Save your drafts first. Remove saved documents and exported copies separately using your file manager or provider. Android backup or device transfer may include app data depending on device settings. Manage backups separately.
 
