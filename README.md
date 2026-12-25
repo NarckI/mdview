@@ -45,7 +45,7 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   Word numbers footnotes automatically. Code blocks use the light preview colours when Pygments is available.
   Inline and display math become editable Word equations for common LaTeX such as scripts, fractions,
   roots, Greek letters, functions, limits, sums, integrals, accents, math alphabets, cases and matrices.
-  Unsupported formulas and Mermaid diagrams stay as source code.
+  Unsupported formulas and Mermaid diagrams stay as source code. Raw HTML tables keep their caption and merged cells.
 - Choose **Export HTML…** from the desktop ☰ menu to save the current document with its theme and no app JavaScript.
   Math and Mermaid stay as source text. Relative image paths stay unchanged, so save beside the Markdown file to keep them working.
 - **See what changed.** When another program (an AI agent, a sync tool) rewrites an open file, mdview reloads it and
@@ -69,7 +69,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   drawer entry. Each file keeps its 100 most recent bookmarks locally. Line numbers stay fixed after edits.
 - Lists as on GitHub: nested with 2, 3 or 4 spaces, right after a line of text, and numbered with `1.` or `1)`
 - Code blocks as on GitHub: also indented inside lists, quotes and footnotes, and with extra words after the language
-  (` ```js title="a.js" `). Diagrams and formulas work in lists too
+  (` ```js title="a.js" `). Diagrams and formulas work in lists too,
+  and in quotes on the desktop
 - Math with KaTeX (bundled, works offline), following GitHub's rules: `$x^2$` and `` $`x^2`$ `` inline, `$$...$$`
   and ` ```math ` blocks for display. Dollar amounts such as "$5 and $10" stay text; write `\$` for a plain dollar
 - Mermaid diagrams in ` ```mermaid ` blocks (bundled, works offline; flowcharts, sequence, class, state, pie,
@@ -407,6 +408,10 @@ on macOS `~/Library/Caches/mdview`), up to 200 MB, oldest removed first. `seen`,
 - Preview regex search uses the browser's engine: Python syntax is translated, but atomic groups `(?>...)`,
   possessive quantifiers and scoped flags `(?i:...)` show "Not supported in the preview" (they work in the
   editor). Replace works on the editor text, so `Ctrl+H` switches Edit on
+- A regular expression that needs more than 3 seconds, such as `(a+)+$`, is stopped and the find bar says "Takes too long".
+  In the preview, the page is then loaded again. Some of these are given up by the browser's engine itself, and
+  the find bar then says that there are no results
+- Lists and quotes nested more than 100 levels deep are shown at level 100
 - Inline `$...$` math must start and end on the same line (`$$...$$` may span lines); a formula with a `|` inside
   a table cell splits the cell, as on GitHub
 - Mermaid diagrams are drawn in strict mode: `click` callbacks and links inside diagrams don't work. Text inside a
@@ -439,7 +444,7 @@ mdview --convert report.docx --force        # overwrite an existing .md
 
 What comes across: headings, paragraphs, bold / italic / strikethrough (as `<del>`), inline and block code
 (monospace fonts or code styles), links, bulleted and numbered lists (nested), tables, block quotes, images,
-footnotes (as superscript numbers with a list at the end) and line breaks.
+footnotes (as superscript numbers with a list at the end) and line breaks. Pictures keep their links.
 
 What does not: colours, fonts and layout, underline, text boxes, comments, tracked-change history, and
 formulas. Old binary `.doc` and `.rtf` files are not supported; save them as `.docx` or `.odt` first.
