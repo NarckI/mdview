@@ -884,6 +884,8 @@ colour_checks(M, w, D, check, lambda d: d.editor.appendPlainText("more"), until,
               lambda d, line, column: [n for a, b, n in d.hl_lines.get(line, []) if a <= column < b])
 from single_window_checks import single_window_checks
 single_window_checks(w, M, SRC, "qt", D, check, until)
+from small_checks import foreign_window_checks
+foreign_window_checks(w, M, SRC, D, check, until)
 from stdin_checks import stdin_checks
 
 

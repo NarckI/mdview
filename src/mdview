@@ -16967,6 +16967,10 @@ def run_qt(argv, single=False):
             s = QLocalSocket()
             s.connectToServer(name)
             if s.waitForConnected(1000):
+                if foreign_server(int(s.socketDescriptor())):   # then it gets nothing, and this launch has its own window
+                    s.abort()
+                    log_error("Single window: the pipe isn't this user's")
+                    return None, None
                 s.write(message)
                 end, reply = time.monotonic() + LAUNCH_WAIT, b""
                 while s.bytesToWrite() and s.waitForBytesWritten(max(1, int((end - time.monotonic()) * 1000))):
@@ -17128,6 +17132,62 @@ def instance_path(ui):
         folder = cache_home()
         os.makedirs(folder, exist_ok=True)
     return os.path.join(folder, instance_name(ui) + ".sock")
+
+
+def pipe_users(handle):
+    """Windows: (who owns the named pipe that this handle is connected to, who runs this process), as SIDs in text."""
+    import ctypes
+    from ctypes import byref, c_ulong, c_void_p
+    kernel, advapi = (ctypes.WinDLL(name, use_last_error=True) for name in ("kernel32", "advapi32"))
+    kernel.GetCurrentProcess.restype = c_void_p
+    of_kernel_object, owner_information, token_query, token_user, pipe = 6, 1, 8, 1, 3
+
+    def done(ok):
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def text(sid):
+        out = c_void_p()
+        done(advapi.ConvertSidToStringSidW(sid, byref(out)))
+        try:
+            return ctypes.wstring_at(out)
+        finally:
+            kernel.LocalFree(out)
+
+    if kernel.GetFileType(c_void_p(handle)) != pipe:
+        raise OSError("not a pipe")
+    owner, descriptor, token, size = c_void_p(), c_void_p(), c_void_p(), c_ulong()
+    failed = advapi.GetSecurityInfo(c_void_p(handle), of_kernel_object, owner_information, byref(owner), None, None, None, byref(descriptor))
+    if failed:
+        raise ctypes.WinError(failed)
+    try:
+        theirs = text(owner)
+    finally:
+        kernel.LocalFree(descriptor)
+    done(advapi.OpenProcessToken(c_void_p(kernel.GetCurrentProcess()), token_query, byref(token)))
+    try:
+        advapi.GetTokenInformation(token, token_user, None, 0, byref(size))   # only says how long the answer is
+        answer = ctypes.create_string_buffer(max(size.value, ctypes.sizeof(c_void_p)))
+        done(advapi.GetTokenInformation(token, token_user, answer, size, byref(size)))
+        return theirs, text(c_void_p.from_buffer(answer))   # it starts with a pointer to the SID
+    finally:
+        kernel.CloseHandle(token)
+
+
+def foreign_server(handle, windows=sys.platform == "win32", users=pipe_users):
+    """Whether the window that answers a launch may be somebody else's. On Windows every user can make a pipe with the name
+    of ours first, and would get what is piped in and the names of files. Only its owner can't be faked: Qt makes the
+    pipe's owner the user. True if that can't be found out. Elsewhere the socket is in a folder of the user."""
+    if not windows:
+        return False
+    if handle in (0, -1):   # -1 is no pipe, but to Windows it also means this process, which is ours
+        return True
+    try:
+        owner, me = users(handle)
+    except Exception as e:
+        log_error("Owner of the pipe: " + type(e).__name__)
+        return True
+    return not owner or owner != me
 
 
 def launch_message(files, forward=True):

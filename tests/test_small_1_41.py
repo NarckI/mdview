@@ -4,6 +4,7 @@ import importlib.util
 import os
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 SRC = os.environ.get("MDVIEW_SRC") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "mdview")
 loader = importlib.machinery.SourceFileLoader("mdview_small", SRC)
@@ -109,6 +110,31 @@ class SyncTree(unittest.TestCase):
         began = time.process_time()
         M.scan_tree("> " + "<!-- a -->" * 20000 + "x")
         self.assertLess(time.process_time() - began, 5)
+
+
+class PipeOwner(unittest.TestCase):
+    """The pipe of the open window on Windows. Only the decision: the calls of Windows itself are tried by tests/ci/pipe_owner.py."""
+    def foreign(self, handle=5, users=lambda handle: ("S-1-5-21-1", "S-1-5-21-1"), windows=True):
+        with patch.object(M, "log_error"):
+            return M.foreign_server(handle, windows, users)
+
+    def test_only_the_users_own_pipe_will_do(self):
+        self.assertIs(self.foreign(), False)
+        for users in (("S-1-5-21-2", "S-1-5-21-1"), ("S-1-5-32-544", "S-1-5-21-1"), ("", ""), (None, None)):
+            self.assertIs(self.foreign(users=lambda handle: users), True, users)
+
+    def test_unknown_is_foreign(self):
+        for problem in (OSError("denied"), AttributeError("WinDLL"), ValueError()):
+            self.assertIs(self.foreign(users=Mock(side_effect=problem)), True)
+        never = Mock(side_effect=AssertionError)
+        for handle in (0, -1):
+            self.assertIs(self.foreign(handle, never), True)
+        never.assert_not_called()
+        if os.name != "nt":
+            self.assertIs(self.foreign(7, M.pipe_users), True)   # no such functions here
+
+    def test_other_systems(self):
+        self.assertIs(self.foreign(users=Mock(side_effect=AssertionError), windows=False), False)
 
 
 if __name__ == "__main__":

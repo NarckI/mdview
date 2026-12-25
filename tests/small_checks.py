@@ -89,3 +89,35 @@ def pseudo_box_checks(w, M, folder, check, until, js, click):
     check(until(lambda: d.text() == text.replace("[ ] open", "[x] open"), 5), "small: the box beside it can be ticked")
     with patch.object(w, "confirm_discard", lambda d: True):
         w.close_doc(d)
+
+
+def foreign_window_checks(w, M, src, folder, check, until):
+    """Qt: a launch that finds somebody else's window (see foreign_server) sends it nothing and opens its own."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = ("import importlib.machinery, importlib.util, sys\n"
+            "loader = importlib.machinery.SourceFileLoader('mdview_app', sys.argv[1])\n"
+            "M = importlib.util.module_from_spec(importlib.util.spec_from_loader('mdview_app', loader))\n"
+            "loader.exec_module(M)\n"
+            "M.foreign_server = lambda handle: handle < 1 or sys.argv[2] == 'theirs'\n"
+            "sys.exit(M.main(['mdview', sys.argv[3]]))")
+    env = dict(os.environ, MDVIEW_UI="qt", XDG_RUNTIME_DIR=os.path.dirname(M.instance_path("qt")))
+    env.pop("MDVIEW_QT_NO_EXEC", None)
+    before, names = w.doc, []
+    for whose in ("theirs", "ours"):
+        name = "small-%s.md" % whose
+        Path(folder, name).write_text("# " + name)
+        with patch.object(w, "open_launch", wraps=w.open_launch) as got:
+            p = subprocess.Popen([sys.executable, "-c", code, src, whose, os.path.join(folder, name)], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            until(lambda: p.poll() is not None or got.called, 6)
+            until(lambda: p.poll() is not None, 3)
+            names.append((p.poll(), got.called))
+            p.kill()
+            p.wait()
+    check(names[0] == (None, False), "small: another user's window gets nothing, the launch has its own: %s" % names)
+    check(names[1] == (0, True), "small: the user's own window gets the file: %s" % names)
+    for d in [d for d in w.docs if os.path.basename(d.path or "").startswith("small-ours")]:
+        w.close_doc(d)
+    w.select(before)
