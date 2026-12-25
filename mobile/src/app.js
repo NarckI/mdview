@@ -38,7 +38,7 @@ const el = {
 const DOC_ID = "doc:", APP_IDS = new Set(["katex-css", ...Array.from(document.querySelectorAll("[id]"), e => e.id)]);
 const form = document.createElement("form");
 // The source lines of a block (data-lines="key:first-end", see render.js) become element.mdLines = [first, end] while
-// DOMPurify passes by: checking and removing one more attribute on every block took a large file a quarter longer.
+// DOMPurify passes by: checking one more attribute on every block and removing it later is slow in a large file.
 // Only with the key of this render: raw HTML in a document can have the attribute as well.
 let linesKey = "";
 DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
@@ -507,6 +507,7 @@ function render(force) {
   linesKey = "k" + Math.random().toString(36).slice(2);
   const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront, linesKey), {
     RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
+    TRUSTED_TYPES_POLICY: null,   // it would only wrap each value for a rule this page doesn't have (its Content-Security-Policy), slowly
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
     ...(doc.folder?.github ? {
       USE_PROFILES: { html: true },

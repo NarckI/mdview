@@ -108,7 +108,7 @@ export function readArticle(article, first, total) {
     block.waiting.length = 0;
   }
   (function visit(parent, block) {
-    for (const n of parent.childNodes) {
+    for (let n = parent.firstChild; n; n = n.nextSibling) {
       if (n.nodeType === 3) { if (n.data) put(n, false, block); continue; }
       if (n.nodeType !== 1 || SKIP.test(n.tagName) || n.classList.contains("footnote-backref")) continue;
       const lines = n.mdLines, inner = lines ? open(n, ...lines) : block, atom = n.tagName === "BR" || n.matches(ATOM);
@@ -123,6 +123,12 @@ export function readArticle(article, first, total) {
   }
   return pieces;
 }
+// The first number below n that passes a test which all after it pass too; n if there is none.
+function firstOf(n, test) {
+  let lo = 0, hi = n;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (test(m)) hi = m; else lo = m + 1; }
+  return lo;
+}
 // A function that gives the pieces on some lines, and those of unknown lines among them. Neighbours on the same lines are
 // looked at together: a large file has 100,000 pieces and 200 comments.
 function byLines(pieces) {
@@ -131,8 +137,13 @@ function byLines(pieces) {
     const last = runs[runs.length - 1];
     if (last && last.a === p.a && last.b === p.b) last.to = i + 1; else runs.push({ a: p.a, b: p.b, from: i, to: i + 1 });
   });
+  // Most runs end before the line or begin after it. until[i]: the last line of the runs up to i, from[i]: the first of
+  // those from i on, both in order (NaN: unknown, never compares), so the search can begin close to the passage.
+  const until = new Float64Array(runs.length), from = new Float64Array(runs.length);
+  for (let i = 0, last = -Infinity; i < runs.length; i++) until[i] = last = runs[i].b > last ? runs[i].b : last;
+  for (let i = runs.length - 1, first = Infinity; i >= 0; i--) from[i] = first = runs[i].a < first ? runs[i].a : first;
   return (line, end) => {
-    let i = 0, j = runs.length;
+    let i = firstOf(runs.length, (n) => until[n] > line), j = firstOf(runs.length, (n) => from[n] >= end);
     const out = [], on = (r) => r.a < end && r.b > line;
     while (i < j && !on(runs[i])) i++;
     while (j > i && !on(runs[j - 1])) j--;
@@ -142,11 +153,7 @@ function byLines(pieces) {
 }
 // The pieces a range touches. By halves: the browser counts all blocks before one to compare it.
 function within(range, pieces) {
-  const first = (test) => {
-    let lo = 0, hi = pieces.length;
-    while (lo < hi) { const m = (lo + hi) >> 1; if (test(pieces[m].n)) hi = m; else lo = m + 1; }
-    return lo;
-  };
+  const first = (test) => firstOf(pieces.length, (i) => test(pieces[i].n));
   return pieces.slice(first((n) => range.comparePoint(n, n.nodeType === 3 ? n.length : n.childNodes.length) >= 0), first((n) => range.comparePoint(n, 0) > 0));
 }
 

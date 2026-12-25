@@ -219,7 +219,7 @@ export class ReadingChanges {
     if (!this.uri || !this.store.on()) return;
     const keys = this.store.get(this.uri);
     this.changes = trackChanges(keys && { keys, fresh: new Set(), cut: new Set() }, text);
-    this.disk = trackChanges(null, text);
+    this.disk = { ...this.changes, fresh: new Set(), cut: new Set() };   // the same lines: no need to hash them twice
     if (!this.changes.fresh.size && !this.changes.cut.size) this.read();
   }
   // Another app changed the file.

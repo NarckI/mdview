@@ -27,6 +27,7 @@ export function commentsUi(app) {
   let drafts = [];     // notes that aren't finished: { id, note } for a comment, a whole comment with id 0 for a new one
   let card = null;     // the open sheet: { c, was: the stored note, listed: opened from the list }
   let marks = [], marked = [];
+  let drawnIn = "";    // the mode of the page the marks were drawn in; "": there are none now
   let adrift = false;  // passages moved since the comments were stored
   const memory = new Map();   // drafts by address, if they could not be stored
   const held = new Map();     // the same for comments after Save As: [comments, entries that can't be used]
@@ -149,7 +150,7 @@ export function commentsUi(app) {
   // ---------- marks ----------
   function unmark() {
     for (const x of marked) { x.classList.remove("mdnote"); if (!x.className) x.removeAttribute("class"); }
-    marks = []; marked = [];
+    marks = []; marked = []; drawnIn = "";
     if (canPaint) { CSS.highlights.delete("mdnote"); CSS.highlights.delete("mddraft"); }
   }
   function paint() {
@@ -157,6 +158,7 @@ export function commentsUi(app) {
     count();
     // Not on paper and not in shared HTML; and if the text is ahead of the preview, that is drawn again in a moment.
     if (!key || root.classList.contains("printing") || !el.preview.getClientRects().length || app.rendered() !== text()) return;
+    drawn.takeRecords(); drawnIn = document.body.dataset.mode;   // nothing up to now needs them drawn again: slow in a large file
     follow();
     const fresh = [...drafts.filter((d) => !d.id), ...(card && !card.c.id ? [card.c] : [])], all = [...list, ...fresh].filter((c) => !c.stale);
     if (!all.length) return;
@@ -396,8 +398,9 @@ export function commentsUi(app) {
   });
 
   // Drawn again, search marks, a diagram that is ready: all of these replace nodes the marks are in.
-  new MutationObserver(paint).observe(el.article, { childList: true, subtree: true });
-  new MutationObserver(() => { paint(); offer(); }).observe(document.body, { attributes: true, attributeFilter: ["data-mode"] });
+  const drawn = new MutationObserver(paint);
+  drawn.observe(el.article, { childList: true, subtree: true });
+  new MutationObserver(() => { if (document.body.dataset.mode !== drawnIn) paint(); offer(); }).observe(document.body, { attributes: true, attributeFilter: ["data-mode"] });
   let paper = false;
   new MutationObserver(() => {
     if (root.classList.contains("printing") !== paper) { paper = !paper; paint(); }
