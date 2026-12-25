@@ -65,21 +65,24 @@ public class MdFilePlugin extends Plugin {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Object lock = new Object();
     private JSObject pending;      // file from an intent that arrived before the page asked for it
+    private Intent pendingIntent;  // that intent
+    private Intent seen;           // the last intent taken: the first one comes twice
     private boolean pageReady;     // the page called launchFile(): later intents go out as events
 
     // ---------- intents: "Open with" (VIEW, EDIT) and "Share" (SEND) ----------
     @Override
     protected void handleOnNewIntent(Intent intent) {
-        if (intent == null || intent.getBooleanExtra(CONSUMED, false)) return;
+        if (intent == null || intent == seen || intent.getBooleanExtra(CONSUMED, false)) return;
         String action = intent.getAction();
         if (!opensFile(action) && !Intent.ACTION_SEND.equals(action)) return;
-        intent.putExtra(CONSUMED, true);   // not again when the activity is recreated
+        seen = intent;
         io.execute(() -> {
             JSObject file = fileFromIntent(intent);
             if (file == null) return;
             synchronized (lock) {
-                if (!pageReady) { pending = file; return; }
+                if (!pageReady) { pending = file; pendingIntent = intent; return; }
             }
+            intent.putExtra(CONSUMED, true);
             notifyListeners("fileOpened", file, true);
         });
     }
@@ -136,7 +139,11 @@ public class MdFilePlugin extends Plugin {
             synchronized (lock) {
                 pageReady = true;
                 file = pending;
+                // Not again when the activity is recreated. Only now: Android can recreate it before the page has asked
+                // (seen just after an installation), and then the new one has to take the file.
+                if (pendingIntent != null) pendingIntent.putExtra(CONSUMED, true);
                 pending = null;
+                pendingIntent = null;
             }
             call.resolve(file != null ? file : new JSObject());
         });
