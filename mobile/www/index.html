@@ -56,6 +56,7 @@
   </section>
   <textarea id="editor" spellcheck="false" autocapitalize="sentences" aria-label="Markdown source"></textarea>
   <div id="preview"><article class="markdown"></article></div>
+  <button id="b-comment" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11h-9l-5 4v-4H4z"/></svg>Comment</button>
   <div id="changes" role="group" aria-label="Changes since you last read this file" hidden>
     <button id="c-next"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg><span id="c-count"></span></button>
     <button id="c-clear" aria-label="Clear the change marks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
@@ -89,6 +90,7 @@
   <button id="d-share" class="ditem doc-only">Share…</button>
   <button id="d-print" class="ditem doc-only">Print or save as PDF…</button>
   <button id="d-replace" class="ditem doc-only">Find and replace</button>
+  <button id="d-comments" class="ditem doc-only">Comments</button>
   <button id="d-close" class="ditem doc-only">Close file</button>
   <section class="doc-only recentbox"><h3>Bookmarks</h3>
     <button class="ditem" id="bookmark">Bookmark this spot</button>
@@ -112,6 +114,21 @@
   <button id="d-about" class="ditem">About</button>
 </nav>
 
+<div id="notes" hidden><div class="nbox" role="dialog" aria-modal="true" aria-labelledby="n-title" tabindex="-1">
+  <header><h2 id="n-title"></h2><button id="n-close" class="ib" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+  <div id="n-card" hidden>
+    <div id="n-where" class="n-where"></div>
+    <div id="n-quote"></div>
+    <textarea id="n-text" maxlength="10000" placeholder="Write a comment" aria-label="Comment" autocapitalize="sentences"></textarea>
+    <p id="n-error" role="alert" hidden></p>
+    <div class="dbuttons"><button id="n-delete">Delete</button><button id="n-cancel">Cancel</button><button id="n-save" class="primary">Save</button></div>
+  </div>
+  <div id="n-list" hidden>
+    <p id="n-none" class="muted">No comments yet. Select text in the preview, then tap Comment.</p>
+    <ul></ul>
+    <div class="dbuttons"><button id="n-clear">Delete all</button><button id="n-share">Share…</button><button id="n-copy" class="primary">Copy as prompt</button></div>
+  </div>
+</div></div>
 <div id="dialog" hidden><div class="dbox" role="dialog" aria-modal="true"><h2></h2><div class="dbody"></div><div class="dbuttons"></div></div></div>
 <div id="toast" role="status"></div>
 <script src="app.js"></script>
