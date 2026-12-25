@@ -2,6 +2,7 @@
 // a language is named (no guessing), tables, Obsidian [[Note]] and [[#Heading|label]] links. Pure: runs in Node tests.
 import MarkdownIt from "markdown-it";
 import hljs from "highlight.js/lib/common";
+import { boxIn } from "./ticks.js";
 
 export function ghSlug(text) {
   return String(text)
@@ -111,7 +112,7 @@ function footnoteList(env) {
   const order = env.fnOrder || [];
   if (!order.length) return "";
   const items = order.map((label) => {
-    const inner = md.render(env.footnotes[label], { footnotes: Object.create(null) }).replace(/ data-line="\d+"/g, "");
+    const inner = md.render(env.footnotes[label], { footnotes: Object.create(null), tasks: env.lines && [env.lines, env.fnLines[label][0]] }).replace(/ data-line="\d+"/g, "");
     const back = ` <a class="footnote-backref" href="#fnref:${encodeURIComponent(label)}">&#8617;</a>`;
     const html = /<\/p>\s*$/.test(inner) ? inner.replace(/<\/p>\s*$/, back + "</p>\n") : inner + back;
     const lines = env.lines ? ` data-lines="${env.lines}:${env.fnLines[label].join("-")}"` : "";
@@ -120,7 +121,7 @@ function footnoteList(env) {
   return `<div class="footnote">\n<hr>\n<ol>\n${items.join("")}</ol>\n</div>\n`;
 }
 function renderMd(src, lines) {
-  const env = { lines };
+  const env = { lines, tasks: lines && [lines, 0] };
   const html = md.render(src, env);
   return html + footnoteList(env);
 }
@@ -341,9 +342,10 @@ md.core.ruler.push("heading_ids", (state) => {
   }
 });
 
-// GitHub task lists: "- [ ] x" / "- [x] x" become (read-only) checkboxes.
+// GitHub task lists: "- [ ] x" / "- [x] x" become checkboxes. With env.tasks = [key, first line] a box whose line is
+// known says so in data-mdtask="key:line", like data-lines above; ticks.js lets the user tick those.
 md.core.ruler.push("task_lists", (state) => {
-  const toks = state.tokens;
+  const toks = state.tokens, [key, start] = state.env.tasks || [], src = key && state.src.split("\n");
   for (let i = 2; i < toks.length; i++) {
     const inline = toks[i];
     if (inline.type !== "inline" || toks[i - 1].type !== "paragraph_open" || toks[i - 2].type !== "list_item_open") continue;
@@ -351,8 +353,9 @@ md.core.ruler.push("task_lists", (state) => {
     const m = first && first.type === "text" && first.content.match(/^\[([ xX])\] /);
     if (!m) continue;
     first.content = first.content.slice(4);
-    const box = new state.Token("html_inline", "", 0);
-    box.content = `<input type="checkbox" class="task" disabled${m[1] === " " ? "" : " checked"}> `;
+    const box = new state.Token("html_inline", "", 0), line = inline.map[0];
+    const place = key && boxIn(src[line]) >= 0 ? ` data-mdtask="${key}:${start + line}"` : "";
+    box.content = `<input type="checkbox" class="task"${place} disabled${m[1] === " " ? "" : " checked"}> `;
     inline.children.unshift(box);
     toks[i - 2].attrJoin("class", "task-item");
   }

@@ -13,6 +13,7 @@ import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 import { commentsUi } from "./comments-ui.js";
+import { boxAt, ticksUi } from "./ticks.js";
 import { ReadingChanges, readSeen, addSeen, unpackKeys } from "./changes.js";
 import { markChanges, unmarkChanges, replaceMarked } from "./changemarks.js";
 
@@ -515,6 +516,7 @@ function render(force) {
       FORBID_ATTR: ["srcset", "data-rel-src", "style", "background", "poster", "ping"],
     } : {}),
   });
+  ticks.enable(fragment, linesKey, !doc.folder?.github);
   // Raw HTML in a document must not look like the app's marks.
   for (const x of fragment.querySelectorAll(".mdnew, .mdcut, .mdcut-end, .mdnote")) x.classList.remove("mdnew", "mdcut", "mdcut-end", "mdnote");
   for (const img of fragment.querySelectorAll("img[src]")) {
@@ -538,6 +540,31 @@ function render(force) {
   showChanges();
   // In the editor a search selects its match, and the next key typed would replace it.
   if (findState.open && findState.q && doc.mode === "view") runFind(true);
+}
+
+// ---------- ticking task boxes in the preview ----------
+const ticks = ticksUi({ view: el.preview, tick });
+// An edit like typing: undo, draft and the title follow from the input event. The page already shows the box as it is
+// now, so it isn't rendered again.
+function tick(line, on) {
+  const e = el.editor, t = text(), at = t === renderedText ? boxAt(t, line) : -1;
+  if (at < 0 || (t[at] !== " ") !== !on) {
+    toast("The text has changed: this box was not ticked. Try again.");
+    render();
+    return false;
+  }
+  const { selectionStart, selectionEnd, selectionDirection } = e;
+  edits.note(at);
+  e.setRangeText(on ? "x" : " ", at, at + 1, "end");
+  if (!/\[x\]:/i.test(t)) renderedText = text();   // else "[x]" can be a link
+  e.dispatchEvent(new Event("input"));
+  e.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  if (text() !== renderedText) {
+    const top = el.preview.scrollTop;
+    render();
+    el.preview.scrollTop = top;
+  } else if (changed.length) showChanges();   // the marks belong to lines of the new text now
+  return true;
 }
 
 // ---------- what changed since the file was last read ----------
@@ -760,6 +787,7 @@ function snapshotHtml() {
   const copy = el.article.cloneNode(true);
   showChanges();
   comments.paint();
+  ticks.plain(copy);
   const originals = el.article.querySelectorAll(".image-placeholder");
   copy.querySelectorAll(".image-placeholder").forEach((button, i) => {
     const img = originals[i].mdImage;
@@ -814,11 +842,13 @@ async function onPaper(work) {
       await Promise.resolve(); // Let the theme observer start redraws before rendering new blocks.
     }
     if (doc.mode === "edit") render();
+    ticks.freeze(true);
     const article = el.article.firstChild;
     const cancelled = () => !doc.open || el.article.firstChild !== article;
     await waitForLayout(cancelled, true);
     return cancelled() ? null : await work();
   } finally {
+    ticks.freeze(false);
     root.classList.remove("printing");
     if (theme === null) root.removeAttribute("data-theme");
     else if (root.dataset.theme !== theme) root.dataset.theme = theme;
