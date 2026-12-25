@@ -2914,6 +2914,39 @@ def lib_js(name):
     return js
 
 
+def footnote_extension():
+    """Python-Markdown's footnotes, but one that is defined inside another one doesn't stop the whole document,
+    and is shown."""
+    from markdown.extensions.footnotes import FootnoteExtension
+
+    class Notes(collections.OrderedDict):
+        growing = False
+
+        def keys(self):
+            return self.all_keys() if self.growing else super().keys()
+
+        def all_keys(self):
+            done, known = 0, list(super().keys())
+            while done < len(known):
+                yield known[done]
+                done += 1
+                if done == len(known) < len(self):
+                    known = list(super().keys())
+
+    class Footnotes(FootnoteExtension):
+        def reset(self):
+            super().reset()
+            self.footnotes = Notes()
+
+        def makeFootnotesDiv(self, root):   # reads each footnote while it goes through them, and only then finds the inner ones
+            self.footnotes.growing = True
+            try:
+                return super().makeFootnotesDiv(root)
+            finally:
+                self.footnotes.growing = False
+    return Footnotes()
+
+
 def render_body(text, front=True, show_front=True, notes=None, tasks=None, marks=None):
     """HTML of a document. front: the text starts the document, so it may open with front matter. tasks: for the preview,
     how many of the lines are the document's own and can have boxes to tick (0 = none); marks: see mark_tasks."""
@@ -2932,10 +2965,7 @@ def render_body(text, front=True, show_front=True, notes=None, tasks=None, marks
         exts.append("codehilite")
     except ImportError:
         pass
-    if notes:
-        from markdown.extensions.footnotes import FootnoteExtension
-        extension = FootnoteExtension()
-        exts[exts.index("footnotes")] = extension
+    extension = exts[exts.index("footnotes")] = footnote_extension()
     md = markdown.Markdown(extensions=exts,
                            extension_configs={"codehilite": {"guess_lang": False, "css_class": "codehilite"}})
     md.math_items, md.math_sources = maths, [source for _, _, source in maths]

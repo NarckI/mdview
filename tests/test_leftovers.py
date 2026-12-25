@@ -191,6 +191,15 @@ class Fences(unittest.TestCase):
             self.assertNotRegex(M.render_body(text), "<h[1-6]")
 
 
+class Footnotes(unittest.TestCase):
+    def test_defined_inside_another_one(self):
+        text = "word[^b]\n\n[^b]:\n    first\n    [^1]: inner\n\n[^c]: last\n\n# end"
+        body = M.render_body(text)
+        for part in ("first", "inner", "last", 'id="end"', 'id="fn:b"', 'id="fn:c"'):
+            self.assertIn(part, body)
+        self.assertEqual(said(body_of(text)), "wordend")   # and it can be exported
+
+
 class Find(unittest.TestCase):
     def test_slow_expression_ends(self):
         for pattern, text in (("(a+)+$", "a" * 5000 + "b"), ("(a|b)*c", "ab" * 50000), (".*.*.*x", "a" * 3000), (r"(\w+\s?)*\.$", "word " * 2000)):
