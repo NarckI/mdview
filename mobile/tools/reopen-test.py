@@ -34,6 +34,19 @@ def shell(command):
 
 
 def screen():
+    """What is on the screen (see dump), without the message that another app hangs, such as the launcher of a slow emulator."""
+    nodes = dump()
+    hangs = next((t for p, t, _ in nodes if p == "android" and "responding" in t), "")
+    wait = next((c for p, t, c in nodes if p == "android" and t == "Wait"), None)
+    if not hangs or not wait or "mdview" in hangs:
+        return nodes
+    print("closing a message of Android:", hangs, flush=True)
+    shell("input tap %d %d" % wait)
+    time.sleep(1)
+    return dump()
+
+
+def dump():
     """[(package, text, centre)] of what is on the screen. Often empty just after the page was loaded: ask again."""
     shell("rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml >/dev/null 2>&1")
     try:
@@ -99,7 +112,7 @@ def fail(why):
     for n in screen():
         print("  ", n)
     shot("failed")
-    log = adb("logcat", "-d").decode(errors="replace")
+    log = (adb("logcat", "-d") or adb("logcat", "-d")).decode(errors="replace")   # the connection can drop
     with open(f"{OUT}/logcat.txt", "w") as f:
         f.write(log)
     events = adb("logcat", "-b", "events", "-d").decode(errors="replace")
@@ -115,9 +128,11 @@ def wait_for(words, step, without=None, limit=45):
     """Until the app shows these words, twice in a row: a page about to be replaced doesn't count."""
     end, hits, seen, again = time.time() + limit, 0, [], time.time() + 15
     while time.time() < end:
-        nodes = [t for p, t, _ in screen() if p == PKG]
+        found = screen()
+        nodes = [t for p, t, _ in found if p == PKG]
         seen = nodes or seen
-        bad = [t for t in nodes if "stopped unexpectedly" in t or (without and without in t)]
+        bad = [t for p, t, _ in found if p == "android" and "mdview" in t]   # it hangs or crashed
+        bad += [t for t in nodes if "stopped unexpectedly" in t or (without and without in t)]
         if bad:
             fail(f"{step}: the app shows {bad[0]!r}")
         hits = hits + 1 if any(words in t for t in nodes) else 0

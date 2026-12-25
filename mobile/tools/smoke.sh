@@ -18,7 +18,7 @@ adb exec-out screencap -p > "$OUT/2-shared.png"
 adb shell input keyevent KEYCODE_BACK
 sleep 2
 adb exec-out screencap -p > "$OUT/3-back.png"
-adb logcat -d > "$OUT/logcat.txt"
+adb logcat -d > "$OUT/logcat.txt" || { sleep 5; adb logcat -d > "$OUT/logcat.txt"; }   # the connection to the emulator can drop
 grep -E "Capacitor|chromium|MdFile|AndroidRuntime" "$OUT/logcat.txt" | tail -80 || true
 if ! adb shell pidof $PKG >/dev/null; then echo "::error::the app is not running"; exit 1; fi
 # Capacitor's own "Error injecting safe area CSS" runs before the page exists; it is caught and retried.
