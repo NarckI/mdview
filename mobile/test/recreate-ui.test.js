@@ -407,3 +407,95 @@ ui("a file from another app that arrives while the old one is still read is the 
   assert.deepEqual([r.uri, r.text, r.dialog, await stored("mdview.undo")], ["content://b/9.md", "nine", null, null]);
   assert.ok(r.drafts.includes("draft:" + A));   // offered when its file is opened
 });
+
+ui("unsaved text of a file that can't be read any more: Discard and Save As also end the old draft, nothing else does", async () => {
+  const drafts = async () => (await state()).drafts, full = () => page.run(() => {
+    for (const k of ["undo", "seen", "screen"]) localStorage.removeItem("mdview." + k);   // those would make room
+    let lo = 0, hi = 6e6;
+    const fill = (n) => { try { localStorage.setItem("filler", "x".repeat(n)); return true; } catch { return false; } };
+    while (hi - lo > 20) { const mid = (lo + hi) >> 1; if (fill(mid)) lo = mid; else hi = mid; }
+    fill(lo - 500);   // the session fits, a copy of the text doesn't
+  });
+  const close = (answer) => page.run(async (answer) => { T.$("#d-close").click(); await T.press(answer); }, answer);
+  await edit();
+  await restart(RECREATED);
+  assert.deepEqual(await drafts(), ["draft:" + A, "draft:new"]);
+  await close("Cancel");
+  await restart(RECREATED);   // the copy knows where it is from
+  await close("Discard");
+  assert.deepEqual([await drafts(), (await state()).open], [[], false]);
+
+  await edit();   // Android ended the app after the copy was written, before the session named it
+  const session = await stored("mdview.session");
+  await restart(RECREATED);
+  await page.run((s) => localStorage.setItem("mdview.session", s), session);
+  await restart(RECREATED);
+  assert.deepEqual([await text(), await drafts()], ["one two", ["draft:" + A, "draft:new"]]);
+
+  await restart(FRESH);   // left without an answer: New offers it, and Discard there ends both
+  await page.run(async () => { T.$("#d-new").click(); await T.press("Discard"); });
+  assert.deepEqual(await drafts(), []);
+
+  await edit();
+  await restart(RECREATED);
+  await page.run((key) => localStorage.setItem(key, JSON.stringify({ name: "1.md", text: "newer edits", t: 1 })), "draft:" + A);
+  await close("Discard");
+  assert.deepEqual(await drafts(), ["draft:" + A]);   // another draft than the one that was copied
+
+  await page.run(() => localStorage.clear());
+  await edit();
+  await restart(RECREATED);
+  await page.run(async (saved) => { T.MdFile.saveAs = async () => saved; T.$("#d-saveas").click(); await T.wait(50); }, SAVED);
+  assert.deepEqual([(await state()).uri, await drafts()], [B, []]);
+
+  await page.run(async (uri) => { await T.open(uri, "one"); T.setMode("edit"); T.type("words ".repeat(300)); await T.wait(900); }, A);
+  await full();   // no room for a copy
+  for (let i = 0; i < 2; i++) {
+    await restart(RECREATED);
+    assert.deepEqual([(await text()).length, await drafts()], [1800, ["draft:" + A]]);
+  }
+  await close("Discard");
+  assert.deepEqual(await drafts(), []);
+});
+
+ui("a slow pick in the same page: a question asked meanwhile is asked again, and never about another document", async () => {
+  const pick = (press) => page.run(async (uri, press) => {
+    let answer;
+    localStorage.clear();
+    T.MdFile.pick = () => new Promise((ok) => { answer = ok; });
+    await T.open(uri, "one");
+    window.writes = [];
+    T.setMode("edit"); T.type("one two");
+    T.$("#d-open").click();
+    await T.press("Discard");
+    await T.until(() => answer);
+    T.$("#d-close").click(); await T.wait(30);
+    answer({ uri: "content://a/2.md", name: "2.md", text: "second", writable: true, persisted: true });
+    await T.wait(50);
+    const asked = [T.dialog(), T.doc.uri];
+    await T.press(press); await T.wait(100);
+    return [...asked, T.doc.uri, T.files[uri].text, localStorage.getItem("draft:" + uri) !== null, T.dialog(), window.writes.map((w) => w.uri)];
+  }, A, press);
+  assert.deepEqual(await pick("Save"), ["Save changes?", A, B, "one two", false, null, [A]]);
+  assert.deepEqual(await pick("Cancel"), ["Save changes?", A, A, "one", true, null, []]);
+  assert.deepEqual(await pick("Discard"), ["Save changes?", A, B, "one", false, null, []]);
+});
+
+ui("another document closes any question about the one before, and a save that ends late doesn't close it", async () => {
+  const r = await page.run(async (uri) => {
+    await T.open(uri, "one");
+    T.setMode("edit"); T.type("one two");
+    const write = T.MdFile.write;
+    let go;
+    T.MdFile.write = (o) => new Promise((ok) => { go = () => ok(write(o)); });
+    T.$("#d-close").click(); await T.press("Save"); await T.until(() => go);
+    T.showDoc({ uri: "content://a/2.md", name: "2.md", text: "second", writable: true });
+    go(); await T.wait(50);
+    const after = [T.doc.open, T.doc.uri, T.files[uri].text];
+    T.type("second!"); T.$("#d-close").click(); await T.wait(30);
+    T.showDoc({ uri: "content://a/3.md", name: "3.md", text: "third", writable: true });
+    await T.wait(30);
+    return [...after, T.dialog(), T.doc.uri, T.$("#editor").value];
+  }, A);
+  assert.deepEqual(r, [true, B, "one two", null, C, "third"]);
+});
