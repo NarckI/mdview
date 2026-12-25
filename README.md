@@ -52,7 +52,8 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   marks the new text in green and places where text was removed in red. Changes made while the file was closed are
   marked when you open it again. `F8` / `Shift+F8` or the arrows in the corner go from change to change, `Ctrl+F8` or ✕
   hides the marks. Your own edits aren't marked, and prints and exports leave the marks out. For this mdview keeps a
-  short code (a hash) per line of the last 500 files, never their text. Turn it off in Preferences.
+  short code (a hash) per line of the last 500 files, never their text. Turn it off in Preferences. The Android app has
+  this too, with a button for the next change (see [Android](#android)).
 - **Comment on passages** (desktop) and hand them to the AI agent that wrote the file. Select text in the preview, click
   **Comment** (`Ctrl+Shift+M`) and write; `Ctrl+Enter` saves. **Copy as prompt** (`Ctrl+Shift+C`) puts all comments of the
   file on the clipboard, with line numbers and quotes. See [Comments](#comments)
@@ -284,6 +285,11 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
 - Tap a heading in **☰ → Outline** to jump there. The app remembers your place when you reopen the same file URI.
+- **See what changed:** when another app changed the file, new text gets a green bar and a red line shows where text was
+  removed, also for changes made while the file was closed. The button at the bottom left goes from change to change, and
+  ✕ clears the marks. Your own edits aren't marked, and prints and shared files leave the marks out. For this the app keeps
+  a short code (a hash) per line of the last 200 files (fewer if they are long), never their text. Files from GitHub aren't
+  marked. Turn it off with **Mark what changed** in ☰.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
