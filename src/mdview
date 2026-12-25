@@ -214,7 +214,7 @@ var DOM = {};
 [[Node, 'nodeType nodeName nodeValue parentNode firstChild lastChild childNodes nextSibling textContent contains compareDocumentPosition ' +
         'insertBefore appendChild removeChild replaceChild normalize'],
  [Element, 'tagName id classList children closest getAttribute querySelectorAll getBoundingClientRect getClientRects scrollIntoView'],
- [Document, 'body documentElement activeElement querySelector getElementById createElement createTextNode createRange createTreeWalker']
+ [Document, 'body documentElement activeElement querySelector getElementById elementFromPoint createElement createTextNode createRange createTreeWalker']
 ].forEach(function (x) {
   x[1].split(' ').forEach(function (name) {
     var d = Object.getOwnPropertyDescriptor(x[0].prototype, name);
@@ -314,7 +314,24 @@ function mdTaskSeen(box, e) {
   MDN.styles = new Map();
   if (r.width > 40 || r.height > 40 || mdNoteStyle(box).gone || getComputedStyle(box).visibility !== 'visible') return false;
   return !MDT.mouse || (!e.clientX && !e.clientY) ||   /* 0, 0: a screen reader clicks */
-         (e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2);
+         (e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2 &&
+          !mdTaskCovered(box, e.clientX, e.clientY));
+}
+/* With pointer-events:none a document can lay "click here" over a box, and the click still goes to the box. Such elements
+   take part in the pointer's search for a moment here. */
+function mdTaskCovered(box, x, y) {
+  var changed = [], top;
+  Array.prototype.forEach.call(DOM.querySelectorAll(mdArticle(), '*'), function (el) {
+    if (getComputedStyle(el).pointerEvents !== 'none') return;
+    var d = Object.getOwnPropertyDescriptor((el instanceof SVGElement ? SVGElement : HTMLElement).prototype, 'style'), css;
+    try { css = d.get.call(el); } catch (e) { return; }   /* a formula in MathML */
+    changed.push([css, css.getPropertyValue('pointer-events'), css.getPropertyPriority('pointer-events')]);
+    css.setProperty('pointer-events', 'auto', 'important');
+  });
+  if (!changed.length) return false;
+  top = DOM.elementFromPoint(document, x, y);
+  changed.forEach(function (c) { if (c[1]) c[0].setProperty('pointer-events', c[1], c[2]); else c[0].removeProperty('pointer-events'); });
+  return top !== box;
 }
 window.addEventListener('mousedown', function (e) {
   MDT.press = e.isTrusted && !e.button ? e.target : null; MDT.mouse = true;
@@ -2330,7 +2347,7 @@ def gfm_extension():
             parse, depth = md.parser.parseBlocks, [0]
 
             def parse_blocks(parent, blocks):
-                if depth[0] > DEEPEST:   # the text as it is
+                if depth[0] > 2 * DEEPEST:   # a list takes two; the text as it is
                     for block in blocks:
                         ET_.SubElement(parent, "p").text = block.strip()
                     blocks.clear()
@@ -5126,7 +5143,7 @@ def _scan(lines, base, top, item=False, depth=0):
         if not ln.strip():
             i += 1
             continue
-        if FENCE_MARK in ln and not (nested(i) if i == text else INDENT_RE.match(ln) or UL_RE.match(ln) or OL_RE.match(ln)):
+        if FENCE_MARK in ln and not QUOTE_RE.match(ln) and not (nested(i) if i == text else INDENT_RE.match(ln) or UL_RE.match(ln) or OL_RE.match(ln)):
             add(i, "code")
             last = None
             i += 1
@@ -6774,7 +6791,7 @@ def md_spans(text, fences=True, in_list=False):
             in_list = False
         nxt = lines[i + 1] if i + 1 < n else ""
         inline = False     # an ordinary text line: its inline syntax joins the paragraph's
-        if ATX_RE.match(ln):
+        if ATX_RE.match(ln) or not indented and HEADING_RE.match(ln.lstrip(" ")):
             out.append(("md-h", base, base + len(ln)))
         elif blank and nxt and SETEXT_RE.match(nxt) and not (indented or QUOTE_RE.match(ln) or MARKER_RE.match(ln)):
             flush()
