@@ -375,6 +375,10 @@ class Colours(unittest.TestCase):
             self.assertEqual(quick, M.render_body(text))
         self.assertIn('<span class="k">class</span>', quick)
 
+    def test_the_package_asks_for_what_measure_ahead_needs(self):   # CI had no python3-gi-cairo, and large files froze there
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "packaging", "DEBIAN", "control")) as f:
+            self.assertIn("python3-gi-cairo", f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

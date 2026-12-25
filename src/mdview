@@ -11561,7 +11561,11 @@ def run(argv, server=None):
             self.editor.get_style_context().add_provider(self.zoom_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.editor.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
             self.editor.connect("scroll-event", win.on_zoom_scroll)   # Ctrl+scroll zooms
-            self.editor.connect("draw", self.measure_ahead)
+            try:
+                gi.require_foreign("cairo")   # python3-gi-cairo: without it every drawing would be an error
+                self.editor.connect("draw", self.measure_ahead)
+            except ImportError:
+                pass   # large files open the editor slowly
             self.buffer = self.editor.get_buffer()
             for name in SYN_TAGS:
                 self.buffer.create_tag(name)

@@ -228,7 +228,7 @@ ui("a large file: the find bar waits for all of the document, also when the scre
   await page.run(async () => { T.goFind(12); await T.wait(600); });
   const before = await top();
   for (let i = 0; i < 2; i++) {
-    await restart(RECREATED, { [A]: big }, { wait: 0 });
+    await restart(RECREATED, { [A]: big }, { wait: 0, slow: 500 });   // read slowly: a fast computer would be done before the look
     assert.deepEqual(await page.run(async () => { await T.until(() => T.doc.open); return [T.building(), T.$("#f-count").textContent]; }), [true, "…"]);
     assert.equal(JSON.parse(await stored("mdview.screen")).find.cur, 12);
   }
