@@ -200,7 +200,8 @@ export function commentsUi(app) {
   // A tap clears the selection before the click arrives: what was selected when the finger came down counts.
   el.button.addEventListener("pointerdown", () => { pressed = selected(); });
   el.button.addEventListener("mousedown", (e) => e.preventDefault());
-  el.button.addEventListener("pointercancel", () => { pressed = null; offer(); });
+  for (const name of ["pointerup", "pointercancel"])   // the finger can also leave the button: no click then
+    window.addEventListener(name, () => { if (pressed) setTimeout(() => { pressed = null; offer(); }, 300); });
   el.button.addEventListener("click", () => {
     const range = selected() || pressed;
     pressed = null;

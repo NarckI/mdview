@@ -339,8 +339,8 @@ ui("a passage that is changed and commented shows both, after a reload and besid
 });
 
 ui("on a small phone there is room for a long count of changes beside the button", async () => {
-  await T.open("content://a/1.md", "x\n\n".repeat(1200));
-  T.files["content://a/1.md"] = { text: Array.from({ length: 1200 }, (_, i) => (i % 2 ? "x" : "y" + i)).join("\n\n") };
+  await T.open("content://a/1.md", Array.from({ length: 1200 }, (_, i) => "x" + i).join("\n\n"));
+  T.files["content://a/1.md"] = { text: Array.from({ length: 1200 }, (_, i) => (i % 2 ? "x" : "y") + i).join("\n\n") };
   await T.checkDisk(); T.nextChange();
   C.select("y"); await C.button();
   const a = T.$("#changes").getBoundingClientRect(), b = T.$("#b-comment").getBoundingClientRect();
