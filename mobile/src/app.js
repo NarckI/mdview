@@ -106,10 +106,12 @@ function applySettings() {
 // id: a new number for every document shown, so async work can tell it was replaced. base: fingerprint of the file
 // version the text started from. warned: fingerprint of a newer version the user was already told about.
 // newKey: where a file without a uri keeps its draft. unanswered: an older draft was offered and is still kept.
+// shown: like id, but the same after Save As. copyOf: { key, t } of the draft of a file that can't be read any more, when this
+// document began as a copy of it: that draft goes when this one is saved or thrown away.
 // discarded: the text the user chose to throw away, once another document takes its place.
 // place: the reading place in a document without a uri, kept with the session (those of files are in mdview.positions).
 // newline, encoding: how the file is written, so saving keeps them (the editor itself only has "\n").
-const doc = { newline: "\n", encoding: "", newKey: "", place: null, unanswered: false, discarded: null, id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
+const doc = { newline: "\n", encoding: "", newKey: "", place: null, unanswered: false, discarded: null, copyOf: null, id: 0, shown: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
 let renderTimer = 0, draftTimer = 0, renderedText = null;
 let building = null;   // a large file whose preview isn't whole yet, see pieces.js
 
@@ -120,8 +122,8 @@ const SESSION = "mdview.session";
 let sessionDirty = false;
 function rememberSession(dirty = isDirty()) {
   sessionDirty = dirty;
-  const { uri, name, folder, mode, newKey, place, unanswered } = doc;
-  const session = JSON.stringify({ uri, name, folder, mode, dirty, newKey, place, unanswered });
+  const { uri, name, folder, mode, newKey, place, unanswered, copyOf } = doc;
+  const session = JSON.stringify({ uri, name, folder, mode, dirty, newKey, place, unanswered, copyOf });
   if (!doc.open) return forgetSession();
   rememberScreen();
   try { put(SESSION, session); }
@@ -178,6 +180,7 @@ function keepFormat(file) {
 
 function showDoc(file, { mode, navigating = false, draft } = {}) {
   clearTimeout(draftTimer);
+  finishDialog(-1);
   dropDiscarded();
   closeBrowser();
   if (!navigating) historyStack.length = 0;
@@ -189,10 +192,11 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   doc.open = true;
   doc.uri = file.uri || null;
   doc.newKey = doc.uri ? "" : file.newKey || freeKey();
+  doc.copyOf = file.copyOf || null;
   doc.place = file.place || null;
   doc.unanswered = false;
   doc.name = file.name || "untitled.md";
-  doc.id++;
+  doc.id++; doc.shown++;
   doc.saved = editorText(file.text);
   keepFormat(file);
   doc.base = draft ? draftBase(draft, doc.saved) : textId(doc.saved);
@@ -221,12 +225,13 @@ function closeDoc() {
   rememberPlace();
   restoring = null;
   clearTimeout(draftTimer);
+  finishDialog(-1);
   dropDiscarded();
   images.clear();
   historyStack.length = 0;
   doc.folder = null;
   locating = false;
-  doc.id++;
+  doc.id++; doc.shown++;
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
   edits.reset();
   el.article.innerHTML = ""; forgetPage();
@@ -764,8 +769,8 @@ const changes = new ReadingChanges({
 const changeBar = $("#changes");
 let changed = [], changeAt = -1;
 function writeSeen(edit) {
-  try { localStorage.setItem(SEEN_KEY, JSON.stringify(edit(readSeen(localStorage.getItem(SEEN_KEY))))); }
-  catch { localStorage.removeItem(SEEN_KEY); }   // full: what was read is the first thing to go
+  try { put(SEEN_KEY, JSON.stringify(edit(readSeen(localStorage.getItem(SEEN_KEY)))), [UNDO_KEY]); }
+  catch { localStorage.removeItem(SEEN_KEY); }   // full: what was read is the first thing to go after the undo steps
 }
 function forgetSeen(tree) {
   if (doc.uri?.startsWith(tree + "/")) changes.reset(null);   // the marks on screen go with the next render
@@ -1276,8 +1281,23 @@ const draftKey = () => doc.uri ? "draft:" + doc.uri : doc.newKey;
 const newDrafts = () => Object.keys(localStorage).filter(k => /^draft:new(:\d+)?$/.test(k)).sort();
 const freeKey = () => newDrafts().length ? "draft:new:" + Date.now() : "draft:new";
 function dropDiscarded() {
-  if (doc.open && !doc.unanswered && doc.discarded === text()) localStorage.removeItem(draftKey());
+  if (doc.open && !doc.unanswered && doc.discarded === text()) { localStorage.removeItem(draftKey()); dropOriginal(doc.copyOf); }
   doc.discarded = null;
+}
+// Only the draft that was copied, not one written since.
+function dropOriginal(copyOf) {
+  if (copyOf && readDraft(copyOf.key)?.t === copyOf.t) localStorage.removeItem(copyOf.key);
+}
+// The draft of a file that can't be read any more gets a place where New offers it. The old one stays until the user has
+// decided. No room for both: the new document goes on with the old one.
+function copyDraft(key, draft) {
+  const copyOf = { key, t: draft.t };
+  let to = newDrafts().find((k) => { const d = readDraft(k); return d?.copyOf?.key === key && d.text === draft.text; });   // ended just after copying
+  if (!to) {
+    to = freeKey();
+    try { put(to, JSON.stringify({ ...draft, copyOf })); } catch { return { newKey: key }; }
+  }
+  return { newKey: to, copyOf };
 }
 let draftFailed = false;   // said once, until a draft can be stored again
 function writeDraft() {
@@ -1285,7 +1305,7 @@ function writeDraft() {
   if (doc.unanswered) return;
   const key = draftKey();
   try {
-    if (isDirty()) put(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
+    if (isDirty()) put(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now(), copyOf: doc.copyOf || undefined }));
     else localStorage.removeItem(key);
     draftFailed = false;
     rememberUndo();   // after the draft
@@ -1315,8 +1335,10 @@ async function offerDraft() {
 // ---------- opening and saving ----------
 async function confirmLeave() {
   if (!isDirty()) return true;
+  const { shown } = doc;
+  doc.discarded = null;   // asked again: the answer before doesn't count any more
   const c = await ask("Save changes?", `${doc.name} has unsaved changes.`, ["Cancel", "Discard", "Save"]);
-  if (c === 2) return await save() && !isDirty();   // typed while it was saving: stay
+  if (c === 2) return await save() && shown === doc.shown && !isDirty();   // typed while it was saving: stay
   if (c === 1) { doc.discarded = text(); return true; }   // the draft goes when the document does
   return false;
 }
@@ -1327,7 +1349,8 @@ async function load(read) {
   const mine = ++opening, { id } = doc, before = text();
   const file = await read();
   if (mine !== opening || id !== doc.id) return null;
-  if (text() !== before && !(await confirmLeave())) return null;   // typed while it was read
+  // Typed while it was read, or something is being asked: what the user said before is out of date.
+  if ((text() !== before || !el.dialog.hidden) && !(await confirmLeave())) return null;
   return mine === opening ? file : null;
 }
 async function openPicker() {
@@ -1360,12 +1383,13 @@ async function newDoc() {
       const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
       if (c < 0 || id !== doc.id) return;
       if (c === 1) {
-        doc.newKey = key; el.editor.value = d.text; edits.reset(); updateTitle(); rememberSession(); comments.open();
+        doc.newKey = key; doc.copyOf = d.copyOf || null; el.editor.value = d.text; edits.reset(); updateTitle(); rememberSession(); comments.open();
         if (document.body.dataset.mode === "split") render();
         break;
       }
     }
     localStorage.removeItem(key);
+    dropOriginal(d?.copyOf);
   }
   el.editor.focus();
 }
@@ -1439,7 +1463,10 @@ async function saveAs() {
 }
 // The open document is the file f from now on, which holds the text t.
 function nowIn(f, t, old) {
+  finishDialog(-1);
   if (!doc.unanswered) localStorage.removeItem(old);
+  dropOriginal(doc.copyOf);
+  doc.copyOf = null;
   doc.unanswered = false;
   doc.encoding = "";   // copies are UTF-8
   doc.id++; doc.base = textId(t);
@@ -2126,12 +2153,12 @@ function openIncoming(f) {
 async function restoreSession() {
   const session = readDraft(SESSION);
   if (!session) return true;
-  const { uri, name, folder, mode, dirty, newKey = "draft:new", place, unanswered } = session;
+  const { uri, name, folder, mode, dirty, newKey = "draft:new", place, unanswered, copyOf } = session;
   const { find, back } = readScreen(uri ? "draft:" + uri : newKey), undo = localStorage.getItem(UNDO_KEY);
   if (folder?.github) return true; // Reconnect only on explicit user action.
   const draft = dirty && !unanswered && readDraft(uri ? "draft:" + uri : newKey);   // one that was never answered for is offered again
   const { id } = doc, mine = ++opening;
-  let file = { name, text: "", newKey: uri ? "" : newKey, place: uri ? placeOf(uri) : place };
+  let file = { name, text: "", newKey: uri ? "" : newKey, copyOf, place: uri ? placeOf(uri) : place };
   if (uri) {
     let failed = false;
     try {
@@ -2146,6 +2173,7 @@ async function restoreSession() {
       return false;
     }
   }
+  if (uri && !file.uri) Object.assign(file, copyDraft("draft:" + uri, draft));   // before the session names it
   historyStack.splice(0, Infinity, ...back);
   showDoc(file, { mode, draft, navigating: true });
   cameBack = { id: doc.id, key: uri ? "draft:" + uri : newKey, textId: textId(text()) };
@@ -2170,7 +2198,7 @@ async function pickerAnswer({ method, options = {}, error, ...file }) {
     if (method === "openFolder") return await folderPicked(file, options.attach && doc.open);
     if (method === "saveAs") return await savedBefore(file, options);
     if (method !== "pick" || arrived !== before) return;
-    if (doc.id === cameBack?.id && isDirty() && textId(text()) === options.discarded) doc.discarded = text();   // the user said so before picking
+    if (el.dialog.hidden && doc.id === cameBack?.id && isDirty() && textId(text()) === options.discarded) doc.discarded = text();   // the user said so before picking
     else if (!await load(async () => file)) return;
     if (arrived === before) showDoc(file);
   } catch (e) { toast(msg(e)); }
