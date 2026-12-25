@@ -100,8 +100,10 @@ def foreign_window_checks(w, M, src, folder, check, until):
             "loader = importlib.machinery.SourceFileLoader('mdview_app', sys.argv[1])\n"
             "M = importlib.util.module_from_spec(importlib.util.spec_from_loader('mdview_app', loader))\n"
             "loader.exec_module(M)\n"
-            "M.foreign_server = lambda handle: handle < 1 or sys.argv[2] == 'theirs'\n"
-            "sys.exit(M.main(['mdview', sys.argv[3]]))")
+            "WHOSE = sys.argv[2]\n"
+            "M.foreign_server = lambda handle: handle < 1 or WHOSE == 'theirs'\n"
+            "sys.argv = ['mdview', sys.argv[3]]\n"
+            "sys.exit(M.main())")
     env = dict(os.environ, MDVIEW_UI="qt", XDG_RUNTIME_DIR=os.path.dirname(M.instance_path("qt")))
     env.pop("MDVIEW_QT_NO_EXEC", None)
     before, names = w.doc, []
