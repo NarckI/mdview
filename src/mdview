@@ -2302,7 +2302,7 @@ def gfm_extension():
 
         def written(self, target):
             """Without the placeholders that code spans and math have become by now."""
-            return math_source(self.unescape(target), self.md.math_sources)
+            return math_source(self.unescape(target), self.md.math_sources).replace(ANCHOR_PIPE, "|")
 
     class WikiLink(LinkTarget):
         def handleMatch(self, m, data):
