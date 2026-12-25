@@ -131,6 +131,22 @@ class Unclosed(unittest.TestCase):
         text = "<details>\n<summary>S</summary>\n\n<details open><summary>T</summary>b</details>\n\n**x**\n</details>"
         self.assertEqual(M.render_body(text + "\n\n*a*").replace("\n\n<p>", "\n<p>"), text + "\n<p><em>a</em></p>")
 
+    def test_empty_line_inside_a_part(self):   # cut there, a comment would swallow the rest of the document
+        for name, part in (("comment", '<!-- old:\n\n<img src="b.png">\n-->'), ("attribute", '<a title="x\n\ny" href="u">item1</a>'),
+                           ("style", "<style>\na{}\n\nb{}\n</style>"), ("script", "<script>\na()\n\nb()\n</script>"),
+                           ("pre", "<pre>\nitem1\n\n  *item2*\n</pre>"), ("textarea", "<textarea>\na\n\nb\n</textarea>")):
+            for tag in ('<p align="center">', "<div>", "<details>"):
+                with self.subTest(name, tag=tag):
+                    html = M.render_body("%s\n%s\n\n## item3\n\n**end**\n" % (tag, part))
+                    self.assertIn(part, html)
+                    self.assertRegex(html, r"<h2[^>]*>item3</h2>\s*<p><strong>end</strong></p>")
+
+    def test_many_parts_in_time(self):
+        began = time.monotonic()
+        for part in ("<!-- ", '<a t="', "<style>", "<a b ", "<?", "\n<div>"):
+            M.render_body("<div>\n" + part * 4000)
+        self.assertLess(time.monotonic() - began, 30)
+
     def test_words_about_tags(self):
         for tag in ("details", "object", "button", "video"):
             self.assertEqual(M.render_body("The <%s> element.\n\nb" % tag), "<p>The &lt;%s> element.</p>\n<p>b</p>" % tag)
@@ -243,6 +259,12 @@ class WordTables(unittest.TestCase):
                                    '<tr></tr></table>'),
                          [[("a", 1, "restart"), ("b", 1, ""), ("c", 1, ""), ("d", 1, "restart")],
                           [("", 1, "continue"), ("e", 1, ""), ("", 1, ""), ("", 1, "continue")], [("", 1, "continue")]])
+
+    def test_many_rowspans_in_time(self):
+        began = time.monotonic()
+        rows, cols = M.WordDocument.table_grid([[ET.Element("td", rowspan="1000")] for _ in range(4000)])
+        self.assertLess(sum(map(len, rows)), 120000)
+        self.assertLess(time.monotonic() - began, 5)
 
     def test_odd_numbers(self):
         self.assertEqual(self.rows('<table><tr><td colspan="x" rowspan="-1">a</td><td colspan="99999" rowspan="99999">b</td></tr></table>'),

@@ -50,6 +50,7 @@ def leftovers_checks(w, M, folder, check, until, js, insert):
               "slow find: the page is shown again")
         until(lambda: False, 1.5)
         check(d.reading_ready and label(w) == M.SLOW_FIND, "slow find: and not searched again")
+        check(not d.crashed, "slow find: doesn't count as a crash")
         set_find(w, "a+b", True)
         check(until(lambda: label(w) == "1 of 2", 5), "slow find: the next expression works: " + label(w))
         set_find(w, SLOW, True)
@@ -77,6 +78,13 @@ def leftovers_checks(w, M, folder, check, until, js, insert):
         check(label(w) == M.SLOW_FIND, "slow find: typing goes on without another search")
         set_find(w, "a+b", True)
         check(until(lambda: label(w) == "2 found", 5), "slow find: a harmless one in the editor: " + label(w))
+        # The same one again, once the text it was slow in is gone
+        set_find(w, "(a+)+$", True)
+        check(until(lambda: label(w) == M.SLOW_FIND, 5), "slow find: stopped again")
+        with patch.object(M, "find_spans", lambda *a: [(0, 1)]):
+            set_find(w, "a+b", True)
+            set_find(w, "(a+)+$", True)
+            check(until(lambda: label(w) != M.SLOW_FIND, 5), "slow find: tried again after another expression: " + label(w))
         set_find(w, "")
         w.close_find()
         w.set_editing(False)

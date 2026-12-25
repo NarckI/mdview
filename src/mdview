@@ -1990,6 +1990,10 @@ _gfm_ext = None
 DEEPEST = 100          # lists and quotes in each other; GitHub also stops there
 LINK_EFFORT = 2000000  # characters to look through for the ends of links that have none
 EMPTY_LINE_RE = re.compile(r"\n[ \t]*\n")
+# An empty line in raw HTML, or something that goes on over empty lines: a comment, CSS, code, a tag with its attributes
+HTML_PART_RE = re.compile(r"""(?P<empty>\n[ \t]*\n)|<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>
+    |<(pre|script|style|textarea|svg|math|select)(?=[\s>]).*?</\2\s*>
+    |</?[a-z](?:[^"'<>]|"[^"]*"|'[^']*'){0,5000}>""", re.S | re.I | re.X)
 BACKTICKS_RE = re.compile("`+")
 BRACKET_RE = re.compile(r"[\[\]]")
 
@@ -2226,7 +2230,7 @@ def gfm_extension():
                 parser.close()
                 out.extend(parser.cleandoc)
                 end = more and parser.inraw and parser.stack[0] not in ("pre", "script", "style", "textarea") and (
-                    EMPTY_LINE_RE.search(stash[-1]))
+                    next((m for m in HTML_PART_RE.finditer(stash[-1]) if m["empty"]), None))
                 if not end:
                     return "".join(out).split("\n")
                 stash[-1], text = stash[-1][:end.start()], stash[-1][end.end():]
@@ -3390,6 +3394,7 @@ class WordDocument:
             return min(int(m[1]), 1000) if m else 1   # as in browsers
 
         grid, spans = [], {}   # spans: first column -> [column after it, rows it still goes on for]
+        room = 100000          # cells made for rowspans: a small file could ask for millions
         for n, row in enumerate(rows):
             cells = [[at, end, None, "continue"] for at, (end, _) in spans.items()]
             taken, col = {k for at, end, *_ in cells for k in range(at, end)}, 0
@@ -3403,6 +3408,8 @@ class WordDocument:
                 while end < col + number(cell, "colspan") and end not in taken:
                     end += 1
                 more = min(number(cell, "rowspan") or len(rows), len(rows) - n) - 1   # 0: all the rows below
+                more = min(more, room)
+                room -= more
                 if more:
                     spans[col] = [end, more]
                 cells.append([col, end, cell, "restart" if more else ""])
@@ -9050,7 +9057,7 @@ class ReadingDoc:
         if timer is self.find_timer:   # else it was ready just now
             self.find_timer = None
             self.win.slow_find = (self, *query)
-            self.crashed = 0   # this isn't a page that dies by itself
+            self.crashed = None   # this isn't a page that dies by itself
             self.end_page()
 
     def drop_find(self):
@@ -9484,6 +9491,7 @@ class ReadingWindow:
     github_generation = 0
 
     slow_find = None      # (tab, expression, flags) of a search that took too long: not again before the find bar has another
+    find_was = None       # what the find bar had: (text, match case, regex)
 
     comment_store = functools.cached_property(lambda self: CommentStore())
     comment_memory = functools.cached_property(lambda self: {})   # {key: comments} of documents that aren't files here
@@ -10207,6 +10215,11 @@ class ReadingWindow:
                 break
         return bool(self.docs)
 
+    def find_typed(self, *query):
+        """The find bar has this now. Another expression, or the same one typed again, may be tried."""
+        if query != self.find_was:
+            self.find_was, self.slow_find = query, None
+
     def find_in_time(self, d, pat, find):
         """find(), which looks for pat in the text of d, or None if that takes too long."""
         key = (d, pat.pattern, pat.flags)
@@ -10824,7 +10837,7 @@ def run(argv, server=None):
             if job and job.doc is self:
                 GLib.idle_add(lambda: job.finish("Preview unavailable. Please try again.") and False)
             self.page_lost, again = True, self.crashed and now - self.crashed < 60
-            self.crashed = now
+            self.crashed = 0.0 if self.crashed is None else now
             if not again:
                 GLib.idle_add(self.show_page)
 
@@ -12468,6 +12481,7 @@ def run(argv, server=None):
             if d is None or self.find_quiet:
                 return
             text = self.find_entry.get_text()
+            self.find_typed(text, self.case_sensitive(), self.regex())
             if self.editing():
                 self.update_editor_matches()
                 if text:
@@ -13794,7 +13808,7 @@ def run_qt(argv, single=False):
             if job and job.doc is self:
                 QTimer.singleShot(0, lambda: job.finish("Preview unavailable. Please try again."))
             self.page_lost, again = True, self.crashed and now - self.crashed < 60
-            self.crashed = now
+            self.crashed = 0.0 if self.crashed is None else now
             if not again:
                 QTimer.singleShot(0, self.show_page)
 
@@ -15302,6 +15316,7 @@ def run_qt(argv, single=False):
             if d is None or self.find_quiet:
                 return
             text = self.find_entry.text()
+            self.find_typed(text, self.case_chk.isChecked(), self.regex_chk.isChecked())
             if self.editing():
                 self.update_editor_matches()
                 if text:
