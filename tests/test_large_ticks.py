@@ -323,6 +323,25 @@ class Notes(unittest.TestCase):
         doc.tick(M.text_key(doc.value), line + 2, True, 8)
         self.assertIn("[x] a two", doc.value)
 
+    def test_headings_in_notes(self):
+        """The outline after a tick and after an edit in a footnote, whose own piece isn't rendered again."""
+        text = ("# A\n\na[^n]\n\n[^n]: Note\n\n    ## N1\n\n    - [ ] box\n\n# B\n\nWords to fill a piece.\n\n# C\n\n- [ ] c\n\nend")
+        page = Page(text, 20)
+        doc = Doc(page)
+        doc.win = type("Win", (), {"doc": None})
+        parts = [M.heading_rows(*item[:2], chunk, not start) for item, chunk, start in zip(page.items, page.chunks, page.starts)]
+        for old, new, count in (("[ ] box", "[x] box", 1), ("## N1", "## N2", 1), ("Note\n", "Note\n    more\n", 2), ("[ ] c", "[x] c", 1)):
+            text = text.replace(old, new)
+            ops, *_ = M.large_update_plan(page.chunks, page.refs, text, 20)
+            self.assertEqual(sum(len(new) for _, _, new in ops), count)
+            page.edit(text)
+            for at, size, new in ops:
+                parts[at:at + size] = [M.heading_rows(*page.items[k][:2], page.chunks[k], not k) for k in new]
+            doc.heading_parts = parts
+            doc.chunk_headings(page.starts)
+            self.assertEqual(doc.headings, M.document_headings(text))
+            self.assertEqual(len(doc.headings), 4)
+
     def test_a_file_with_many_pieces(self):
         """An edit must not look for the footnotes of every piece again (5 s for 12 MB)."""
         chunks = ["Text %d[^%d]\n\n[^%d]: Note %d\n" % (n, n, n, n) for n in range(100)]

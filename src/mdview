@@ -4309,14 +4309,7 @@ def note_line(chunks, n):
     """The line of the document that line n of the footnotes at the end (ChunkNotes.tail) comes from, or None."""
     places, first = {}, 0
     for k, chunk in enumerate(chunks):
-        source, defs, _ = scan_notes(chunk, not k)
-        if defs:
-            left, at, lines = source.split("\n"), 0, chunk.split("\n")
-            for label, raw in defs:   # scan_notes leaves empty lines in their place
-                at = next(i for i in range(at, len(lines)) if lines[i] and not left[i])
-                size = raw.count("\n") + 1
-                places[label] = first + at, size
-                at += size
+        places.update((label, (first + a, b - a)) for a, b, label, _ in note_spans(chunk, not k))
         first += chunk.count("\n") + 1
     for start, size in places.values():
         if n < size:
@@ -8454,7 +8447,7 @@ def heading_rows(body, tree, text=None, front=True):
     return rows
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=256)
 def note_spans(text, front=True):
     """[(first line, line after the last one, label, source)] for each footnote that is defined in a text."""
     source, defs, _ = scan_notes(text, front)
