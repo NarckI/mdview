@@ -242,8 +242,19 @@ def finish():
     sys.exit(1 if fails else 0)
 
 
+def big_edit_test(w):
+    from PySide6.QtCore import QTimer
+    from big_edit_checks import big_edit_checks
+
+    def insert(d, at, text):
+        c = QTextCursor(d.editor.document())
+        c.setPosition(at)
+        c.insertText(text)
+    big_edit_checks(w, M, D, check, until, js, insert, lambda d: d.editor.undo(), lambda fn: QTimer.singleShot(10, fn))
+
+
 # Without MDVIEW_QT_PART everything runs in one window. run_all.py runs the parts at the same time:
-# 2 = new_reading_test, comments_test, page_race_test, checkbox_test, leftovers_test and slideshow_test, 1 = the rest.
+# 2 = new_reading_test, comments_test, page_race_test, checkbox_test, leftovers_test, slideshow_test and big_edit_test, 1 = the rest.
 PART = os.environ.get("MDVIEW_QT_PART")
 if PART == "2":
     new_reading_test(w)
@@ -252,6 +263,7 @@ if PART == "2":
     checkbox_test(w)
     leftovers_test(w)
     slideshow_test(w)
+    big_edit_test(w)
     finish()
 
 
@@ -1064,6 +1076,7 @@ if not PART:
     checkbox_test(w)
     leftovers_test(w)
     slideshow_test(w)
+    big_edit_test(w)
 from qt_checks import qt_checks
 qt_checks(w, M, D, check, until, js, pump)
 from github_checks import github_checks

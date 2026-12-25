@@ -2992,8 +2992,21 @@ def lib_js(name):
 
 def footnote_extension():
     """Python-Markdown's footnotes, but one that is defined inside another one doesn't stop the whole document,
-    and is shown."""
-    from markdown.extensions.footnotes import FootnoteExtension
+    and is shown. And several empty lines don't end one, as in a list (else what follows is code in the text)."""
+    from markdown.extensions.footnotes import FootnoteBlockProcessor, FootnoteExtension
+
+    class Blocks(FootnoteBlockProcessor):
+        def detectTabbed(self, blocks):   # those after the first one of a footnote; it takes the ones that start with 4 spaces
+            taken, end = [], 0
+            for k, block in enumerate(blocks):
+                block = block.lstrip("\n")
+                if block.startswith("    "):
+                    taken.append(block)
+                    end = k + 1
+                elif block:
+                    break
+            blocks[:end] = taken
+            return super().detectTabbed(blocks)
 
     class Notes(collections.OrderedDict):
         growing = False
@@ -3010,6 +3023,10 @@ def footnote_extension():
                     known = list(super().keys())
 
     class Footnotes(FootnoteExtension):
+        def extendMarkdown(self, md):
+            super().extendMarkdown(md)
+            md.parser.blockprocessors.register(Blocks(self), "footnote", 17)
+
         def reset(self):
             super().reset()
             self.footnotes = Notes()
@@ -3021,6 +3038,22 @@ def footnote_extension():
             finally:
                 self.footnotes.growing = False
     return Footnotes()
+
+
+@functools.lru_cache(maxsize=None)   # once
+def quick_colours():
+    """Pygments works out the same style sheet again for every code block, which takes longer than colouring a short one."""
+    from pygments.formatters.html import HtmlFormatter
+    make, made = getattr(HtmlFormatter, "_create_stylesheet", None), {}
+
+    def style_sheet(self):
+        key = type(self), self.style, self.classprefix
+        if key not in made:
+            make(self)
+            made[key] = self.ttype2class, self.class2style
+        self.ttype2class, self.class2style = map(dict, made[key])
+    if make:
+        HtmlFormatter._create_stylesheet = style_sheet
 
 
 def render_body(text, front=True, show_front=True, notes=None, tasks=None, marks=None):
@@ -3039,6 +3072,7 @@ def render_body(text, front=True, show_front=True, notes=None, tasks=None, marks
     try:
         import pygments  # noqa: F401
         exts.append("codehilite")
+        quick_colours()
     except ImportError:
         pass
     extension = exts[exts.index("footnotes")] = footnote_extension()
@@ -4017,8 +4051,10 @@ def link_question(url):
 
 
 LARGE_CHARS = 1000000    # above this a file opens in "large file mode"
+QUICK_SWITCH = .0002     # seconds the window waits for a rendering thread at each call to the toolkit (Python: 5 ms, so colouring took 2 s)
 KEEP_HISTORIES = 20      # undo histories kept for files left by a link or in closed tabs
 CHUNK_CHARS = 150000
+LIVE_CHARS = 20000       # the live preview of a longer text is rendered in a thread
 
 
 def render_shell(title, theme, width="normal"):
@@ -5743,10 +5779,12 @@ def scan_tree(text, front=True, show_front=True):
     return ([[0, "table", 0, ""]] if fm and show_front else []) + place(_scan(body, 0, True)), len(lines)
 
 
-def tag_call(text, body=None, doc=None):
-    tree, total = scan_tree(text, show_front=doc is None or doc.win.settings["show_front"])
+def tag_call(text, body=None, doc=None, scan=None):
+    """scan: what scan_tree says about the text, and its text_headings."""
+    (tree, total), rows = scan or (scan_tree(text, show_front=doc is None or doc.win.settings["show_front"]), None)
     if doc is not None:
-        doc.set_headings(text_headings(body, tree, text))
+        doc.drop_live()
+        doc.set_headings(text_headings(body, tree, text) if rows is None else rows)
     return "mdTag(%s,%d);%s" % (json.dumps(tree, separators=(",", ":")), total, doc.task_script(text) if doc else "")
 
 
@@ -7174,7 +7212,7 @@ class UndoStack:
 
 
 # ---------- Markdown syntax colouring for the editor ----------
-HL_MAX_CHARS = 400000     # above this only the lines around the visible part are coloured
+HL_MAX_CHARS = 100000     # above this only the lines around the visible part are coloured
 HL_MARGIN_LINES = 150
 SYN_TAGS = ("md-h", "md-code", "md-fence", "md-quote", "md-marker", "md-link", "md-hr",
             "md-comment", "md-html", "md-bold", "md-italic")
@@ -7303,8 +7341,10 @@ def _inline_spans(ln, base, out):
 
 
 # A blank line and then text at column 0 that is no fence: find_fences starts afresh there, unless it is inside a block.
-# (Not at "1)", which Python-Markdown doesn't see as a list item: what it is depends on the lists above.)
-FRESH_RE = re.compile(r"\n[ \t]*\n(?=\S)(?!\d{1,9}\)|```|~~~)")
+# (Not at "1)", which Python-Markdown doesn't see as a list item: what it is depends on the lists above.) So it does at a
+# "- item" at column 0, which ends all that is open in the items before; a list of 500 KB can be without an empty line.
+FRESH_RE = re.compile(r"\n[ \t]*\n(?=\S)(?!\d{1,9}\)|```|~~~)|\n(?=[*+-][ \t]{1,4}[^\s*+_-])")
+FENCE_SCAN = 100000       # characters to look through for fences while the window waits (30 ms)
 
 
 class FenceMap:
@@ -7315,15 +7355,17 @@ class FenceMap:
         self.ranges = []   # (start of the first line, end of the last line, whether it is in a list) as offsets
         self.loose = []    # (offset, mark, length) of the fences that open nothing because they are never closed
 
-    def update(self, text):
-        """(ranges, their ends) of this text, for window_spans."""
+    def update(self, text, most=float("inf")):
+        """(ranges, their ends) of this text, for window_spans. None, and nothing is changed, if more than `most` characters
+        would have to be scanned for that."""
         if text != self.text:
             at, removed, inserted = text_change(self.text, text)
-            self._rescan(text, at, at + len(removed), at + len(inserted))
+            if not self._rescan(text, at, at + len(removed), at + len(inserted), most):
+                return None
             self.text = text
         return self.ranges, [r[1] for r in self.ranges]
 
-    def _rescan(self, text, at, old_end, new_end):
+    def _rescan(self, text, at, old_end, new_end, most):
         """text[at:new_end] has replaced old_end - at characters: scan from a fresh start before it to one after it."""
         shift, back, a = new_end - old_end, 2000, 0
         while a == 0 and at > back // 8:
@@ -7333,6 +7375,8 @@ class FenceMap:
         after = new_end
         while True:
             b = next((m.end() for m in FRESH_RE.finditer(text, after) if not self._inside(m.end() - shift)), len(text))
+            if b - a > most:
+                return False
             ranges, loose = self._scan(text, a, b)
             close = self._closing(loose, text, b, len(text))
             if close is None:
@@ -7340,13 +7384,16 @@ class FenceMap:
             after = max(close, new_end + 8 * (b - a))
         k = bisect.bisect_left(self.loose, (a,))
         if self._closing(self.loose[:k], text, a, b) is not None:   # the edit closes a fence far above it
+            if len(text) > most:
+                return False
             self.ranges, self.loose = self._scan(text, 0, len(text))
-            return
+            return True
         tail = (b - shift,) if b < len(text) else (len(self.text) + 1,)
         self.ranges = (self.ranges[:bisect.bisect_left(self.ranges, (a,))] + ranges
                        + [(x + shift, y + shift, z) for x, y, z in self.ranges[bisect.bisect_left(self.ranges, tail):]])
         self.loose = (self.loose[:k] + loose
                       + [(x + shift, y, z) for x, y, z in self.loose[bisect.bisect_left(self.loose, tail):]])
+        return True
 
     def _inside(self, at):
         k = bisect.bisect_left(self.ranges, (at,)) - 1
@@ -8968,6 +9015,8 @@ class ReadingDoc:
     caret_opened = None   # the line of the caret when the editor was opened
     pending_place = None
     reading_ready = updating_preview = False
+    planned = ()          # large files: see first_render
+    fence_scan = False    # a thread looks for code in the editor's text (see find_code)
     preview_missed = False   # edits or a reload came while the page was still loading (see page_ready)
     late_scroll = False   # the editor was scrolled while the preview still had the lines from before an edit
 
@@ -9001,6 +9050,7 @@ class ReadingDoc:
     tick_text = None     # the text after the last ticked box, and
     tick_keys = {}       # {text_key: number of the last tick in it} for the versions that differ from it only by ticks
     tick_last = 0        # the number of the last tick the page told us about
+    live_gen = 0         # the render that show_text waits for has this number; others are out of date
     body_memo = (None,), ""   # what page_body rendered last: ((text_key, ...), html)
     tick_undo = tick_redo = frozenset()   # {(undo steps, text_key)} where undo / redo is about a tick
 
@@ -9300,11 +9350,14 @@ class ReadingDoc:
     # Task boxes in the preview. A tick is an ordinary edit; the page's text can be older than ours (see MDT in the page).
     def page_body(self, text):
         """HTML of the text for the page of this tab."""
-        tasks = 0 if self.repo or self.load_failed else text.count("\n") + 1
-        key = text_key(text), self.win.settings["show_front"], tasks
+        key = self.page_key(text)
         if self.body_memo[0] != key:
-            self.body_memo = key, render_body(text, show_front=key[1], tasks=tasks)
+            self.body_memo = key, render_body(text, show_front=key[1], tasks=key[2])
         return self.body_memo[1]
+
+    def page_key(self, text):
+        tasks = 0 if self.repo or self.load_failed else text.count("\n") + 1
+        return text_key(text), self.win.settings["show_front"], tasks
 
     def tick_body(self, was, line, on):
         """The page of the text after a tick without rendering it again, which takes a second for 200 KB."""
@@ -9563,6 +9616,7 @@ class ReadingDoc:
         self.win.update_nav()
 
     def begin_reading(self, path, anchor):
+        self.drop_live()
         self.win.end_slides(self)
         self.reading_ready = False
         self.reading_line = 0
@@ -9660,40 +9714,148 @@ class ReadingDoc:
         if self is self.win.doc:
             self.win.refresh_outline()
 
+    def find_code(self, text):
+        """What fence_map says about the text in the editor, or None: then a thread looks through it, and run_highlight comes
+        again after that."""
+        fences, found = self.fence_map, None
+        if not self.fence_scan:
+            found = fences.update(text, FENCE_SCAN)
+            self.fence_scan = found is None
+
+            def work():
+                try:
+                    fences.update(text)
+                finally:
+                    self.hand_over(done)
+
+            def done():
+                self.fence_scan = False
+                if self in self.win.docs:
+                    self.schedule_highlight(0)
+            if found is None:
+                threading.Thread(target=work, daemon=True).start()
+        return found
+
+    # Large files are rendered in a worker thread, one chunk at a time, so the window stays usable. self.chunks: those on the page,
+    # self.planned: all of the same text (more than those only while the file is shown for the first time).
+    def first_render(self, text):
+        self.drop_live()
+        self.shell_ready, self.queue = False, []
+        self.chunks, self.refs, self.planned = [], doc_refs(text), split_chunks(text)
+        self.heading_parts, self.heading_starts = [], []
+        self.streaming, self.stale = True, False
+        self.reading_ready = False
+        self.render_chunks()
+
+    def update_large(self):
+        """Live preview for large files: render again only the chunks the edits touched, and splice them into the page.
+        While the file is shown for the first time those go first, and then the rest of it."""
+        self.stop_preview_timer()
+        if not self.shell_ready:
+            self.stale = True
+        elif not self.updating_preview:   # else apply_large looks at the text again
+            self.updating_preview = True
+            self.render_chunks(self.current_text())
+
+    def render_chunks(self, text=None):
+        """In a thread: what differs in this text from the one on the page, for apply_large, then the chunks that aren't on it
+        yet, for on_chunk."""
+        self.render_gen += 1   # ends the thread that was at it
+        gen, chunks, refs, shown, streaming = self.render_gen, self.planned, self.refs, len(self.chunks), self.streaming
+        show_front, followed = self.win.settings["show_front"], self.followed()
+
+        def current():
+            return gen == self.render_gen
+
+        def work():
+            try:
+                render()
+            except Exception as e:   # the next edit tries again
+                log_error("Render: " + type(e).__name__)
+                self.hand_over(lambda: current() and self.drop_live())
+
+        def render():
+            plan, done = text is not None and large_update_plan(chunks, refs, text), []
+            if plan:
+                ops, final, starts, total, links = plan
+            else:
+                ops, final, links = [], chunks, refs
+                *starts, total = itertools.accumulate((c.count("\n") + 1 for c in chunks), initial=0)
+            if streaming:   # what isn't on the page yet comes later
+                ops = [(at, min(dele, shown - at), idx) for at, dele, idx in ops if at < shown]
+            elif sum(len(idx) for _, _, idx in ops) > 2:
+                self.hand_over(lambda: current() and self.js("mdStatus('Updating preview...')"))
+            render_item = chunk_renderer(final, links, show_front)
+            for at, dele, idx in ops:
+                items = []
+                for k in idx:
+                    if not current():
+                        return
+                    items.append(render_item(k, starts[k]))
+                done.append([at, dele, items])
+            if text is not None:
+                self.hand_over(lambda: self.apply_large(gen, done if plan else None, starts, total, final, links, followed))
+            for k in range(shown + sum(len(idx) - dele for _, dele, idx in ops), len(final)) if streaming else ():
+                if not current():
+                    return
+                self.hand_over(functools.partial(self.on_chunk, gen, final[k], render_item(k, starts[k]), k + 1, len(final), total))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_chunk(self, gen, chunk, item, i, n, total):
+        if gen == self.render_gen:
+            self.queue.append((chunk, item, i, n, total))
+            self.flush_chunks()
+
     def flush_chunks(self):
         if not self.shell_ready or not self.large:   # another, smaller text took its place meanwhile
             return
         for chunk, item, i, n, total in self.queue:
-            msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
-            self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(msg)))
+            self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(self.progress(i, n))))
             self.chunks.append(chunk)
             self.heading_parts.append(heading_rows(*item[:2], chunk, not self.heading_starts))
             self.heading_starts.append(item[2])
             if i == n:
-                self.chunk_headings(self.heading_starts)
-                self.js(self.task_script("\n".join(self.chunks)))
-                self.page_ready()
-                self.streaming = False
-                if self.stale:   # edited while the first render was still running
-                    self.stale = False
-                    self.update_large()
+                self.all_shown()
         self.queue = []
+        if self.stale:   # edited while the empty page was still loading
+            self.stale = False
+            self.update_large()
 
-    def apply_large(self, gen, ops, starts, total, final, refs):
+    @staticmethod
+    def progress(i, n):
+        return "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
+
+    def all_shown(self):
+        """The last chunk is on the page for the first time."""
+        self.chunk_headings(self.heading_starts)
+        self.js(self.task_script("\n".join(self.chunks)))
+        self.page_ready()
+        self.streaming = False
+
+    def apply_large(self, gen, ops, starts, total, final, refs, followed=()):
+        """ops: None if the page has this text already."""
         if gen == self.render_gen and self.large:
             self.updating_preview = False
             text = "\n".join(final)
-            self.js("%smdSplices(%s,%s,%d,'');%s" % (self.change_script(text), json.dumps(ops), json.dumps(starts), total,
-                                                     self.task_script(text)))
-            self.chunks, self.refs = final, refs
-            chunk_at = dict(zip(starts, final))
-            for at, count, items in ops:
-                self.heading_parts[at:at + count] = [heading_rows(body, tree, chunk_at[line], not line) for body, tree, line in items]
-            self.chunk_headings(starts)
-            if not self.preview_busy() and self.current_text() != text:   # edited and undone meanwhile
+            if ops is not None and (self.streaming or not self.overtaken(text, followed)):
+                self.splice_chunks(ops, starts, total, final, refs, text)
+            if not self.preview_busy() and self.current_text() != text:   # typed meanwhile, or undone
                 self.update_large()
             self.catch_up_scroll()
-        return False
+
+    def splice_chunks(self, ops, starts, total, final, refs, text):
+        begin = len(self.chunks) + sum(len(items) - count for _, count, items in ops)
+        before, after = ("", "") if self.streaming else (self.change_script(text), self.task_script(text))
+        self.js("%smdSplices(%s,%s,%d,%s);%s" % (before, json.dumps(ops), json.dumps(starts), total,
+                                                 json.dumps(self.progress(begin, len(final))), after))
+        self.chunks, self.planned, self.refs, self.heading_starts = final[:begin], final, refs, starts[:begin]
+        chunk_at = dict(zip(starts, final))
+        for at, count, items in ops:
+            self.heading_parts[at:at + count] = [heading_rows(body, tree, chunk_at[line], not line) for body, tree, line in items]
+        if not self.streaming:
+            self.chunk_headings(starts)
+        elif begin == len(final):   # the edit removed all that was still to come
+            self.all_shown()
 
     def chunk_headings(self, starts):
         rows = [(level, title, slug, line if isinstance(line, str) else start + line)
@@ -9701,12 +9863,57 @@ class ReadingDoc:
                 for level, title, slug, line in rows]
         self.set_headings(place_notes(rows, self.chunks, starts))
 
-    def live_html(self, text, body=None):
+    def show_text(self, text):
+        """Live preview of a file that isn't in chunks. A long text is rendered in a thread, one at a time: the page follows
+        with that, and then with what was typed meanwhile."""
+        if len(text) <= LIVE_CHARS or not self.reading_ready:
+            return self.live_html(text)
+        if self.updating_preview:
+            return
+        gen, key, memo, followed = self.live_gen, self.page_key(text), self.body_memo, self.followed()
+        self.updating_preview = True
+
+        def work():
+            body = scan = None
+            try:
+                body = memo[1] if memo[0] == key else render_body(text, show_front=key[1], tasks=key[2])
+                tree, total = scan_tree(text, show_front=key[1])
+                scan = (tree, total), text_headings(body, tree, text)
+            finally:
+                self.hand_over(lambda: done(body, scan))
+
+        def done(body, scan):
+            if gen != self.live_gen:
+                return
+            self.updating_preview = False
+            if scan is None or key != self.page_key(text):   # it failed: once more here, as for a short text
+                return self.live_html(text)
+            if not self.overtaken(text, followed):
+                self.body_memo = key, body
+                self.live_html(text, body, scan)
+            if not self.preview_busy() and self.current_text() != text:
+                self.live_preview()
+        threading.Thread(target=work, daemon=True).start()
+
+    def followed(self):
+        """What moves along with the text, and only forward: a render of an older text must not take it back."""
+        return self.comment_text, self.changes
+
+    def overtaken(self, text, followed):
+        """Whether marks or comments went on to a newer text (saved, loaded again) since `followed`, while this one was rendered."""
+        return any(a is not b for a, b in zip(followed, self.followed())) and text != self.current_text()
+
+    def drop_live(self):
+        """The page gets another text: a render of show_text that isn't ready comes too late."""
+        self.live_gen += 1
+        self.updating_preview = False
+
+    def live_html(self, text, body=None, scan=None):
         if not self.reading_ready:
             self.preview_missed = True
         if body is None:
             body = self.page_body(text)
-        tag = self.change_script(text) + tag_call(text, body, self)
+        tag = self.change_script(text) + tag_call(text, body, self, scan)
         if self.repo:
             tag += repo_script(list(self.repo_images.items()))
         self.js("var a=mdArticle(); if(a){mdSet(a,%s);%s}"
@@ -10903,7 +11110,7 @@ class ReadingWindow:
                 line = fm[1]
         line = max(0, min(line, text.count("\n")))
         headings = d.headings
-        if self.editing() and d.preview_busy() and not d.large:
+        if self.editing() and (d.preview_busy() or d.updating_preview) and not d.large:
             headings = document_headings(text)
         self.history_store.toggle(d.path, line, bookmark_label(text, headings, line))
 
@@ -11193,6 +11400,7 @@ def run(argv, server=None):
     except ValueError:
         gi.require_version("WebKit2", "4.0")
     from gi.repository import Gdk, Gio, GLib, Gtk, Pango, WebKit2
+    sys.setswitchinterval(QUICK_SWITCH)
 
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
     RUNNING = file_digest(os.path.realpath(__file__))   # what this process was started from
@@ -11263,7 +11471,7 @@ def run(argv, server=None):
             self.hist = UndoStack()
             self.large, self.ready, self.text_cache = False, True, ""   # large-file mode: buffer loads on demand
             self.render_gen, self.shell_ready, self.queue = 0, False, []
-            self.chunks, self.refs = [], ""   # large files: the chunks on screen (see update_large)
+            self.chunks, self.refs = [], ""   # large files: the chunks on screen (see first_render)
             self.streaming = self.stale = False
             self.fence_map = FenceMap()
             self.fences = self.fence_ends = None   # what it says about the text; None after an edit
@@ -11286,6 +11494,7 @@ def run(argv, server=None):
             self.editor.get_style_context().add_provider(self.zoom_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.editor.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
             self.editor.connect("scroll-event", win.on_zoom_scroll)   # Ctrl+scroll zooms
+            self.editor.connect("draw", self.measure_ahead)
             self.buffer = self.editor.get_buffer()
             for name in SYN_TAGS:
                 self.buffer.create_tag(name)
@@ -11296,6 +11505,7 @@ def run(argv, server=None):
             # created last so a find match is drawn on top of the syntax colours
             self.match_tag = self.buffer.create_tag("match", background="#ffe14d", foreground="#000000")
             self.cur_tag = self.buffer.create_tag("match-cur", background="#ff7a00", foreground="#ffffff")
+            self.measure_tag = self.buffer.create_tag("measure", weight=Pango.Weight.NORMAL)   # see measure_ahead
             self.apply_palette(win.is_dark())
             self.buffer.connect("changed", self.on_changed)
             self.buffer.connect("begin-user-action", lambda b: self.hist.begin())
@@ -11358,6 +11568,22 @@ def run(argv, server=None):
         def text(self):
             return self.buffer.get_text(*self.buffer.get_bounds(), True)
 
+        def measure_ahead(self, editor, cr):
+            """Before each drawing. GTK measures the lines in view and the others when there is time; until then they have no
+            height. It also draws a little below the view, and if that comes to unmeasured lines, it lays out all of them for
+            nothing: 4 s for 5 MB. So have it measure two screens more, which it does before it scrolls to a mark."""
+            rect = editor.get_visible_rect()
+            top = editor.get_line_at_y(rect.y)[0]
+            if editor.get_line_at_y(rect.y + rect.height + 200)[0].get_line() - top.get_line() > max(200, rect.height):
+                end = top.copy()
+                end.forward_char()
+                mark = self.buffer.create_mark(None, top, True)
+                editor.scroll_to_mark(mark, 0, False, 0, 0)   # already in view
+                self.buffer.delete_mark(mark)
+                self.buffer.apply_tag(self.measure_tag, top, end)   # else it only measures later
+                self.buffer.remove_tag(self.measure_tag, top, end)
+            return False
+
         def defer_files(self, editor, context, x, y, time, signal):
             # Bypass GtkTextView's default text insertion for URI lists only.
             if Gtk.targets_include_uri(context.list_targets()):
@@ -11388,6 +11614,7 @@ def run(argv, server=None):
             self.loading = False
             self.hist.clear()
             self.dirty = False
+            self.drop_live()
             self.update_label()
             self.shown = self.path
             self.open_comments("", object())   # in memory until it has a file
@@ -11415,6 +11642,7 @@ def run(argv, server=None):
                     GLib.source_remove(sid)
             self.preview_id = self.hl_id = 0
             self.render_gen += 1   # stops a background render of a large file
+            self.drop_live()
             self.paned.destroy()   # ends the web process of the page: the signal handlers keep this object alive
 
         # ---------- editor colouring ----------
@@ -11432,10 +11660,13 @@ def run(argv, server=None):
             if buf.get_char_count() > HL_MAX_CHARS:
                 return self.highlight_window()
             start, end = buf.get_bounds()
+            text = buf.get_text(start, end, True)
+            found = self.find_code(text)
+            if not found:
+                return False
             for name in SYN_TAGS:
                 buf.remove_tag_by_name(name, start, end)
-            text = buf.get_text(start, end, True)
-            for name, a, b in window_spans(text, 0, *self.fence_map.update(text))[:30000]:
+            for name, a, b in window_spans(text, 0, *found)[:30000]:
                 buf.apply_tag_by_name(name, buf.get_iter_at_offset(a), buf.get_iter_at_offset(b))
             return False
 
@@ -11443,7 +11674,10 @@ def run(argv, server=None):
             """Long documents: colour only the lines around the visible part (again on scroll)."""
             buf = self.buffer
             if self.fences is None:
-                self.fences, self.fence_ends = self.fence_map.update(buf.get_text(*buf.get_bounds(), True))
+                found = self.find_code(buf.get_text(*buf.get_bounds(), True))
+                if not found:
+                    return False
+                self.fences, self.fence_ends = found
             rect = self.editor.get_visible_rect()
             top = self.editor.get_line_at_y(rect.y)[0].get_line()
             bot = self.editor.get_line_at_y(rect.y + rect.height)[0].get_line()
@@ -11482,10 +11716,15 @@ def run(argv, server=None):
             if self.preview_id:
                 GLib.source_remove(self.preview_id)
             if self.large:   # only the chunks around the edit are rendered again
-                self.preview_id = GLib.timeout_add(400, self.update_large)
+                self.preview_id = GLib.timeout_add(400, self.on_preview_timer)
             else:
                 self.preview_id = GLib.timeout_add(250, self.live_preview)
             self.schedule_highlight(150)
+
+        def on_preview_timer(self):
+            self.preview_id = 0
+            self.update_large()
+            return False
 
         def undo_depth(self):
             return len(self.hist.undo)
@@ -11527,8 +11766,7 @@ def run(argv, server=None):
 
         def live_preview(self):  # swap the rendered body in place so scroll position is kept
             self.preview_id = 0
-            text = self.buffer.get_text(*self.buffer.get_bounds(), True)
-            self.live_html(text)
+            self.show_text(self.text())
             return False
 
         def replace_text(self, text):
@@ -11692,71 +11930,18 @@ def run(argv, server=None):
 
         # ---------- large files: rendered in chunks, updated piece by piece ----------
         def start_render(self, text):
-            """Render in a worker thread, one chunk at a time, so the window stays usable."""
-            self.render_gen += 1
-            gen = self.render_gen
-            self.shell_ready, self.queue = False, []
-            self.chunks, self.refs = [], doc_refs(text)
-            self.heading_parts, self.heading_starts = [], []
-            self.streaming, self.stale = True, False
-            self.reading_ready = self.updating_preview = False
+            """Show a large file on an empty page, piece by piece."""
+            self.first_render(text)
             self.view.load_html(render_shell(self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
-            chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
-            show_front = self.win.settings["show_front"]
+        def hand_over(self, fn):
+            """Run it on the main thread, before the editor goes on measuring its lines."""
+            GLib.idle_add(lambda: fn() and False, priority=GLib.PRIORITY_DEFAULT)
 
-            def work():
-                render_item = chunk_renderer(chunks, refs, show_front)
-                line = 0
-                for i, chunk in enumerate(chunks, 1):
-                    if gen != self.render_gen:
-                        return
-                    item = render_item(i - 1, line)
-                    GLib.idle_add(self.on_chunk, gen, chunk, item, i, len(chunks), total,
-                                  priority=GLib.PRIORITY_DEFAULT)
-                    line += chunk.count("\n") + 1
-            threading.Thread(target=work, daemon=True).start()
-
-        def on_chunk(self, gen, chunk, item, i, n, total):
-            if gen == self.render_gen:
-                self.queue.append((chunk, item, i, n, total))
-                self.flush_chunks()
-            return False
-
-        def update_large(self):
-            """Live preview for large files: render again only the chunks the edits touched (in a
-            worker thread) and splice them into the page."""
-            self.preview_id = 0
-            if self.streaming or not self.shell_ready:
-                self.stale = True
-                return False
-            text = self.buffer.get_text(*self.buffer.get_bounds(), True) if self.ready else self.text_cache
-            plan = large_update_plan(self.chunks, self.refs, text)
-            if plan is None:
-                return False
-            self.updating_preview = True
-            ops, final, starts, total, refs = plan
-            self.render_gen += 1
-            gen = self.render_gen
-            if sum(len(o[2]) for o in ops) > 2:
-                self.js("mdStatus('Updating preview...')")
-
-            show_front = self.win.settings["show_front"]
-
-            def work():
-                render_item = chunk_renderer(final, refs, show_front)
-                done = []
-                for at, dele, idx in ops:
-                    items = []
-                    for k in idx:
-                        if gen != self.render_gen:
-                            return
-                        items.append(render_item(k, starts[k]))
-                    done.append([at, dele, items])
-                GLib.idle_add(self.apply_large, gen, done, starts, total, final, refs,
-                              priority=GLib.PRIORITY_DEFAULT)
-            threading.Thread(target=work, daemon=True).start()
-            return False
+        def stop_preview_timer(self):
+            if self.preview_id:
+                GLib.source_remove(self.preview_id)
+                self.preview_id = 0
 
         def end_page(self):
             """on_page_crash follows."""
@@ -13990,6 +14175,7 @@ def run_qt(argv, single=False):
                                    QMainWindow, QMenu, QMessageBox, QPlainTextDocumentLayout, QPlainTextEdit,
                                    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QTabBar,
                                    QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
+    sys.setswitchinterval(QUICK_SWITCH)
 
     MAC = sys.platform == "darwin"
     LABELS = {"auto": "◐ Auto", "light": "☀ Light", "dark": "🌙 Dark"}
@@ -14297,7 +14483,7 @@ def run_qt(argv, single=False):
             self.lock, self.lock_until = None, 0.0
             self.large, self.ready, self.text_cache = False, True, ""   # large-file mode: buffer loads on demand
             self.render_gen, self.shell_ready, self.queue = 0, False, []
-            self.chunks, self.refs = [], ""   # large files: the chunks on screen (see update_large)
+            self.chunks, self.refs = [], ""   # large files: the chunks on screen (see first_render)
             self.streaming = self.stale = False
             self.fence_map = FenceMap()
             self.fences = self.fence_ends = self.line_starts = None   # caches for windowed colouring
@@ -14461,6 +14647,7 @@ def run_qt(argv, single=False):
             self.preview_timer.stop()
             self.hl_timer.stop()
             self.render_gen += 1   # stops a background render of a large file
+            self.drop_live()
 
         # ---------- editor colouring ----------
         def apply_palette(self, dark):
@@ -14501,7 +14688,10 @@ def run_qt(argv, single=False):
             text = self.text()
             if len(text) > HL_MAX_CHARS:
                 return self.highlight_window(text)
-            spans = window_spans(text, 0, *self.fence_map.update(text))[:30000]
+            found = self.find_code(text)
+            if not found:
+                return
+            spans = window_spans(text, 0, *found)[:30000]
             self.apply_hl(spans_by_line(text, spans, 0, 0), 0, self.editor.document().blockCount())
 
         def highlight_window(self, text=None):
@@ -14509,7 +14699,10 @@ def run_qt(argv, single=False):
             doc, ed = self.editor.document(), self.editor
             if self.fences is None or self.line_starts is None:
                 text = text if text is not None else self.text()
-                self.fences, self.fence_ends = self.fence_map.update(text)
+                found = self.find_code(text)
+                if not found:
+                    return
+                self.fences, self.fence_ends = found
                 self.line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
             top = ed.firstVisibleBlock().blockNumber()
             bot = ed.cursorForPosition(QPoint(0, max(0, ed.viewport().height() - 1))).blockNumber()
@@ -14569,8 +14762,7 @@ def run_qt(argv, single=False):
 
         def live_preview(self, text=None):  # swap the rendered body in place so scroll position is kept
             self.preview_timer.stop()
-            text = self.text() if text is None else text
-            self.live_html(text)
+            self.show_text(self.text() if text is None else text)
 
         def replace_text(self, text):
             """Change the editor's text to `text` as one undoable step (a reload from disk), touching
@@ -14717,67 +14909,16 @@ def run_qt(argv, single=False):
 
         # ---------- large files: rendered in chunks, updated piece by piece ----------
         def start_render(self, text):
-            """Render in a worker thread, one chunk at a time, so the window stays usable."""
-            self.render_gen += 1
-            gen = self.render_gen
-            self.shell_ready, self.queue = False, []
-            self.chunks, self.refs = [], doc_refs(text)
-            self.heading_parts, self.heading_starts = [], []
-            self.streaming, self.stale = True, False
+            """Show a large file on an empty page, piece by piece."""
             self.pending_text, self.page_lost = None, False
-            self.reading_ready = self.updating_preview = False
+            self.first_render(text)
             self.view.setHtml(render_shell(self.title(), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
-            chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
-            show_front = self.win.settings["show_front"]
+        def hand_over(self, fn):
+            RELAY.call.emit(fn)
 
-            def work():
-                render_item = chunk_renderer(chunks, refs, show_front)
-                line = 0
-                for i, chunk in enumerate(chunks, 1):
-                    if gen != self.render_gen:
-                        return
-                    item = render_item(i - 1, line)
-                    RELAY.call.emit(lambda a=(gen, chunk, item, i, len(chunks), total): self.on_chunk(*a))
-                    line += chunk.count("\n") + 1
-            threading.Thread(target=work, daemon=True).start()
-
-        def on_chunk(self, gen, chunk, item, i, n, total):
-            if gen == self.render_gen:
-                self.queue.append((chunk, item, i, n, total))
-                self.flush_chunks()
-
-        def update_large(self):
-            """Live preview for large files: render again only the chunks the edits touched."""
+        def stop_preview_timer(self):
             self.preview_timer.stop()
-            if self.streaming or not self.shell_ready:
-                self.stale = True
-                return
-            text = self.text() if self.ready else self.text_cache
-            plan = large_update_plan(self.chunks, self.refs, text)
-            if plan is None:
-                return
-            self.updating_preview = True
-            ops, final, starts, total, refs = plan
-            self.render_gen += 1
-            gen = self.render_gen
-            if sum(len(o[2]) for o in ops) > 2:
-                self.js("mdStatus('Updating preview...')")
-
-            show_front = self.win.settings["show_front"]
-
-            def work():
-                render_item = chunk_renderer(final, refs, show_front)
-                done = []
-                for at, dele, idx in ops:
-                    items = []
-                    for k in idx:
-                        if gen != self.render_gen:
-                            return
-                        items.append(render_item(k, starts[k]))
-                    done.append([at, dele, items])
-                RELAY.call.emit(lambda: self.apply_large(gen, done, starts, total, final, refs))
-            threading.Thread(target=work, daemon=True).start()
 
         def watch_input(self):
             fp = self.view.focusProxy()
