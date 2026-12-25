@@ -336,23 +336,23 @@ function mdTaskCovered(box, x, y) {
     if (now.pointerEvents !== 'none' && now.interactivity !== 'inert') return;
     var d = Object.getOwnPropertyDescriptor((el instanceof SVGElement ? SVGElement : HTMLElement).prototype, 'style'), css;
     try { css = d.get.call(el); } catch (e) { return; }   /* a formula in MathML */
-    ['pointer-events', 'interactivity'].forEach(function (name) {
-      changed.push([css, css.getPropertyValue(name), css.getPropertyPriority(name), name]);
-      css.setProperty(name, 'auto', 'important');
-    });
+    changed.push([css, css.cssText]);
+    css.setProperty('transition', 'none', 'important');   /* it could keep the old value for hours */
+    css.setProperty('pointer-events', 'auto', 'important');
+    css.setProperty('interactivity', 'auto', 'important');
   });
   /* The same for words of ::before and ::after. Their style can't be set on an element, but of !important rules those in the
      first @layer win. Its name is random, so that no rule of the document is in it. */
   if (from === '*') {
     sheet = DOM.createElement(document, 'style');
     sheet.textContent = '@layer md' + Math.random().toString(36).slice(2) +
-                        '{article *::before,article *::after{pointer-events:auto!important;interactivity:auto!important}}';
+                        '{*::before,*::after{transition:none!important;pointer-events:auto!important;interactivity:auto!important}}';
     DOM.insertBefore(DOM.firstChild(MDROOT), sheet, DOM.firstChild(DOM.firstChild(MDROOT)));
   }
   if (!changed.length && !sheet) return false;
   top = DOM.elementFromPoint(document, x, y);
   if (sheet) sheet.remove();
-  changed.forEach(function (c) { if (c[1]) c[0].setProperty(c[3], c[1], c[2]); else c[0].removeProperty(c[3]); });
+  changed.forEach(function (c) { c[0].cssText = c[1]; });
   return top !== box;
 }
 window.addEventListener('mousedown', function (e) {
@@ -9325,7 +9325,7 @@ class ReadingDoc:
         if key is None:
             return
         if text is None:   # a large file that isn't complete in the page yet
-            text = self.comment_text
+            text = "\n".join(self.planned) if self.large and self.streaming else self.comment_text
         if op == "keys":
             self.card_keys = here and msg["on"]
         elif op == "copy":
@@ -9901,15 +9901,17 @@ class ReadingDoc:
         if gen == self.render_gen and self.large:
             self.updating_preview = False
             text = "\n".join(final)
-            if ops is not None and (self.streaming or not self.overtaken(text, followed)):
-                self.splice_chunks(ops, starts, total, final, refs, text)
+            if ops is not None:
+                self.splice_chunks(ops, starts, total, final, refs, text, followed)
+            elif not self.streaming:
+                self.js(self.task_script(text))   # a tick was undone before it was rendered
             if not self.preview_busy() and self.current_text() != text:   # typed meanwhile, or undone
                 self.update_large()
             self.catch_up_scroll()
 
-    def splice_chunks(self, ops, starts, total, final, refs, text):
+    def splice_chunks(self, ops, starts, total, final, refs, text, followed=()):
         begin = len(self.chunks) + sum(len(items) - count for _, count, items in ops)
-        before, after = ("", "") if self.streaming else (self.change_script(text), self.task_script(text))
+        before, after = ("", "") if self.streaming else (self.marks_script(text, followed), self.task_script(text))
         self.js("%smdSplices(%s,%s,%d,%s);%s" % (before, json.dumps(ops), json.dumps(starts), total,
                                                  json.dumps(self.progress(begin, len(final))), after))
         self.chunks, self.planned, self.refs, self.heading_starts = final[:begin], final, refs, starts[:begin]
@@ -9952,9 +9954,8 @@ class ReadingDoc:
             self.updating_preview = False
             if scan is None or key != self.page_key(text):   # it failed: once more here, as for a short text
                 return self.live_html(text)
-            if not self.overtaken(text, followed):
-                self.body_memo = key, body
-                self.live_html(text, body, scan)
+            self.body_memo = key, body
+            self.live_html(text, body, scan, followed)
             if not self.preview_busy() and self.current_text() != text:
                 self.live_preview()
         threading.Thread(target=work, daemon=True).start()
@@ -9967,17 +9968,26 @@ class ReadingDoc:
         """Whether marks or comments went on to a newer text (saved, loaded again) since `followed`, while this one was rendered."""
         return any(a is not b for a, b in zip(followed, self.followed())) and text != self.current_text()
 
+    def marks_script(self, text, followed):
+        """change_script for a render that was started when `followed` was. If it was overtaken, the page still shows it, or it
+        would never follow a file that is written to all the time; the marks and comments kept here stay with the newer text."""
+        kept = self.overtaken(text, followed) and (self.changes, self.comments, self.draft, self.comment_text)
+        script = self.change_script(text)
+        if kept:
+            self.changes, self.comments, self.draft, self.comment_text = kept
+        return script
+
     def drop_live(self):
         """The page gets another text: a render of show_text that isn't ready comes too late."""
         self.live_gen += 1
         self.updating_preview = False
 
-    def live_html(self, text, body=None, scan=None):
+    def live_html(self, text, body=None, scan=None, followed=()):
         if not self.reading_ready:
             self.preview_missed = True
         if body is None:
             body = self.page_body(text)
-        tag = self.change_script(text) + tag_call(text, body, self, scan)
+        tag = self.marks_script(text, followed) + tag_call(text, body, self, scan)
         if self.repo:
             tag += repo_script(list(self.repo_images.items()))
         self.js("var a=mdArticle(); if(a){mdSet(a,%s);%s}"

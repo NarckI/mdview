@@ -103,6 +103,27 @@ def pseudo_box_checks(w, M, folder, check, until, js, click):
     with patch.object(w, "confirm_discard", lambda d: True):
         w.close_doc(d)
 
+    # The same words from elsewhere on the page, and with a transition that keeps pointer-events as they were for long
+    words = ("content:'click here to go on, please'; position:absolute; left:0; top:0; width:900px; height:700px; background:#fff; z-index:5;"
+             " pointer-events:none!important;")
+    late = " transition:pointer-events 1000s allow-discrete;"
+    for n, (what, css) in enumerate((("body::after", "body::after{%s}" % words), ("html::before", "html::before{%s}" % words),
+                                     ("::after with a transition", "#lure::after{%s%s}" % (words, late)),
+                                     ("an element with a transition", "#lure{%s%s}" % (words, late)))):
+        path = os.path.join(folder, "small-covered-%d.md" % n)
+        text = "<style>%s</style>\n\n# T\n\n<div id=\"lure\" style=\"color:red\">x</div>\n\n- [ ] hidden\n" % css
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        d = w.open_path(path)
+        until(lambda: d.reading_ready and js(d, "return !!MDT.key") is True, 20)
+        click(d, *spot(0))
+        until(lambda: False, .5)
+        check(d.text() == text and not d.dirty, "small: nor on %s" % what)
+        check(js(d, "return document.getElementById('lure').getAttribute('style').replace(/[ ;]/g, '')") == "color:red",
+              "small: the element's own style is as before")
+        with patch.object(w, "confirm_discard", lambda d: True):
+            w.close_doc(d)
+
 
 def foreign_window_checks(w, M, src, folder, check, until):
     """Qt: a launch that finds somebody else's window (see foreign_server) sends it nothing and opens its own."""
