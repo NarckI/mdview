@@ -4606,6 +4606,67 @@ def decode_doc(data):
     return text, fmt
 
 
+# ---------- text piped in (mdview -) ----------
+STDIN_MAX = 64 << 20   # bytes. Files have no limit, but a pipe may never end
+
+
+class Piped(NamedTuple):
+    """What came in on standard input. It stands among the files of a launch, in the place of the "-"."""
+    data: bytes
+    folder: str   # the shell's: relative links and pictures start there ("" if unknown)
+
+
+def read_stdin():
+    """All of standard input: (Piped, "") or (None, why there is nothing to show)."""
+    stdin = sys.stdin
+    if stdin is None:   # closed, or a Windows build that was started without one
+        return None, "there is no standard input to read"
+    try:
+        if stdin.isatty():
+            end = "Ctrl+Z and Enter" if sys.platform == "win32" else "Ctrl+D"
+            sys.stderr.write(f"mdview: reading Markdown from the terminal; finish with {end} on a new line\n")
+            sys.stderr.flush()
+        elif sys.platform != "win32":
+            os.set_blocking(stdin.fileno(), True)   # some programs leave a shared pipe non-blocking
+        data = stdin.buffer.read(STDIN_MAX + 1)
+    except (OSError, ValueError) as e:
+        return None, f"could not read standard input: {getattr(e, 'strerror', None) or e}"
+    if len(data) > STDIN_MAX:
+        return None, f"standard input is over {STDIN_MAX >> 20} MB; save it to a file and open that"
+    if not decode_piped(data)[0].strip():
+        return None, "standard input was empty"
+    try:
+        return Piped(data, os.getcwd()), ""
+    except OSError:   # the folder is gone
+        return Piped(data, ""), ""
+
+
+def decode_piped(data):
+    """decode_doc, but text cut off in the middle of a UTF-16 or UTF-8 character shows what there is."""
+    try:
+        return decode_doc(data)
+    except UnicodeDecodeError:   # only after a byte-order mark: the other encodings take anything
+        encoding, marker = next((e, m) for e, m in DOC_BOMS.items() if data.startswith(m))
+        return decode_doc(marker + data[len(marker):].decode(encoding, "replace").encode(encoding))
+
+
+def piped_name(text):
+    """Tab name of a piped text, which Save suggests as its file name: the first heading, else "stdin"."""
+    start = text[:20000]
+    if len(text) > len(start):
+        start = start[:start.rfind("\n") + 1] or start
+    label = next((row[1] for row in document_headings(start) if row[1] != "§"), "")
+    label = "".join(c if c.isprintable() else " " for c in INVISIBLE_RE.sub("", label))
+    name = " ".join(re.sub(r'[\\/:*?"<>|]', " ", label).split())
+    if len(name) > 60:
+        name = name[:61].rsplit(" ", 1)[0][:60]
+    if name.lower().endswith(MD_EXTS):
+        name = os.path.splitext(name)[0]
+    name = name.strip(" .-~")
+    # Windows keeps these names for devices, whatever comes after a dot
+    return "stdin" if not name or re.match(r"(?i)(con|prn|aux|nul|com\d|lpt\d) *(\.|$)", name) else name
+
+
 def write_doc(path, text, fmt):
     encoding = fmt["encoding"]
     if fmt.get("nul"):
@@ -7252,7 +7313,7 @@ def dropped_paths(uris):
 
 
 def export_name(doc):
-    return os.path.splitext(doc.path)[0] + ".html" if doc.path else os.path.join(start_dir(), doc.untitled + ".html")
+    return os.path.splitext(doc.path)[0] + ".html" if doc.path else os.path.join(doc_folder(doc), doc.untitled + ".html")
 
 
 def docx_name(doc):
@@ -7275,7 +7336,7 @@ def write_docx_export(win, doc, dest):
         if same_source(doc.path, dest):
             return win.message("Choose a different name to avoid overwriting the source file.")
         text = doc.text() if doc.ready else doc.text_cache
-        base = os.path.dirname(doc.path) if doc.path else start_dir()
+        base = doc_folder(doc)
         check_writable(dest)
         write_atomic(dest, export_docx(text, doc.title(), None if getattr(doc, "repo", None) else base, win.settings["show_front"]))
     except Exception as exc:
@@ -7296,6 +7357,11 @@ def write_export(win, doc, dest):
         write_doc(dest, export_html(text, doc.title(), win.theme, win.settings["preview_width"], win.settings["show_front"]), DEFAULT_FMT)
     except Exception as exc:
         win.message(f"Could not export HTML: {exc}")
+
+
+def doc_folder(doc):
+    """Where the relative links of a document start, and what Save shows first."""
+    return os.path.dirname(doc.path) if doc.path else getattr(doc, "shell_folder", "") or start_dir()
 
 
 def start_dir():
@@ -8790,6 +8856,7 @@ class ReadingDoc:
     late_scroll = False   # the editor was scrolled while the preview still had the lines from before an edit
 
     repo = repo_path = None
+    shell_folder = ""  # a piped text: the folder of the shell it came from
     failed_text = ""   # the generated "Cannot open file" page, so recovered edits can be told apart
     hl_missed = False    # a large text wasn't coloured, because its editor is hidden
     disk_newer = False   # another program changed the file while this tab has unsaved edits (tab shows a warning)
@@ -9224,6 +9291,7 @@ class ReadingDoc:
 
     def save(self, save_as=False):
         # A large file still in preview mode keeps its text aside (not ready): Save As copies that.
+        save_as = save_as or not self.path
         if self.loading or not (self.ready or save_as):
             return
         if self.repo:
@@ -9231,7 +9299,7 @@ class ReadingDoc:
         if self.load_failed and (not save_as or not self.dirty or not self.has_recovery_text()):
             self.win.message("This file could not be opened, so mdview won't save over it.")
             return
-        dest = self.save_name() if save_as or not self.path else self.path
+        dest = self.save_name() if save_as else self.path
         if not dest:
             return
         # A clean tab can auto-reload while the file chooser is open.
@@ -10556,7 +10624,25 @@ class ReadingWindow:
                 self.expand_branch(self.folder_nodes[parent])
         self.select_tree_row(self.folder_nodes.get(path))
 
+    def open_piped(self, piped):
+        """Text piped in: a tab without a file, which only Save puts on disk."""
+        text, fmt = decode_piped(piped.data)
+        self.end_slides()
+        name, n, taken = piped_name(text), 1, {d.title() for d in self.docs}
+        d = self.add_doc()
+        d.untitled = name
+        while d.untitled in taken:
+            n += 1
+            d.untitled = f"{name}-{n}"
+        d.shell_folder = piped.folder
+        d.show_piped(text, fmt)
+        if self.settings["open_in_edit"] and d is self.doc:
+            self.set_editing(True)
+        return d
+
     def open_argument(self, path):
+        if isinstance(path, Piped):
+            return self.open_piped(path)
         ap = os.path.abspath(path)
         if os.path.isdir(ap):
             self.open_folder(ap)
@@ -11164,7 +11250,7 @@ def run(argv, server=None):
         def base_uri(self):
             if self.path:
                 return Gio.File.new_for_path(self.path).get_uri()
-            return Gio.File.new_for_path(start_dir()).get_uri().rstrip("/") + "/"
+            return Gio.File.new_for_path(doc_folder(self)).get_uri().rstrip("/") + "/"
 
         def new_blank(self, path=None):
             """An empty document. Without a path, the first save asks for a name; with one, the file
@@ -11183,6 +11269,18 @@ def run(argv, server=None):
             self.open_comments("", object())   # in memory until it has a file
             self.reading_ready = self.updating_preview = False
             self.view.load_html(render("", self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
+
+        def show_piped(self, text, fmt):
+            """Text without a file, in the preview: unsaved, like something typed into a new document."""
+            self.fmt, self.dirty = fmt, True
+            self.open_comments(text, object())
+            self.large, self.ready, self.text_cache = len(text) > LARGE_CHARS, False, text
+            if self.large:   # the editor gets it when it is needed, as in load
+                self.update_label()
+                self.start_render(text)
+            else:
+                self.ensure_buffer()
+                self.view.load_html(render(text, self.title(), self.win.theme, self.win.settings["preview_width"], self), self.base_uri())
 
         def js(self, code):
             self.view.run_javascript(code, None, None, None)
@@ -11462,7 +11560,8 @@ def run(argv, server=None):
             self.buffer.set_text(self.text_cache)
             self.loading = False
             self.hist.clear()
-            self.dirty = False
+            if self.dirty:   # a piped text: undoing every edit doesn't lead back to a saved one
+                self.hist.clean = self.hist
             self.ready, self.text_cache = True, ""
             self.update_label()
             self.schedule_highlight(100)   # once the editor is laid out, so the visible lines are known
@@ -11477,8 +11576,7 @@ def run(argv, server=None):
             self.heading_parts, self.heading_starts = [], []
             self.streaming, self.stale = True, False
             self.reading_ready = self.updating_preview = False
-            self.view.load_html(render_shell(os.path.basename(self.path), self.win.theme, self.win.settings["preview_width"]),
-                                Gio.File.new_for_path(self.path).get_uri())
+            self.view.load_html(render_shell(self.title(), self.win.theme, self.win.settings["preview_width"]), self.base_uri())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
             show_front = self.win.settings["show_front"]
@@ -12862,7 +12960,7 @@ def run(argv, server=None):
             dlg = Gtk.FileChooserDialog(title="Save Markdown as", parent=self, action=Gtk.FileChooserAction.SAVE)
             dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
             dlg.set_do_overwrite_confirmation(True)
-            dlg.set_current_folder(os.path.dirname(d.path) if d.path else start_dir())
+            dlg.set_current_folder(doc_folder(d))
             dlg.set_current_name(d.title() if d.path or d.repo else d.untitled + ".md")
             dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
             dlg.destroy()
@@ -13624,9 +13722,9 @@ def run(argv, server=None):
                 conn, _ = server.accept()
                 with conn:
                     conn.settimeout(1)
-                    data = b""
+                    data = bytearray()
                     while not data.endswith(b"\n") and len(data) < LAUNCH_MAX:
-                        part = conn.recv(65536)
+                        part = conn.recv(1 << 20)
                         if not part:
                             break
                         data += part
@@ -14162,7 +14260,7 @@ def run_qt(argv, single=False):
 
         @property
         def dirty(self):
-            return self.ready and self.editor.document().isModified()
+            return self.editor.document().isModified()
 
         def editing(self):
             return not self.editor.isHidden()
@@ -14191,7 +14289,7 @@ def run_qt(argv, single=False):
         def base_url(self):
             if self.path:
                 return QUrl.fromLocalFile(self.path)
-            return QUrl.fromLocalFile(os.path.join(start_dir(), ""))
+            return QUrl.fromLocalFile(os.path.join(doc_folder(self), ""))
 
         def load_html(self, text, title):
             """Show `text` rendered as a whole page."""
@@ -14215,6 +14313,19 @@ def run_qt(argv, single=False):
             self.shown = self.path
             self.open_comments("", object())   # in memory until it has a file
             self.load_html("", self.title())
+
+        def show_piped(self, text, fmt):
+            """Text without a file, in the preview: unsaved, like something typed into a new document."""
+            self.fmt = fmt
+            self.open_comments(text, object())
+            self.large, self.ready, self.text_cache = len(text) > LARGE_CHARS, False, text
+            self.editor.document().setModified(True)
+            if self.large:   # the editor gets it when it is needed, as in load
+                self.update_label()
+                self.start_render(text)
+            else:
+                self.ensure_buffer()
+                self.load_html(text, self.title())
 
         def js(self, code):
             self.page.runJavaScript(code)
@@ -14471,9 +14582,10 @@ def run_qt(argv, single=False):
             """Large files: put the text into the editor the first time it is needed."""
             if self.ready:
                 return
-            text = self.text_cache
+            text, unsaved = self.text_cache, self.dirty   # unsaved: a piped text
             self.ready, self.text_cache = True, ""
             self.set_text(text)
+            self.editor.document().setModified(unsaved)
             self.update_label()
             self.schedule_highlight(100)   # once the editor is laid out, so the visible lines are known
 
@@ -14488,7 +14600,7 @@ def run_qt(argv, single=False):
             self.streaming, self.stale = True, False
             self.pending_text, self.page_lost = None, False
             self.reading_ready = self.updating_preview = False
-            self.view.setHtml(render_shell(os.path.basename(self.path), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
+            self.view.setHtml(render_shell(self.title(), self.win.page_theme(), self.win.settings["preview_width"]), self.base_url())
             chunks, refs, total = split_chunks(text), self.refs, text.count("\n") + 1
 
             show_front = self.win.settings["show_front"]
@@ -15424,7 +15536,7 @@ def run_qt(argv, single=False):
             return d
 
         def ask_save_name(self, d):
-            name = d.path or os.path.join(start_dir(), d.untitled if d.repo else d.untitled + ".md")
+            name = d.path or os.path.join(doc_folder(d), d.untitled if d.repo else d.untitled + ".md")
             dest, _ = QFileDialog.getSaveFileName(self, "Save Markdown as", name,
                                                   "Markdown (*.md *.markdown *.mdown)")
             if not dest:
@@ -15966,16 +16078,19 @@ def run_qt(argv, single=False):
             while self.server.hasPendingConnections():
                 s = self.server.nextPendingConnection()
                 s.disconnected.connect(s.deleteLater)
-                s.readyRead.connect(functools.partial(self.on_launch_data, s))
-                self.on_launch_data(s)
+                data = bytearray()
+                s.readyRead.connect(functools.partial(self.on_launch_data, s, data))
+                self.on_launch_data(s, data)
 
-        def on_launch_data(self, s):
-            if not s.canReadLine():
-                if s.bytesAvailable() > LAUNCH_MAX:
+        def on_launch_data(self, s, data):
+            data += s.readAll().data()
+            if not data.endswith(b"\n"):
+                if len(data) > LAUNCH_MAX:
                     s.abort()
                 return
             busy = QApplication.activeModalWidget() is not None or getattr(self, "updating", False)
-            reply, job = answer_launch(bytes(s.readLine()), busy)
+            reply, job = answer_launch(data, busy)
+            data.clear()
             s.write(reply)
             s.flush()
             s.disconnectFromServer()
@@ -16662,6 +16777,8 @@ def run_qt(argv, single=False):
             if s.waitForConnected(1000):
                 s.write(message)
                 end, reply = time.monotonic() + LAUNCH_WAIT, b""
+                while s.bytesToWrite() and s.waitForBytesWritten(max(1, int((end - time.monotonic()) * 1000))):
+                    pass
                 while not reply.endswith(b"\n") and time.monotonic() < end:
                     if s.waitForReadyRead(max(1, int((end - time.monotonic()) * 1000))):
                         reply += bytes(s.readAll())
@@ -16752,7 +16869,7 @@ def run_qt(argv, single=False):
     if not getattr(app, "share_guard", None):
         app.share_guard = ShareGuard(app)
         QWebEngineProfile.defaultProfile().setUrlRequestInterceptor(app.share_guard)
-    files = [a for a in argv[1:] if not a.startswith("-psn_")]   # macOS adds -psn_... when started from Finder
+    files = [a for a in argv[1:] if isinstance(a, Piped) or not a.startswith("-psn_")]   # macOS adds -psn_... when started from Finder
     server = None
     if single:
         # The Windows installer's restart has its tabs in REOPEN_FILE: they open here too.
@@ -16803,7 +16920,7 @@ def run_qt(argv, single=False):
 # The running window listens on a local socket (a named pipe on Windows). A launch sends one JSON line and waits for
 # "ok" (it can exit) or "busy" (a dialog is open: it opens its own window, as it does when nobody answers in time).
 LAUNCH_WAIT = 8   # seconds; a window that is still starting answers late
-LAUNCH_MAX = 1 << 20
+LAUNCH_MAX = STDIN_MAX * 4 // 3 + (1 << 20)   # a piped text in base64, and paths
 
 
 def instance_name(ui):
@@ -16824,7 +16941,22 @@ def instance_path(ui):
 def launch_message(files, forward=True):
     """What a launch sends. forward=False only asks whether a window is there."""
     token = os.environ.get("XDG_ACTIVATION_TOKEN") or os.environ.get("DESKTOP_STARTUP_ID") or ""
-    return json.dumps({"files": [os.path.abspath(p) for p in files], "token": token, "open": forward}).encode() + b"\n"
+    # Piped text goes along whole: a window that got the name of a temporary file would read and delete what others name.
+    # mdview up to 1.39 answers "error" to such an item, so the text isn't lost to an older window that is still open.
+    items = [{"text": base64.b64encode(p.data).decode("ascii"), "folder": p.folder} if isinstance(p, Piped)
+             else os.path.abspath(p) for p in files]
+    return json.dumps({"files": items, "token": token, "open": forward}).encode() + b"\n"
+
+
+def read_item(item):
+    """One of the files in a launch_message: a path or a Piped. ValueError if it is neither."""
+    if isinstance(item, dict):
+        data, folder = item["text"], item["folder"]
+        if isinstance(data, str) and isinstance(folder, str) and (not folder or os.path.isabs(folder)):
+            return Piped(base64.b64decode(data, validate=True), folder)
+    elif isinstance(item, str) and os.path.isabs(item):
+        return item
+    raise ValueError
 
 
 def read_launch(data):
@@ -16832,9 +16964,9 @@ def read_launch(data):
     try:
         msg = json.loads(data)
         files, token = msg["files"], msg["token"]
-        if isinstance(token, str) and isinstance(files, list) and all(isinstance(p, str) and os.path.isabs(p) for p in files):
-            return files, token, msg["open"] is True
-    except (ValueError, KeyError, TypeError):
+        if isinstance(token, str) and isinstance(files, list):
+            return [read_item(p) for p in files], token, msg["open"] is True
+    except (ValueError, KeyError, TypeError, RecursionError):
         pass
     return None
 
@@ -16857,7 +16989,8 @@ def send_launch(path, message, wait=LAUNCH_WAIT):
         s.settimeout(wait)
         try:
             s.connect(path)
-            s.sendall(message)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):   # refused half-way: the answer says so
+                s.sendall(message)
             return s.recv(64).decode("ascii", "replace").strip() or None   # closed without a reply: it is exiting
         except TimeoutError:
             return ""
@@ -16898,6 +17031,8 @@ Markdown viewer and editor with GitHub-style rendering. Each FILE opens in its o
 in the mdview window that is already open if there is one. With no FILE, that window comes
 to the front, or a blank document opens in a new one. A FILE that does not exist yet is created on the first
 save. .docx and .odt files are converted to Markdown first.
+A FILE called - is what is piped in, such as: some-command | mdview -
+It opens as an unsaved document. (Write ./- for a file with that name.)
 
 Options:
   -h, --help                 show this help and exit
@@ -16998,6 +17133,17 @@ def main():
     if "--qt" in argv[1:]:
         argv.remove("--qt")
         ui = "qt"
+    if "-" in argv[1:]:
+        try:
+            piped, problem = read_stdin()
+        except KeyboardInterrupt:
+            sys.exit(130)
+        at = argv.index("-", 1)
+        argv = [argv[0]] + [a for a in argv[1:at] + [piped] + argv[at + 1:] if a not in ("-", None)]
+        if problem:
+            sys.stderr.write(f"mdview: {problem}\n")
+            if all(a in WINDOW_OPTIONS for a in argv[1:]):
+                sys.exit(1)   # there is nothing else to open
     try:
         if ui != "qt" and sys.platform.startswith("linux"):
             try:   # GTK + WebKit where available (Linux); Qt everywhere else

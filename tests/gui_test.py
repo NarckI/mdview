@@ -472,6 +472,20 @@ def doc_files_test(w):
             sum(len(x) + 1 for x in d.text().split("\n")[:line]) + column).get_tags()])
     from single_window_checks import single_window_checks
     single_window_checks(w, M, SRC, "gtk", D, check, until)
+    from stdin_checks import stdin_checks
+
+    def suggested(d):
+        names = []
+
+        def run(dlg):
+            until(dlg.get_current_folder)   # it opens the folder in the background
+            names.append(os.path.join(dlg.get_current_folder() or "", dlg.get_current_name()))
+            return Gtk.ResponseType.CANCEL
+        with patch.object(Gtk.FileChooserDialog, "run", run, create=True):
+            w.ask_save_name(d)
+        return names[0]
+    stdin_checks(w, M, SRC, "gtk", D, check, until, js, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+                 lambda d: d.step_history(True), suggested)
     from disk_change_checks import disk_change_checks
     disk_change_checks(w, D, check, lambda d: d.buffer.insert(d.buffer.get_end_iter(), "more"),
                        lambda d: d.tab_label.get_text())
