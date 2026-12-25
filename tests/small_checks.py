@@ -67,7 +67,7 @@ def wide_diagram_checks(w, M, folder, check, until, js, key):
             check(now[1] >= now[2] - 2 and all(x[0] + x[2] >= x[1] - 2 for x in now[4:]), "small: back begins at the end of the diagrams: %s" % now)
     show.go(2, "top")
     until(lambda: at() == 2, 5)
-    drawn()
+    until(lambda: js(show.ui, "return mdAll('svg').length") == 2, 3)
     for _ in range(8):
         if at() == 2:
             key(show, "PgDown")
