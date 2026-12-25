@@ -81,7 +81,7 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
 - Zoom the preview and editor (`Ctrl+=` / `Ctrl+-` / `Ctrl+scroll`, `Ctrl+0` to reset); the level is remembered
 - Toggle the heading outline with `Ctrl+Shift+O`. Click a heading to jump in the preview and editor. The panel remembers its visibility.
 - Reopen files from ☰ → Recent (up to 10 paths, with Clear Recent). Desktop and Android remember your reading position for up to 200 files.
-- Tick the boxes of task lists (`- [ ]`) right in the preview (desktop), with a click or with `Tab` and `Space`. It is an
+- Tick the boxes of task lists (`- [ ]`) right in the preview, with a click or with `Tab` and `Space`. It is an
   edit like any other: the tab shows unsaved changes, `Ctrl+Z` takes it back and `Ctrl+S` saves it. Boxes in raw HTML and
   in files opened from GitHub can't be ticked.
 - Edit mode with live preview and synchronized scrolling (`Ctrl+E`, save with `Ctrl+S`, Save As with `Ctrl+Shift+S`)
@@ -285,6 +285,8 @@ plus a small native plugin for files. It is one document at a time rather than t
   footnotes, front matter as a table, math, Mermaid diagrams, copy buttons on code blocks).
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
+- **Tick task boxes** (`- [ ]`) by tapping them in the preview. A tick is an edit that isn't saved yet: tap **Save** to keep
+  it, or tap the box again to take it back. Boxes in raw HTML and in files from GitHub can't be ticked.
 - Tap a heading in **☰ → Outline** to jump there. The app remembers your place when you reopen the same file URI.
 - **See what changed:** when another app changed the file, new text gets a green bar and a red line shows where text was
   removed, also for changes made while the file was closed. The button at the bottom left goes from change to change, and
