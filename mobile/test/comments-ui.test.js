@@ -413,3 +413,39 @@ ui("a large file with 200 comments: 200 is the most, and it stays quick", async 
   T.$("article").append("x"); await T.wait(0);
   return [marks, refused, performance.now() - began < 1500];
 }, (r) => assert.deepEqual(r, [200, [null, "This file has 200 comments, and mdview keeps no more than that per file. Delete some to add this one."], true]));
+
+ui("Save As with full storage keeps the comments of a new file, and stores them when there is room", async () => {
+  T.$("#w-new").click(); await T.wait(50); T.type("one\n\ntwo\n"); await T.wait(900); T.setMode("view"); await T.wait(30);
+  await C.add("my long note ".repeat(300), "two");
+  T.MdFile.saveAs = async (o) => { T.files["content://a/9.md"] = { text: o.text }; return { uri: "content://a/9.md", name: "9.md", writable: true }; };
+  // Room for as much as the note takes, but not for a second copy of it.
+  const set = Storage.prototype.setItem, size = () => Object.values(localStorage).join("").length;
+  let most = size() + 1000;
+  Storage.prototype.setItem = function (k, v) { if (size() - (this.getItem(k) || "").length + v.length > most) throw new DOMException("full", "QuotaExceededError"); set.call(this, k, v); };
+  T.$("#d-saveas").click();
+  const told = await T.until(T.dialog); await T.press("OK");
+  const now = (await C.list()).length; T.onBack();
+  most = 100;
+  await T.open("content://a/2.md", "x");
+  await T.open("content://a/9.md", "one\n\ntwo\n");
+  const back = [(await C.list()).length, C.stored("content://a/9.md")]; T.onBack();
+  most = 1e6;
+  await T.open("content://a/2.md", "x");
+  Storage.prototype.setItem = set;
+  return [told, now, back, C.stored("content://a/9.md")?.length];
+}, (r) => assert.deepEqual(r, ["Comments not stored", 1, [1, null], 1]));
+
+ui("raw HTML can't look like a mark of the app", async () => {
+  await T.open("content://a/1.md", "<p class='mdnew mdnote x'>a</p>\n\n<p class='mdcut mdcut-end'>b</p>\n");
+  return document.querySelectorAll("article .mdnew, article .mdnote, article .mdcut, article .mdcut-end").length + T.$("article p").className;
+}, (r) => assert.equal(r, "0x"));
+
+ui("a draft that can't be stored is said once", async () => {
+  await T.open("content://a/1.md", "x"); T.setMode("edit");
+  const set = Storage.prototype.setItem, said = [];
+  Storage.prototype.setItem = function (k, v) { if (k.startsWith("draft:")) throw new DOMException("full", "QuotaExceededError"); set.call(this, k, v); };
+  for (const text of ["x1", "x12"]) { T.$("#toast").textContent = ""; T.type(text); await T.wait(900); said.push(/storage .* is full/.test(C.toast())); }
+  Storage.prototype.setItem = set;
+  T.type("x123"); await T.wait(900);
+  return [said, JSON.parse(localStorage.getItem("draft:content://a/1.md")).text];
+}, (r) => assert.deepEqual(r, [[true, false], "x123"]));

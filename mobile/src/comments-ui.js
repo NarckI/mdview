@@ -29,9 +29,11 @@ export function commentsUi(app) {
   let marks = [], marked = [];
   let adrift = false;  // passages moved since the comments were stored
   const memory = new Map();   // drafts by address, if they could not be stored
+  const held = new Map();     // the same for comments after Save As: [comments, entries that can't be used]
 
   // ---------- storage ----------
   function stored(address) {
+    if (held.has(address)) return held.get(address);
     const json = localStorage.getItem(STORE + address), found = readComments(json);
     if (found) return found;
     try { app.put(STORE + address + ":damaged", json); } catch { /* storage full */ }
@@ -52,6 +54,7 @@ export function commentsUi(app) {
       if (rows.length + odd.length) app.put(STORE + key, JSON.stringify([...rows, ...odd]));
       else localStorage.removeItem(STORE + key);
     } catch { return false; }
+    held.delete(key);
     kept = new Map(rows.map((c) => [c.id, c]));
     list = next;
     if (!app.isDirty()) adrift = false;
@@ -83,6 +86,9 @@ export function commentsUi(app) {
       const address = k.startsWith(store) && k.slice(store.length);
       if (address && UNTITLED.test(address) && localStorage.getItem(address) === null) localStorage.removeItem(k);
     }
+    for (const [address, [rows, more]] of held) {   // there may be room by now
+      try { app.put(STORE + address, JSON.stringify([...rows, ...more])); held.delete(address); } catch { /* still full */ }
+    }
     [list, odd] = key ? stored(key) : [[], []];
     kept = new Map(list.map((c) => [c.id, c]));
     drafts = key ? storedDrafts(key).filter((d) => !d.id || kept.has(d.id)) : [];
@@ -107,6 +113,7 @@ export function commentsUi(app) {
     key = to; at = null; odd = more; kept = new Map();
     list = next;
     follow();
+    if (list.length + odd.length) held.set(key, [list, odd]);   // until keep() has stored them
     const done = keep(list) & keepDrafts();
     if (done) {
       if (UNTITLED.test(from)) localStorage.removeItem(STORE + from);

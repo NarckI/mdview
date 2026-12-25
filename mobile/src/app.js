@@ -510,6 +510,8 @@ function render(force) {
     if (mine === key) block.mdLines = range.split("-").map(Number);
     block.removeAttribute("data-lines");
   }
+  // Raw HTML in a document must not look like the app's marks.
+  for (const x of fragment.querySelectorAll(".mdnew, .mdcut, .mdcut-end, .mdnote")) x.classList.remove("mdnew", "mdcut", "mdcut-end", "mdnote");
   for (const img of fragment.querySelectorAll("img[src]")) {
     const src = img.getAttribute("src").trim();
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
@@ -1026,6 +1028,7 @@ function dropDiscarded() {
   if (doc.open && !doc.unanswered && doc.discarded === text()) localStorage.removeItem(draftKey());
   doc.discarded = null;
 }
+let draftFailed = false;   // said once, until a draft can be stored again
 function writeDraft() {
   clearTimeout(draftTimer);
   if (doc.unanswered) return;
@@ -1033,7 +1036,11 @@ function writeDraft() {
   try {
     if (isDirty()) put(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
     else localStorage.removeItem(key);
-  } catch { /* storage full: drafts are best effort */ }
+    draftFailed = false;
+  } catch {
+    if (!draftFailed) toast("mdview's storage on this phone is full: unsaved edits are lost if the app closes. Save the file soon.");
+    draftFailed = true;
+  }
 }
 function readDraft(key) {
   try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; }
@@ -1049,7 +1056,7 @@ async function offerDraft() {
     ["Discard", "Restore"]);
   if (ok < 0 || id !== doc.id) return;   // no answer (asked again at the next edit), or another document is open now
   doc.unanswered = false;
-  if (ok === 1) { doc.base = base; el.editor.value = d.text; renderedText = null; updateTitle(); if (doc.mode !== "edit") render(); }
+  if (ok === 1) { doc.base = base; el.editor.value = d.text; edits.reset(); renderedText = null; updateTitle(); if (doc.mode !== "edit") render(); }
   else writeDraft();   // removes it, or replaces it with what was typed since
 }
 
@@ -1101,7 +1108,7 @@ async function newDoc() {
       const c = await ask("Unsaved new file", `Restore the new file you were writing (${ago(d.t)})?`, ["Discard", "Restore"]);
       if (c < 0 || id !== doc.id) return;
       if (c === 1) {
-        doc.newKey = key; el.editor.value = d.text; updateTitle(); rememberSession(); comments.open();
+        doc.newKey = key; el.editor.value = d.text; edits.reset(); updateTitle(); rememberSession(); comments.open();
         if (document.body.dataset.mode === "split") render();
         break;
       }
@@ -1221,7 +1228,7 @@ async function reloadDoc(disk) {
   if (same) changes.saved(doc.uri, doc.saved);   // the user typed the same: no news
   else changes.reload(doc.saved);
   if (same) writeDraft();   // nothing unsaved any more; a draft not yet restored stays
-  else e.value = doc.saved;
+  else { e.value = doc.saved; edits.reset(); }
   updateTitle();
   if (same) return;
   if (document.body.dataset.mode !== "edit") render(true);
