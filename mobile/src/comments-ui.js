@@ -14,7 +14,8 @@ const SHARE_CHARS = 200000;              // a longer prompt is shared as a file
 const plural = (n, what = "comment") => `${n} ${what}${n === 1 ? "" : "s"}`;
 const short = (s, n) => (s.length > n ? s.slice(0, n).replace(/[\ud800-\udbff]$/, "") + "…" : s);
 
-// app: { doc, text, rendered: the text the preview shows, isDirty, put: writes to localStorage or throws, ask, toast, msg, share, goTo(line), closeDrawer }
+// app: { doc, text, rendered: the text the preview shows, isDirty, put: writes to localStorage or throws, ask, toast, msg, share, goTo(line), closeDrawer,
+//        wholePage(): the preview of a large file is built to its end, shown(): the lines [first, end) that are there until then }
 export function commentsUi(app) {
   const $ = (s) => document.querySelector(s);
   const { doc, text } = app, root = document.documentElement;
@@ -160,7 +161,8 @@ export function commentsUi(app) {
     if (!key || root.classList.contains("printing") || !el.preview.getClientRects().length || app.rendered() !== text()) return;
     drawn.takeRecords(); drawnIn = document.body.dataset.mode;   // nothing up to now needs them drawn again: slow in a large file
     follow();
-    const fresh = [...drafts.filter((d) => !d.id), ...(card && !card.c.id ? [card.c] : [])], all = [...list, ...fresh].filter((c) => !c.stale);
+    const fresh = [...drafts.filter((d) => !d.id), ...(card && !card.c.id ? [card.c] : [])];
+    const [first, end] = app.shown() || [0, Infinity], all = [...list, ...fresh].filter((c) => !c.stale && c.line >= first && c.end <= end);
     if (!all.length) return;
     const find = finder(el.article, pieces()), done = [], half = [];
     for (const c of all) {
@@ -179,8 +181,8 @@ export function commentsUi(app) {
     }
   }
   function pieces() {
-    const t = app.rendered() || "", front = frontMatter(t);
-    return readArticle(el.article, front ? front[1] : 0, t.split("\n").length);
+    const t = app.rendered() || "", front = frontMatter(t), [first, end] = app.shown() || [0, Infinity];
+    return readArticle(el.article, Math.max(first, front ? front[1] : 0), Math.min(end, t.split("\n").length));
   }
   function count() {
     const n = list.length + drafts.filter((d) => !d.id).length;
@@ -219,6 +221,7 @@ export function commentsUi(app) {
   });
   function start(range) {
     if (list.length >= MAX_COMMENTS) return app.toast(tooMany());
+    app.wholePage();
     const shown = app.rendered(), found = pickPassage(el.article, range, pieces());
     let c = found && makeComment(found, shown);
     if (!c) return app.toast(found === null ? "There is no text to comment on" : "Can't tell which lines this is. Select some text near it.");
@@ -398,7 +401,7 @@ export function commentsUi(app) {
   });
 
   // Drawn again, search marks, a diagram that is ready: all of these replace nodes the marks are in.
-  const drawn = new MutationObserver(paint);
+  const drawn = new MutationObserver(() => { if (!app.shown()) paint(); });   // a large file: once more when all of it is there
   drawn.observe(el.article, { childList: true, subtree: true });
   new MutationObserver(() => { if (document.body.dataset.mode !== drawnIn) paint(); offer(); }).observe(document.body, { attributes: true, attributeFilter: ["data-mode"] });
   let paper = false;

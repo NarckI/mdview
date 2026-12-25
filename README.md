@@ -344,7 +344,9 @@ plus a small native plugin for files. It is one document at a time rather than t
     those of the open file; clearing mdview's storage in Android's settings removes everything.
   - Comments on a new file go with it when you save it, and are gone if you discard it. **Save a copy** takes them along.
   - They are never in the file, in prints or in what you send with ☰ → Share. A file can have up to 200.
-- Large-file mode and editor colouring are still unavailable.
+- Large files (over about 200 KB) show the part you were reading first. The rest of the page follows in the background,
+  so the scroll bar still changes for a moment.
+- Editor colouring is still unavailable.
 
 Build it (needs Node 22, JDK 21 and the Android SDK):
 

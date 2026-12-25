@@ -6,7 +6,7 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars, registerPlugin } from "@capacitor/core";
-import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, parseRelease, newer, plainHref } from "./render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, renderParts, parseRelease, newer, plainHref } from "./render.js";
 import { findAll, searcher, replacement } from "./find.js";
 import { editorHistory, putText } from "./undo.js";
 import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
@@ -14,6 +14,7 @@ import { locateLine } from "./foldersearch.js";
 import { folderSearchUi } from "./foldersearch-ui.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
+import { LARGE, PART, buildPieces } from "./pieces.js";
 import { commentsUi } from "./comments-ui.js";
 import { boxAt, ticksUi } from "./ticks.js";
 import { ReadingChanges, readSeen, addSeen, unpackKeys } from "./changes.js";
@@ -110,6 +111,7 @@ function applySettings() {
 // newline, encoding: how the file is written, so saving keeps them (the editor itself only has "\n").
 const doc = { newline: "\n", encoding: "", newKey: "", place: null, unanswered: false, discarded: null, id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
 let renderTimer = 0, draftTimer = 0, renderedText = null;
+let building = null;   // a large file whose preview isn't whole yet, see pieces.js
 
 function text() { return el.editor.value; }
 function isDirty() { return doc.open && text() !== doc.saved; }
@@ -156,9 +158,9 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   changes.open(doc.folder?.github ? null : doc.uri, doc.saved);
   changeAt = -1;
   edits.reset();
-  renderedText = null;
+  forgetPage();
   closeFind();
-  setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
+  setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false, at: lastPlace()?.line });
   el.preview.scrollTop = 0; el.editor.scrollTop = 0;
   updateTitle();
   comments.open();
@@ -182,7 +184,7 @@ function closeDoc() {
   doc.id++;
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
   edits.reset();
-  el.article.innerHTML = ""; renderedText = null;
+  el.article.innerHTML = ""; forgetPage();
   changes.close(); showChanges();
   closeFind();
   setMode("view", { keepPlace: false });
@@ -392,6 +394,7 @@ async function locateDoc(picked) {
 
 function jumpTo(fragment) {
   restoring = null;
+  wholePage();
   const names = [fragment, DOC_ID + fragment];
   const target = fragment && [...el.article.querySelectorAll("[id], a[name]")]
     .find(e => names.includes(e.id) || names.includes(e.getAttribute("name")));
@@ -587,13 +590,50 @@ function loadImages(root) {
 }
 
 // ---------- rendering ----------
-function render(force) {
+// at: the reader's place, a line. Then a large file is on the page only around it when this returns, and the rest follows.
+// Without it all of the document is there.
+function render(force, at) {
   const t = text();
-  if (!force && t === renderedText) return;
+  if (!force && t === renderedText) {
+    if (at === undefined) wholePage(); else building?.resume();
+    return;
+  }
+  forgetPage();
   renderedText = t;
-  // Keep relative URLs inert until the folder provider supplies their bytes.
   linesKey = "k" + Math.random().toString(36).slice(2);
-  const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront, linesKey), {
+  if (at === undefined || t.length < LARGE || !renderPieces(t, at)) {
+    el.article.replaceChildren(safeFragment(renderBody(t, settings.showFront, linesKey)));
+    decorate(el.article);
+  }
+  showChanges();
+  // In the editor a search selects its match, and the next key typed would replace it.
+  if (findState.open && findState.q && doc.mode === "view") runFind(true);
+}
+function renderPieces(t, line) {
+  try {
+    building = buildPieces({
+      view: el.preview, article: el.article, line, parts: renderParts(t, settings.showFront, linesKey, PART),
+      make(html) {
+        const fragment = safeFragment(html);
+        decorate(fragment);
+        return fragment;
+      },
+      ready() { building = null; showChanges(); comments.paint(); },
+      failed: () => render(true),
+    });
+  } catch { building = null; }   // renderBody says what is wrong
+  return !!building;
+}
+// All of the document on the page, now. For everything that asks about more than what the reader sees.
+function wholePage() { building?.whole(); }
+function forgetPage() {
+  building?.stop();
+  building = renderedText = null;
+}
+// The document's HTML without what could run or pass for a part of the app.
+function safeFragment(html) {
+  // Keep relative URLs inert until the folder provider supplies their bytes.
+  const fragment = DOMPurify.sanitize(html, {
     RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
     TRUSTED_TYPES_POLICY: null,   // it would only wrap each value for a rule this page doesn't have (its Content-Security-Policy), slowly
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
@@ -618,18 +658,17 @@ function render(force) {
     img.dataset.relSrc = src;
     img.removeAttribute("src");
   }
-  el.article.replaceChildren(fragment);
-  renderMath(el.article);
-  loadImages(el.article);
-  renderMermaid(el.article);
-  for (const box of el.article.querySelectorAll(".wrap-code")) {
+  return fragment;
+}
+function decorate(root) {
+  renderMath(root);
+  loadImages(root);
+  renderMermaid(root);
+  for (const box of root.querySelectorAll(".wrap-code")) {
     const b = document.createElement("button");
     b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
     box.appendChild(b);
   }
-  showChanges();
-  // In the editor a search selects its match, and the next key typed would replace it.
-  if (findState.open && findState.q && doc.mode === "view") runFind(true);
 }
 
 // ---------- ticking task boxes in the preview ----------
@@ -650,6 +689,7 @@ function tick(line, on) {
   e.dispatchEvent(new Event("input"));
   e.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
   if (text() !== renderedText) {
+    wholePage();   // for the same scroll position
     const top = el.preview.scrollTop;
     render();
     el.preview.scrollTop = top;
@@ -676,10 +716,15 @@ function forgetSeen(tree) {
 }
 function showChanges() {
   unmarkChanges(changed);
-  changed = doc.open && renderedText !== null ? markChanges(el.article, changes.show(renderedText), renderedText) : [];
+  let ranges = doc.open && renderedText !== null ? changes.show(renderedText) : [];
+  if (building) {   // what is on the page is marked at once, the button waits until all changes can be counted
+    const [first, end] = building.lines();
+    ranges = ranges.filter(([a, b]) => a >= first && Math.max(a + 1, b) <= end);
+  }
+  changed = markChanges(el.article, ranges, renderedText);
   if (changeAt >= changed.length) changeAt = -1;
-  changeBar.hidden = !changed.length;
-  $("#main").classList.toggle("has-changes", changed.length > 0);
+  changeBar.hidden = !changed.length || !!building;
+  $("#main").classList.toggle("has-changes", !changeBar.hidden);
   countChanges();
 }
 function countChanges() {
@@ -689,6 +734,7 @@ function countChanges() {
 }
 // To the next change: from the current one while it is in view, else from the view. After the last comes the first.
 function nextChange() {
+  wholePage();
   const n = changed.length, view = el.preview.getBoundingClientRect();
   if (!n) return;
   restoring = null;
@@ -829,6 +875,7 @@ function positions() {
 }
 
 const placeOf = (uri) => positions().find(p => p.uri === uri);
+const lastPlace = () => doc.uri ? placeOf(doc.uri) : doc.place;   // where the open document was left
 
 function rememberPlace() {
   clearTimeout(positionTimer);
@@ -836,7 +883,7 @@ function rememberPlace() {
   let line = 0, offset = 0;
   if (document.body.dataset.mode === "edit") {
     line = Math.floor(el.editor.scrollTop / Math.max(1, el.editor.scrollHeight) * text().split("\n").length);
-  } else if (el.preview.scrollTop) {
+  } else if (el.preview.scrollTop || building?.above()) {
     line = previewTopLine();
     const block = el.article.querySelector(`[data-line="${line}"]`);
     if (block) {
@@ -866,7 +913,7 @@ async function waitForLayout(cancelled, redraw = false) {
 }
 
 async function restorePlace() {
-  const place = doc.uri ? placeOf(doc.uri) : doc.place;
+  const place = lastPlace();
   if (!place) return;
   restoring = place;
   await waitForLayout(() => restoring !== place || document.body.dataset.mode === "edit");
@@ -938,6 +985,7 @@ async function onPaper(work) {
       await Promise.resolve(); // Let the theme observer start redraws before rendering new blocks.
     }
     if (doc.mode === "edit") render();
+    wholePage();
     ticks.freeze(true);
     const article = el.article.firstChild;
     const cancelled = () => !doc.open || el.article.firstChild !== article;
@@ -993,6 +1041,7 @@ function renderBookmarks() {
     } catch (e) { toast(msg(e)); }
   }
   add.onclick = () => {
+    wholePage();   // the heading can be far above
     const line = doc.mode === "edit" ? lineAtCaret() : previewTopLine();
     const headings = Array.from(el.article.querySelectorAll("h1,h2,h3,h4,h5,h6"), h => ({
       line: Number(h.closest("[data-line]")?.dataset.line), label: h.textContent.trim(),
@@ -1029,13 +1078,14 @@ function renderOutline() {
   render();
   const headings = el.article.querySelectorAll("h1,h2,h3,h4,h5,h6");
   const top = el.preview.getBoundingClientRect().top;
+  const passed = Array.from(headings, h => h.getBoundingClientRect().top <= top + 10);   // first: each new button would need a new layout
   let current;
-  for (const h of headings) {
+  headings.forEach((h, i) => {
     const button = document.createElement("button");
     button.className = "ditem";
     button.style.paddingLeft = (8 + (+h.tagName[1] - 1) * 14) + "px";
     button.textContent = h.textContent || h.id || "§";
-    if (doc.mode === "view" && h.getBoundingClientRect().top <= top + 10) current = button;
+    if (doc.mode === "view" && passed[i]) current = button;
     button.addEventListener("click", () => {
       restoring = null;
       closeDrawer();
@@ -1043,17 +1093,28 @@ function renderOutline() {
       alignPreview(h);
     });
     list.appendChild(button);
-  }
+  });
   if (current) current.setAttribute("aria-current", "location");
   if (!headings.length) list.textContent = "No headings";
 }
 
 function alignPreview(block, offset = null) {
-  const box = block.getBoundingClientRect();
-  el.preview.scrollTop += box.top - el.preview.getBoundingClientRect().top + (offset === null ? -8 : box.height * offset);
+  const away = () => {
+    const box = block.getBoundingClientRect();
+    return box.top - el.preview.getBoundingClientRect().top + (offset === null ? -8 : box.height * offset);
+  };
+  el.preview.scrollTop += away();
+  if (building && Math.abs(away()) > 1) {   // too close to the end of what is there
+    wholePage();
+    el.preview.scrollTop += away();
+  }
 }
 
 function scrollPreviewToLine(line, offset = null) {
+  if (building) {
+    const [first, end] = building.lines();
+    if (line < first || line >= end) wholePage();
+  }
   let best = null;
   for (const b of el.article.querySelectorAll("[data-line]")) {
     if (+b.dataset.line <= line) best = b; else break;
@@ -1073,7 +1134,7 @@ function scrollEditorToLine(line, moveCaret) {
   if (moveCaret) { const p = editorLineOffset(line); el.editor.setSelectionRange(p, p); }
 }
 
-function setMode(mode, { keepPlace = true } = {}) {
+function setMode(mode, { keepPlace = true, at = 0 } = {}) {
   if (doc.folder?.github) mode = "view";
   const from = doc.mode;
   if (keepPlace && from !== mode && isDirty()) writeDraft();
@@ -1086,7 +1147,7 @@ function setMode(mode, { keepPlace = true } = {}) {
   el.mode.innerHTML = mode === "edit" ? ICONS.eye : ICONS.edit;
   el.mode.setAttribute("aria-label", mode === "edit" ? "Preview" : "Edit");
   el.fmt.hidden = mode !== "edit";
-  if (mode === "view" || split) render();
+  if (mode === "view") render(false, line ?? at); else if (split) render();
   if (from !== mode && findState.open) {   // the matches belong to the other pane
     if (mode === "view") el.frow.hidden = true; else clearMarks();
     refreshMatches(true);
@@ -1352,6 +1413,7 @@ async function checkDisk() {
 }
 
 async function reloadDoc(disk) {
+  if (text() !== editorText(disk)) wholePage();   // for the same scroll position
   const e = el.editor, { scrollTop, selectionStart, selectionEnd } = e, top = el.preview.scrollTop;
   doc.saved = editorText(disk);
   doc.base = textId(disk);
@@ -1418,17 +1480,19 @@ function clearMarks() {
   findState.marks = [];
 }
 function articleText() {
+  wholePage();
   // Search the text of the whole article as one string, so matches may cross inline tags.
   const walker = document.createTreeWalker(el.article, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-  const nodes = [], starts = []; let all = "", n;
+  const nodes = [], starts = []; let all = "", end = "\n", n;   // end: its last character (asking the string itself copies it each time)
   while ((n = walker.nextNode())) {
     if (n.nodeType === 1) {
       if (n.classList && n.classList.contains("btn-copy")) continue;
-      if (/^(P|DIV|LI|TR|TD|TH|H[1-6]|PRE|BLOCKQUOTE|BR|HR|TABLE|UL|OL)$/.test(n.tagName) && all && !all.endsWith("\n")) all += "\n";
+      if (/^(P|DIV|LI|TR|TD|TH|H[1-6]|PRE|BLOCKQUOTE|BR|HR|TABLE|UL|OL)$/.test(n.tagName) && end !== "\n") all += end = "\n";
       continue;
     }
     if (n.parentElement.closest(".image-placeholder")) continue;
     nodes.push(n); starts.push(all.length); all += n.nodeValue;
+    end = n.nodeValue.slice(-1) || end;
   }
   return { all, nodes, starts };
 }
@@ -1768,7 +1832,7 @@ function about() {
 
 // ---------- comments on passages ----------
 const comments = commentsUi({
-  doc, text, isDirty, put, ask, toast, msg, closeDrawer, rendered: () => renderedText, share: (o) => MdFile.share(o),
+  doc, text, isDirty, put, ask, toast, msg, closeDrawer, rendered: () => renderedText, wholePage, shown: () => building?.lines(), share: (o) => MdFile.share(o),
   goTo(line) {
     restoring = null;
     if (doc.mode === "edit") scrollEditorToLine(line, true);
@@ -1895,6 +1959,9 @@ function wire() {
   $("#f-regex").onclick = (e) => { findState.regex = !findState.regex; e.currentTarget.classList.toggle("on", findState.regex); runFind(true); };
   $("#f-one").onclick = replaceOne;
   $("#f-all").onclick = replaceAll;
+
+  // "Select all" and long selections need all of the document. This comes before the selection is made.
+  document.addEventListener("selectstart", (e) => { if (!e.target.matches?.("input, textarea")) wholePage(); });
 
   // Links in the preview: #anchors scroll, web links open in the browser, relative links stay within the tree.
   el.article.addEventListener("click", (e) => {
@@ -2025,6 +2092,7 @@ window.mdviewTest = {
   simulateCrashRestart: incoming => launch({ crashed: true }, incoming),
   MdFile, confirmLeave, checkDisk, onBack,
   ...(__PLAY__ ? {} : { MdUpdate, checkUpdates, maybeCheck }),
+  building: () => !!building, wholePage,
   showDoc, setMode, doc, render, nextChange, openFind, runFind, goFind, findState, save, settings: () => settings,
 };
 start();

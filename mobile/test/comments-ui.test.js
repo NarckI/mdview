@@ -405,7 +405,7 @@ ui("a large file with 200 comments: 200 is the most, and it stays quick", async 
   const uri = "content://a/big.md", par = (i) => `Paragraph ${i} says a few words about topic ${i % 97}, and more words after them.`;
   const text = Array.from({ length: 3000 }, (_, i) => par(i)).join("\n\n");
   localStorage.setItem("mdview.comments:" + uri, JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ id: i + 1, line: i * 20, end: i * 20 + 1, quote: `Paragraph ${i * 10} says`, note: "n", source: par(i * 10) }))));
-  await T.open(uri, text); await T.wait(50);
+  await T.open(uri, text); await T.until(() => !T.building()); await T.wait(50);
   const marks = C.marks().length;
   C.select("Paragraph 1 "); await C.button(); T.$("#b-comment").click();
   const refused = [C.sheet(), C.toast()];

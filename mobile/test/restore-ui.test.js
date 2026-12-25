@@ -157,3 +157,24 @@ ui("after a crash the user is still told", async () => {
   const r = await restart(CRASHED, { files: { [A]: "old" } });
   assert.deepEqual([r.uri, r.toast], [A, "The page stopped unexpectedly and was reloaded."]);
 });
+
+ui("a large text without a file: its place is on the page first, and it comes back there", async () => {
+  const text = Array.from({ length: 20000 }, (_, i) => `Paragraph ${i}\n\n`).join("");
+  const first = await page.run((text) => {
+    T.showDoc({ name: "untitled.md", text: "", place: { line: 24000, offset: 0 } }, { mode: "view", draft: { text } });
+    const all = [...document.querySelectorAll("article p")].map((p) => p.textContent);
+    return [T.building(), all.includes("Paragraph 12000"), all.includes("Paragraph 0")];
+  }, text);
+  assert.deepEqual(first, [true, true, false]);
+  await restart(FRESH, { incoming: { name: "untitled.md", text, writable: false, persisted: false } });
+  await page.run(() => T.until(() => !T.building(), 30000));
+  await scrollTo(15000);
+  const r = await restart(RECREATED);
+  await page.run(() => T.until(() => !T.building(), 30000));
+  assert.deepEqual([r.uri, r.dirty, r.text === text, r.toast, r.dialog], [null, true, true, "", null]);
+  assert.equal(r.top, "Paragraph 15000");
+  assert.equal(await page.run(() => {
+    const top = T.$("#preview").getBoundingClientRect().top;
+    return [...document.querySelectorAll("article p")].find((p) => p.getBoundingClientRect().bottom > top + 4).textContent;
+  }), "Paragraph 15000");
+});
