@@ -4,6 +4,7 @@ Usage: reopen-test.py outdir (the app is installed already). Another font size m
 background is what Android does to free memory. Also: a newly shared text wins, and a fresh start shows the start page."""
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -62,6 +63,37 @@ def shot(name):
         f.write(adb("exec-out", "screencap", "-p"))
 
 
+def drawn():
+    """Whether anything is drawn where the document is, by the pixels: below the app's bar, right of the closed menu's shadow."""
+    raw = adb("exec-out", "screencap")
+    if len(raw) < 16:
+        return False
+    width, height = struct.unpack("<II", raw[:8])
+    pixels = raw[len(raw) - width * height * 4:]
+    top, bottom, left = height * 14 // 100, height * 90 // 100, width // 10
+    ink = 0
+    for y in range(top, bottom):
+        row = pixels[(y * width + left) * 4:(y + 1) * width * 4]
+        ink += sum(green < 100 for green in row[1::4])
+    return ink > 100
+
+
+def look_again(words, step):
+    """uiautomator can keep an old picture of a WebView that was made anew: the document is on the screen, but its text is not in the
+    dump (2026-12-25). The page must not be empty then, and the editor must hold the text. Back in the preview the dump is new."""
+    if not drawn():
+        fail(f"{step}: the page is empty")
+    print(f"{step}: something is drawn, but uiautomator has no text of it; looking in the editor", flush=True)
+    tap("Edit")
+    for _ in range(10):
+        if any(words in t for p, t, _ in screen() if p == PKG):
+            break
+        time.sleep(1)
+    else:
+        fail(f"{step}: {words!r} is not in the editor either")
+    tap("Preview")
+
+
 def fail(why):
     print("---- on the screen:")
     for n in screen():
@@ -81,7 +113,7 @@ def fail(why):
 
 def wait_for(words, step, without=None, limit=45):
     """Until the app shows these words, twice in a row: a page about to be replaced doesn't count."""
-    end, hits, seen = time.time() + limit, 0, []
+    end, hits, seen, again = time.time() + limit, 0, [], time.time() + 15
     while time.time() < end:
         nodes = [t for p, t, _ in screen() if p == PKG]
         seen = nodes or seen
@@ -93,6 +125,9 @@ def wait_for(words, step, without=None, limit=45):
             shot(re.sub(r"\W+", "-", step))
             print("ok:", step, flush=True)
             return
+        if words != START_PAGE and not hits and time.time() > again and "Edit" in nodes:
+            look_again(words, step)
+            again = end
         time.sleep(1)
     what = "the start page, the document is gone" if any(START_PAGE in t for t in seen) else f"last seen {seen[:12]}"
     fail(f"{step}: {words!r} not shown after {limit} s, but {what}")
