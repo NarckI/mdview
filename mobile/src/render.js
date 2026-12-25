@@ -12,11 +12,6 @@ export function ghSlug(text) {
     .replace(/ /g, "-");
 }
 
-export function wikilinksToAnchors(text) {
-  return text.replace(/\[\[#([^\]|]+)(?:\|([^\]]*))?\]\]/g,
-    (_, target, label) => `[${label || target}](#${ghSlug(target)})`);
-}
-
 function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
@@ -37,6 +32,35 @@ const md = new MarkdownIt({
 });
 
 md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
+
+// The "|" of a [[#Heading|label]] doesn't split a table cell, as on the desktop: the table rule (the first one) sees a
+// character there that markdown-it never leaves in a text.
+const table = md.block.ruler.getRules("")[0];
+md.block.ruler.at("table", (state, startLine, endLine, silent) => {
+  const { src, tokens } = state, first = tokens.length;
+  state.cells ??= src.replace(/\[\[#[^\[\]]*\]\]/g, (link) => link.replace(/(?<!\\)\|/g, "\0"));
+  state.src = state.cells;
+  const found = table(state, startLine, endLine, silent);
+  state.src = src;
+  for (let i = first; i < tokens.length; i++) tokens[i].content = tokens[i].content.replaceAll("\0", "|");
+  return found;
+}, { alt: ["paragraph", "reference"] });
+
+// markdown-it leaves out what is nested deeper than maxNesting (a list in a list counts 2). Here it is shown as text.
+const DEEPEST = 100;
+md.set({ maxNesting: DEEPEST + 10 });
+const sourceNote = (why) => `<p class="math-error">${why} Shown as text:</p>\n`;
+md.block.ruler.before("table", "too_deep", (state, startLine, endLine, silent) => {
+  if (silent || state.level < DEEPEST) return false;
+  let end = startLine + 1;
+  while (end < endLine && (state.isEmpty(end) || state.sCount[end] >= state.blkIndent)) end++;
+  const t = state.push("too_deep", "pre", 0);
+  t.content = state.getLines(startLine, end, state.blkIndent, false);
+  t.map = [startLine, state.line = end];
+  return true;
+});
+md.renderer.rules.too_deep = (toks, i, opts, env, self) =>
+  sourceNote("Nested too deeply.") + `<pre${self.renderAttrs(toks[i])}>${escapeHtml(toks[i].content)}</pre>\n`;
 
 // Footnotes, like the desktop (Python-Markdown "footnotes"): "[^label]: text" (indented paragraphs continue it)
 // renders nothing in place; "[^label]" becomes a number linking to a list at the end. Ids fn:label / fnref:label.
@@ -66,9 +90,8 @@ md.block.ruler.before("reference", "footnote_def", (state, startLine, endLine, s
 }, { alt: ["paragraph", "reference"] });
 md.inline.ruler.before("link", "footnote_ref", (state, silent) => {
   if (state.src.charCodeAt(state.pos) !== 0x5b || state.src.charCodeAt(state.pos + 1) !== 0x5e) return false;
-  const m = state.src.slice(state.pos).match(/^\[\^([^\]\s]+)\]/);
-  const notes = state.env.footnotes;
-  if (!m || !notes || !(m[1] in notes)) return false;
+  const notes = state.env.footnotes, m = notes && state.src.slice(state.pos).match(/^\[\^([^\]\s]+)\]/);
+  if (!m || !(m[1] in notes)) return false;
   if (!silent) {
     const order = state.env.fnOrder || (state.env.fnOrder = []);
     let n = order.indexOf(m[1]);
@@ -137,10 +160,40 @@ function codeCrosses(src, start, end) {
   }
   return false;
 }
+// [[#Heading]], [[#Heading|label]]: a link within the file, like the desktop's AnchorLink. The label is Markdown.
+function anchorLink(state) {
+  const { src, pos, posMax } = state, start = pos + 3;
+  if (src[pos - 1] === "!" || src[pos - 1] === "\\") return false;
+  let end = start, bar = -1;
+  while (end < posMax && src[end] !== "]") {
+    if (src[end] === "[") return false;
+    if (src[end] === "|" && bar < 0) bar = end;
+    if (src[end] === "`" || src[end] === "$") {   // code and formulas go before links, whatever is in them
+      state.pos = end;
+      state.md.inline.skipToken(state);
+      end = state.pos;
+    } else end++;
+  }
+  state.pos = pos;
+  const target = src.slice(start, bar < 0 ? end : bar).replace(/\\+$/, "");
+  if (!target || src[end + 1] !== "]" || end + 2 > posMax) return false;
+  state.push("link_open", "a", 1).attrs = [["href", state.md.normalizeLink("#" + ghSlug(target))]];
+  const label = bar >= 0 && bar + 1 < end;
+  state.pos = label ? bar + 1 : start;
+  state.posMax = label ? end : start + target.length;
+  state.linkLevel++;
+  state.md.inline.tokenize(state);
+  state.linkLevel--;
+  state.push("link_close", "a", -1);
+  state.pos = end + 2;
+  state.posMax = posMax;
+  return true;
+}
 md.inline.ruler.before("link", "wiki", (state, silent) => {
   const { src, pos } = state;
   // silent: markdown-it looks for the end of a link's label, and "[see [[Note]] now](url)" is one link.
   if (silent || state.linkLevel > 0 || src[pos] !== "[" || src[pos + 1] !== "[") return false;
+  if (src[pos + 2] === "#") return anchorLink(state);
   WIKI.lastIndex = pos;
   const m = WIKI.exec(src);
   if (!m || pos + m[0].length > state.posMax || codeCrosses(src, pos, pos + m[0].length)) return false;
@@ -202,8 +255,18 @@ md.inline.ruler.before("escape", "math", (state, silent) => {
   state.pos = end;
   return true;
 });
-md.renderer.rules.math_inline = (toks, i) => `<span class="math-inline">${escapeHtml(toks[i].content)}</span>`;
-md.renderer.rules.math_display = (toks, i) => `<span class="math-display">${escapeHtml(toks[i].content)}</span>`;
+// The page never finishes laying out some formulas nested about 140 deep, so those stay TeX (in red, like a wrong one).
+function mathClass(tex, kind) {
+  let depth = 0;
+  for (const [mark] of tex.matchAll(/\\(?:begin|end)\b|\\[^]|[{}]/g)) {
+    if (mark === "{" || mark === "\\begin") { if (++depth > 100) return "math-error"; }
+    else if (mark === "}" || mark === "\\end") depth--;
+  }
+  return "math-" + kind;
+}
+for (const kind of ["inline", "display"]) {
+  md.renderer.rules["math_" + kind] = (toks, i) => `<span class="${mathClass(toks[i].content, kind)}">${escapeHtml(toks[i].content)}</span>`;
+}
 const alertIcons = { note: "ⓘ", tip: "💡", important: "❕", warning: "⚠", caution: "⛔" };
 
 // Split the first paragraph before inline parsing so the marker can't become a reference link.
@@ -255,7 +318,7 @@ md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
   const at = (line !== null ? ` data-line="${line}"` : "") + (lines !== null ? ` data-lines="${lines}"` : "");
   const lang = tokens[idx].info = fenceLang(tokens[idx].info);
   if (lang === "math" || lang === "mermaid") {   // a display formula / a diagram (see app.js renderMath, renderMermaid)
-    const cls = lang === "math" ? "math-block" : "mermaid-block";
+    const cls = lang === "math" ? mathClass(tokens[idx].content, "block") : "mermaid-block";
     return `<div class="${cls}"${at}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;
   }
   const html = fence(tokens, idx, opts, env, self);
@@ -334,14 +397,20 @@ export function frontMatter(text) {
 }
 
 export function renderBody(text, showFront = true, lines = "") {
+  try { return renderText(text, showFront, lines); }
+  catch (e) {   // never a blank page
+    return sourceNote("The preview failed: " + escapeHtml(String(e?.message || e)) + ".") + `<pre data-line="0">${escapeHtml(text)}</pre>\n`;
+  }
+}
+function renderText(text, showFront, lines) {
   const fm = frontMatter(text);
-  if (!fm) return renderMd(wikilinksToAnchors(text), lines);
+  if (!fm) return renderMd(text, lines);
   const [rows, n] = fm;
   const cells = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
   const rest = text.split("\n").slice(n).join("\n");
   // blank lines in place of the front matter keep data-line equal to the source line
   return (showFront ? `<table class="front-matter" data-line="0"${lines ? ` data-lines="${lines}:0-${n}"` : ""}><tbody>${cells}</tbody></table>\n` : "") +
-    renderMd("\n".repeat(n) + wikilinksToAnchors(rest), lines);
+    renderMd("\n".repeat(n) + rest, lines);
 }
 
 // Version helpers for the update check (same rules as the desktop's version_tuple).
@@ -364,44 +433,7 @@ export function parseRelease(data) {
     notes: String(data.body || "").trim(), download: apk ? apk.browser_download_url : null };
 }
 
-// Plain-text search used by the editor's find/replace. Returns [[start, end], ...].
-export function findAll(text, query, { regex = false, caseSensitive = false, limit = 5000 } = {}) {
-  if (!query) return { matches: [] };
-  let re;
-  try {
-    re = new RegExp(regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "gu" : "giu");
-  } catch (e) {
-    return { matches: [], error: "Invalid regular expression" };
-  }
-  const matches = [];
-  let m;
-  while ((m = re.exec(text))) {
-    if (m[0].length === 0) {   // a whole character on: from inside an emoji the "u" flag goes back to its start
-      re.lastIndex = m.index + (text.codePointAt(m.index) > 0xffff ? 2 : 1);
-      continue;
-    }
-    matches.push([m.index, m.index + m[0].length]);
-    if (matches.length >= limit) return { matches, more: true, re };
-  }
-  return { matches, re };
-}
-
-// What a regex replacement gives for the match at a position: like String.replace, but the pattern still sees the
-// text around the match (lookahead, lookbehind, \b, ^).
-export function replacer(text, re, replacement) {
-  const at = new RegExp(re.source, re.flags.replace("g", "y"));
-  return (start) => {
-    at.lastIndex = start;
-    const m = at.exec(text);
-    if (!m) return null;
-    return replacement.replace(/\$(?:([$&`'])|<([^>]*)>|(\d\d?))/g, (all, sign, name, digits) => {
-      if (sign) return sign === "$" ? "$" : sign === "&" ? m[0] : sign === "`" ? text.slice(0, start) : text.slice(start + m[0].length);
-      if (name !== undefined) return m.groups ? m.groups[name] ?? "" : all;
-      for (const n of [digits, digits[0]]) if (+n > 0 && +n < m.length) return (m[+n] ?? "") + digits.slice(n.length);
-      return all;
-    });
-  };
-}
+export { findAll, replacer } from "./find.js";
 
 export function recentPositions(records, place) {
   return [place, ...records.filter(p => p.uri !== place.uri)].slice(0, 200);

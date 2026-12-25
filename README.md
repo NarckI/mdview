@@ -291,6 +291,8 @@ plus a small native plugin for files. It is one document at a time rather than t
   a short code (a hash) per line of the last 200 files (fewer if they are long), never their text. Files from GitHub aren't
   marked. Turn it off with **Mark what changed** in ☰.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
+  A regular expression that takes too long is stopped with a message. **All** is one undo step, in long files too.
+- Lists or quotes nested more than about 50 to 100 deep show their innermost part as text.
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
 - Choose **☰ → Print or save as PDF…** to print the rendered document or select **Save as PDF** in Android’s print dialog.

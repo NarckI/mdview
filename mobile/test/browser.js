@@ -20,7 +20,11 @@ function chromium() {
 export async function openPage({ width = 390, height = 800 } = {}) {
   const exe = chromium();
   if (!exe) return null;
-  const { outputFiles: [bundle] } = await build({ ...appOptions(""), absWorkingDir: mobile, write: false, format: "iife", target: ["chrome90"] });
+  const bundles = {};
+  for (const entry of ["app", "findworker"]) {
+    const { outputFiles: [bundle] } = await build({ ...appOptions("", entry), absWorkingDir: mobile, write: false, format: "iife", target: ["chrome90"] });
+    bundles[`/${entry}.js`] = bundle.contents;
+  }
   const requests = [];
   const server = createServer((req, res) => {
     const path = decodeURIComponent(req.url.split("?")[0]);
@@ -28,7 +32,7 @@ export async function openPage({ width = 390, height = 800 } = {}) {
     const file = path === "/" ? "www/index.html" : path.startsWith("/katex/") ? "node_modules/katex/dist" + path.slice(6)
       : path === "/mermaid/mermaid.min.js" ? "node_modules/mermaid/dist/mermaid.min.js" : "www" + path;
     try {
-      const body = path === "/app.js" ? bundle.contents : readFileSync(join(mobile, file));
+      const body = bundles[path] ?? readFileSync(join(mobile, file));
       res.writeHead(200, { "content-type": TYPES[file.split(".").pop()] || "application/octet-stream" }).end(body);
     } catch { res.writeHead(404).end(); }
   });

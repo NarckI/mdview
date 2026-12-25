@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, ghSlug, wikilinksToAnchors, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, ghSlug, renderBody, frontMatter, versionTuple, newer, parseRelease, findAll } from "../src/render.js";
 import { readVersion } from "../build.mjs";
 
 test("GitHub slugs, like the desktop gh_slug", () => {
@@ -18,7 +18,7 @@ test("heading ids, duplicates numbered", () => {
 });
 
 test("Obsidian [[#Heading|label]] links", () => {
-  assert.equal(wikilinksToAnchors("see [[#My Part|here]] and [[#Other]]"), "see [here](#my-part) and [Other](#other)");
+  assert.match(renderBody("see [[#My Part|here]] and [[#Other]]"), />see <a href="#my-part">here<\/a> and <a href="#other">Other<\/a></);
 });
 
 test("fenced code: colours only when the language is named", () => {
