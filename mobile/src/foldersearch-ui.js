@@ -171,5 +171,10 @@ export function folderSearchUi(app) {
     input.blur();   // the keyboard covers the results
     if (!now || now.query !== wanted() || now.job.failed) typed(0);
   });
-  return { show, close, back, park, restore, shows: (state) => now === state };
+  // The same search from the start, when only its words are known. The browser is open at its folder.
+  function again(query) {
+    input.value = query;
+    begin(query);
+  }
+  return { show, close, back, park, restore, again, shows: (state) => now === state };
 }

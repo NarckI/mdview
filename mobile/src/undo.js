@@ -28,6 +28,9 @@ function joins(last, c) {
   return !last.in && !c.in && (c.at + c.out.length === last.at || c.at === last.at);
 }
 
+const isStep = (c) => Number.isInteger(c?.at) && c.at >= 0 && typeof c.in === "string" && typeof c.out === "string" &&
+  [c.before, c.after].every((s) => Array.isArray(s) && s.length === 2 && s.every(Number.isInteger));
+
 export function undoLog({ steps = 2000, size = 2e7 } = {}) {
   let now = "", before = [0, 0], after = null, done = [], undone = [], chars = 0;
   const log = {
@@ -52,13 +55,42 @@ export function undoLog({ steps = 2000, size = 2e7 } = {}) {
     // What to do to the text: put `text` in place of [start, end] and select `selection`. Null: nothing to undo.
     undo() { return step(done, undone, "in", "out", "before"); },
     redo() { return step(undone, done, "out", "in", "after"); },
+    // The steps nearest to this text as JSON of about `max` characters at most, "" if there are none. unpack takes them
+    // back; the caller makes sure that the text is the same.
+    pack(text, max) {
+      if (text !== now) return "";
+      let room = max;
+      const last = (from, least) => {   // the end of the list, until less than `least` is left
+        const out = [];
+        for (let i = from.length - 1; i >= 0; i--) {
+          const { at, out: old, in: put, before, after } = from[i];
+          if (old.length + put.length > room - least) break;
+          const json = JSON.stringify({ at, out: old, in: put, before, after });
+          if (json.length + 1 > room - least) break;
+          room -= json.length + 1;
+          out.unshift(json);
+        }
+        return out;
+      };
+      const redo = last(undone, max / 2), undo = last(done, 0);
+      return redo.length || undo.length ? `{"done":[${undo}],"undone":[${redo}]}` : "";
+    },
+    unpack(text, json) {
+      log.reset(text);
+      let steps;
+      try { steps = JSON.parse(json); } catch { return; }
+      if (![steps?.done, steps?.undone].every((list) => Array.isArray(list) && list.every(isStep))) return;
+      ({ done, undone } = steps);
+      for (const c of [...done, ...undone]) { c.time = -Infinity; chars += c.in.length + c.out.length; }
+    },
   };
   function step(from, to, old, next, selection) {
     const c = from.pop();
     if (!c) return null;
+    const start = c.at, end = c.at + c[old].length;
+    if (now.slice(start, end) !== c[old]) { log.reset(now); return null; }   // never put text where it doesn't belong
     to.push(c);
     c.time = -Infinity;   // what is typed now is a new step
-    const start = c.at, end = c.at + c[old].length;
     now = now.slice(0, start) + c[next] + now.slice(end);
     return { start, end, text: c[next], selection: c[selection], whole: now };
   }
@@ -97,6 +129,8 @@ export function editorHistory(e) {
   const edits = {
     undo: () => go("undo"), redo: () => go("redo"),
     reset: () => log.reset(e.value),
+    pack: (max) => log.pack(e.value, max),
+    unpack: (json) => log.unpack(e.value, json),
     // Call it before changing the text by code; caret: where the caret is before and after, if not at the change.
     note: (caret) => log.note(e.value, caret === undefined ? [e.selectionStart, e.selectionEnd] : [caret, caret], caret !== undefined),
   };

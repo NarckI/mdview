@@ -68,6 +68,9 @@ public class MdFilePlugin extends Plugin {
     private Intent pendingIntent;  // that intent
     private Intent seen;           // the last intent taken: the first one comes twice
     private boolean pageReady;     // the page called launchFile(): later intents go out as events
+    private JSObject pendingAnswer; // of the file picker, for a page that did not ask it, see answer()
+    private volatile Bundle openPicker;     // the saved call of a picker that was opened from an earlier screen
+    static Intent newest;          // the last intent taken in this process, see MainActivity
 
     // ---------- intents: "Open with" (VIEW, EDIT) and "Share" (SEND) ----------
     @Override
@@ -75,7 +78,7 @@ public class MdFilePlugin extends Plugin {
         if (intent == null || intent == seen || intent.getBooleanExtra(CONSUMED, false)) return;
         String action = intent.getAction();
         if (!opensFile(action) && !Intent.ACTION_SEND.equals(action)) return;
-        seen = intent;
+        seen = newest = intent;
         getActivity().setIntent(intent);   // if the activity is recreated before the page has the file, the new one gets it
         io.execute(() -> {
             JSObject file = fileFromIntent(intent);
@@ -136,18 +139,50 @@ public class MdFilePlugin extends Plugin {
     public void launchFile(PluginCall call) {
         // Queue behind fileFromIntent so a slow launch intent wins over crash restoration.
         io.execute(() -> {
-            JSObject file;
+            JSObject file, answer;
             synchronized (lock) {
                 pageReady = true;
                 file = pending;
+                answer = pendingAnswer;
+                pendingAnswer = null;
                 // Not again when the activity is recreated. Only now: Android can recreate it before the page has asked
                 // (seen just after an installation), and then the new one has to take the file.
                 if (pendingIntent != null) pendingIntent.putExtra(CONSUMED, true);
                 pending = null;
                 pendingIntent = null;
             }
-            call.resolve(file != null ? file : new JSObject());
+            if (file == null) file = new JSObject();
+            if (answer != null) file.put("answer", answer);
+            call.resolve(file);
         });
+    }
+
+    // ---------- answers of the file picker ----------
+    // When Android makes the screen anew behind the picker, the page that asked is gone. Capacitor then runs the callback with
+    // a new call made from the saved options, and its answer reaches nobody. The new page gets it instead, with what was
+    // asked: from launchFile or as an event. Call it on io.
+    private void answer(PluginCall call, JSObject result) {
+        if (!PluginCall.CALLBACK_ID_DANGLING.equals(call.getCallbackId())) {
+            if (result.has("error")) call.reject(result.getString("error")); else call.resolve(result);
+            return;
+        }
+        openPicker = null;
+        result.put("method", call.getMethodName());
+        result.put("options", call.getData());
+        synchronized (lock) {
+            if (!pageReady) { pendingAnswer = result; return; }
+        }
+        notifyListeners("pickerAnswer", result, true);
+    }
+
+    // Capacitor only saves the call of this very screen: a second new screen behind the same picker would lose it.
+    @Override
+    protected void restoreState(Bundle state) { openPicker = state; }
+
+    @Override
+    protected Bundle saveInstanceState() {
+        Bundle own = super.saveInstanceState();
+        return own != null ? own : openPicker;
     }
 
     @PluginMethod
@@ -204,18 +239,20 @@ public class MdFilePlugin extends Plugin {
     private Uri shareFile(Context ctx, String name, String text) throws IOException {
         File dir = new File(ctx.getCacheDir(), "share");
         if (!dir.mkdirs() && !dir.isDirectory()) throw new IOException("Cannot create share folder");
-        long cutoff = System.currentTimeMillis() - 86400000L;
-        File[] files = dir.listFiles();
-        if (files != null) {
-            for (File old : files) {
-                if (old.isFile() && old.lastModified() < cutoff) old.delete();
-            }
-        }
+        deleteOld(dir.listFiles());
         File file = new File(dir, name);
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
         }
         return FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", file);
+    }
+
+    private static void deleteOld(File[] files) {
+        long cutoff = System.currentTimeMillis() - 86400000L;
+        if (files == null) return;
+        for (File old : files) {
+            if (old.isFile() && old.lastModified() < cutoff) old.delete();
+        }
     }
 
     // ---------- open ----------
@@ -240,9 +277,9 @@ public class MdFilePlugin extends Plugin {
             try {
                 JSObject o = readFile(uri);
                 o.put("persisted", persisted);
-                call.resolve(o);
+                answer(call, o);
             } catch (Exception e) {
-                call.reject(message(e));
+                answer(call, error(message(e)));
             }
         });
     }
@@ -284,8 +321,8 @@ public class MdFilePlugin extends Plugin {
         io.execute(() -> {
             try {
                 if (!persist(tree, result.getData().getFlags())) throw new IOException("Cannot keep folder access");
-                call.resolve(folderInfo(tree));
-            } catch (Exception e) { call.reject(message(e)); }
+                answer(call, folderInfo(tree));
+            } catch (Exception e) { answer(call, error(message(e))); }
         });
     }
 
@@ -454,13 +491,16 @@ public class MdFilePlugin extends Plugin {
         });
     }
 
-    private File copyText() { return new File(getContext().getCacheDir(), "save-as.txt"); }
+    // Each Save As has a file of its own: with one for all, a second one could change the text of a first that is still written.
+    private File copyText(PluginCall call) { return new File(getContext().getCacheDir(), call.getString("copy", "save-as.txt")); }
 
     @PluginMethod
     public void saveAs(PluginCall call) {
         // The data of a waiting call is put in the activity's saved state (twice), and more than 1 MB there crashes
         // the app as soon as the file picker covers it. So the text waits in a file.
-        try (FileOutputStream out = new FileOutputStream(copyText())) {
+        deleteOld(getContext().getCacheDir().listFiles((dir, name) -> name.startsWith("save-as")));
+        call.getData().put("copy", "save-as-" + System.currentTimeMillis() + ".txt");
+        try (FileOutputStream out = new FileOutputStream(copyText(call))) {
             out.write(call.getString("text", "").getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) { call.reject(message(e)); return; }
         call.getData().remove("text");
@@ -475,20 +515,20 @@ public class MdFilePlugin extends Plugin {
     private void created(PluginCall call, ActivityResult result) {
         if (call == null) return;
         Uri uri = resultUri(result);
-        if (uri == null) { copyText().delete(); call.reject("cancelled"); return; }
+        if (uri == null) { copyText(call).delete(); call.reject("cancelled"); return; }
         persist(uri, result.getData().getFlags());
         io.execute(() -> {
             try {
-                writeFile(uri, readBytes(Uri.fromFile(copyText()), 200));
-                copyText().delete();
+                writeFile(uri, readBytes(Uri.fromFile(copyText(call)), 200));
+                copyText(call).delete();
                 JSObject o = new JSObject();
                 o.put("uri", uri.toString());
                 o.put("name", displayName(uri));
                 o.put("writable", true);
                 o.put("persisted", true);
-                call.resolve(o);
+                answer(call, o);
             } catch (Exception e) {
-                call.reject(message(e));
+                answer(call, error(message(e)));
             }
         });
     }
