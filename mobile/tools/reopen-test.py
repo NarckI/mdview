@@ -255,8 +255,13 @@ def save_behind_picker(words):
             break
     else:
         fail("the app was ended behind the file picker, and the copy was not written")
+    for _ in range(15):   # the page is only loading when the copy is written
+        read = any(words in t for p, t, _ in screen() if p == PKG)
+        if read:
+            break
+        time.sleep(2)
     shot("saved-behind-the-picker")
-    if not any(words in t for p, t, _ in screen() if p == PKG):
+    if not read:
         print("::warning::the copy was written, but uiautomator does not read the text in the app: look at the picture", flush=True)
     print("ok: a copy saved although the app was ended behind the file picker:", copies(words), flush=True)
 
