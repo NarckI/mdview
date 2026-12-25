@@ -225,6 +225,7 @@ def copies(words):
 
 def save_behind_picker(words):
     """Save a copy, and the app is ended while the file picker is open: the copy must still be written, and the text stay open."""
+    shell(f"am force-stop {PKG}")   # else mdview asks first whether to save the text that is open
     share(words)
     wait_for(words, "a text to save")
     tap("Menu")
