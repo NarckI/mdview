@@ -7,9 +7,11 @@ import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars, registerPlugin } from "@capacitor/core";
 import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, parseRelease, newer, plainHref } from "./render.js";
-import { searcher, replacement } from "./find.js";
+import { findAll, searcher, replacement } from "./find.js";
 import { editorHistory, putText } from "./undo.js";
 import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
+import { locateLine } from "./foldersearch.js";
+import { folderSearchUi } from "./foldersearch-ui.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 import { commentsUi } from "./comments-ui.js";
@@ -302,6 +304,7 @@ async function forget({ tree, name }) {
 }
 
 function closeBrowser() {
+  folderSearch.close();
   browsing = null;
   browser.hidden = true;
 }
@@ -311,12 +314,17 @@ function upFolder() {
   else closeBrowser();
 }
 
-async function browse({ tree, name, github }, path = []) {
+function showBrowser(folder) {
   closeDrawer();
-  const folder = { tree, name, path, github };
   browsing = folder;
   browser.hidden = false;
-  browser.querySelector("strong").textContent = [name, ...path].join(" / ");
+  browser.querySelector("strong").textContent = [folder.name, ...folder.path].join(" / ");
+}
+
+async function browse({ tree, name, github }, path = []) {
+  const folder = { tree, name, path, github };
+  showBrowser(folder);
+  folderSearch.show(folder);
   const list = browser.querySelector("ul");
   list.replaceChildren();
   browser.scrollTop = 0;
@@ -449,6 +457,81 @@ async function followNote(href) {
   if (!path) return;
   if (path.join("/") === folder.path.join("/")) return jumpTo(fragment);   // stay: loading it again would drop edits
   await openPath({ ...folder, path }, title, fragment);
+}
+
+// ---------- searching the text of a folder ----------
+const isOpen = (folder, path) => doc.open && doc.folder?.tree === folder.tree && doc.folder.path.join("/") === path.join("/");
+const folderSearch = folderSearchUi({
+  MdFile, browse, open: openFound,
+  own: (folder, path) => (isDirty() && isOpen(folder, path) ? text() : null),
+});
+// A line that was found, in the preview like a link's target: the editor can't show a mark without the keyboard.
+// Back returns to the results (state).
+async function openFound(state, path, row) {
+  const folder = { ...state.folder, path }, panel = browsing, here = isOpen(folder, path);
+  try {
+    if (here) {   // stay: loading it again would drop edits
+      folderSearch.park(state);
+      closeBrowser();
+      setMode("view", { keepPlace: false });
+    } else {
+      const file = await load(() => MdFile.readPath(folder));
+      if (!file || panel !== browsing || !folderSearch.shows(state)) return;
+      folderSearch.park(state);
+      showDoc({ ...file, folder }, { mode: "view" });
+    }
+  } catch (e) { return toast(`Can't open ${path[path.length - 1]}: ${msg(e)}`); }
+  historyStack.push({ found: state });
+  const { id } = doc;
+  if (here) await checkDisk();   // the newest text, if there are no edits
+  if (id === doc.id && !browsing && doc.mode === "view") await landOn(state.query, row);
+}
+function showResults(state) {
+  showBrowser(state.folder);
+  folderSearch.restore(state);
+}
+// Goes to the match and marks it, as the find bar does.
+async function landOn(query, row) {
+  const now = locateLine(text(), query, row), line = now ? now.line : Math.min(row.line, text().split("\n").length - 1);
+  let needle = "";
+  if (now) {
+    // The find bar knows fewer spellings of a letter than the search: then look for the one that is there.
+    const [whole] = findAll(now.match, query).matches;
+    needle = whole && whole[1] - whole[0] === now.match.length ? query : now.match;
+    Object.assign(findState, { q: needle, cur: -1, regex: false, caseSensitive: false });
+    for (const id of ["#f-case", "#f-regex"]) $(id).classList.remove("on");
+    el.fq.value = needle;
+    showFind(false);
+    findState.landed = true;
+    findHere(({ n }) => {
+      if (n) return showCount(`${n} found`);
+      closeFind();
+      toast("This match can't be shown in the preview, only in the editor.");   // a link's address, for example
+    });
+  } else toast(`“${query}” is no longer in ${doc.name}.`);
+  const go = () => {
+    scrollPreviewToLine(line);
+    const i = findState.landed ? matchAt(line, needle) : -1;
+    if (i >= 0) goFind(i);
+  };
+  const place = restoring = { uri: doc.uri };   // instead of the remembered place
+  go();
+  await waitForLayout(() => restoring !== place || doc.mode !== "view");   // images and diagrams move it
+  if (restoring !== place) return;
+  restoring = null;
+  if (doc.mode === "view") go();
+}
+// Which of the marks in the preview is the first one of a line of the source, or -1.
+function matchAt(line, needle) {
+  let block = null;
+  for (const e of el.article.querySelectorAll("*")) if (e.mdLines && e.mdLines[0] <= line && line < e.mdLines[1]) block = e;   // the innermost
+  if (!block) return -1;
+  const inside = [];
+  findState.marks.forEach(([m], i) => { if (block.contains(m)) inside.push(i); });
+  const before = findAll(text().split("\n").slice(block.mdLines[0], line).join("\n"), needle).matches.length;
+  const i = inside[Math.min(before, inside.length - 1)] ?? -1;
+  for (let d = findState.marks[i]?.[0].closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+  return i;
 }
 
 function loadImages(root) {
@@ -1254,19 +1337,23 @@ const findState = { open: false, q: "", marks: [], cur: -1, matches: [], regex: 
 const finder = searcher();
 const findOptions = (limit) => ({ regex: findState.regex, caseSensitive: findState.caseSensitive, limit });
 
-function openFind(replace) {
-  if (!doc.open) return;
+function showFind(replace) {
   findState.open = true;
+  findState.landed = false;   // opened by a search result: Back then returns to the results at once
   el.findbar.hidden = false;
   el.frow.hidden = !(replace && doc.mode === "edit");
   document.body.classList.add("finding");
+}
+function openFind(replace) {
+  if (!doc.open) return;
+  showFind(replace);
   const sel = doc.mode === "edit" ? text().slice(el.editor.selectionStart, el.editor.selectionEnd) : String(getSelection());
   if (sel && !sel.includes("\n") && sel.length < 200) el.fq.value = sel;
   el.fq.focus(); el.fq.select();
   runFind(true);
 }
 function closeFind() {
-  findState.open = false;
+  findState.open = findState.landed = false;
   el.findbar.hidden = true;
   document.body.classList.remove("finding");
   finder.close();
@@ -1646,10 +1733,19 @@ const comments = commentsUi({
 async function onBack() {
   if (!el.dialog.hidden) return finishDialog(-1);
   if (comments.back()) return;
-  if (browsing) return upFolder();
+  if (browsing) return folderSearch.back() || upFolder();
   if (el.drawer.classList.contains("open")) return closeDrawer();
-  if (findState.open) return closeFind();
+  const results = historyStack[historyStack.length - 1]?.found;
+  if (findState.open) {
+    const { landed } = findState;
+    closeFind();
+    if (!landed || !results) return;
+  }
   if (doc.open && doc.mode === "edit" && doc.uri) return setMode("view");
+  if (doc.open && results) {
+    historyStack.pop();
+    return showResults(results);
+  }
   if (doc.open && historyStack.length) {
     let previous;
     try {
@@ -1743,7 +1839,7 @@ function wire() {
     b.onclick = () => FORMAT[b.dataset.fmt]();
   }
 
-  el.fq.addEventListener("input", () => runFind(true));
+  el.fq.addEventListener("input", () => { findState.landed = false; runFind(true); });
   el.fq.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); goFind(findState.cur + (e.shiftKey ? -1 : 1)); } });
   $("#f-next").onclick = () => goFind(findState.cur + 1);
   $("#f-prev").onclick = () => goFind(Math.max(findState.cur, 0) - 1);

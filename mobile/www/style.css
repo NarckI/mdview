@@ -300,12 +300,36 @@ mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-sh
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 }
 
-#browser { position: fixed; inset: 0; z-index: 12; overflow: auto; background: var(--bg);
+#browser { position: fixed; left: 0; right: 0; top: 0; height: var(--vvh, 100%); z-index: 12; overflow: auto; background: var(--bg);
   padding: calc(var(--st) + 12px) calc(var(--sr) + 16px) calc(var(--sb) + 16px) calc(var(--sl) + 16px); }
 #browser .recentbox { max-width: 720px; margin: auto; }
 #browser header { display: flex; align-items: center; justify-content: space-between; overflow-wrap: anywhere;
   border-bottom: 1px solid var(--border); padding: 6px 8px; margin-bottom: 8px; }
 #browser .rname { white-space: normal; overflow-wrap: anywhere; }
+/* searching the text of the folder (see foldersearch-ui.js) */
+#fs-top { position: sticky; top: calc(-12px - var(--st)); z-index: 1; margin: calc(0px - var(--st)) -8px 8px; padding: calc(var(--st) + 4px) 8px 4px; background: var(--bg); }
+#browser header { position: relative; z-index: 2; }   /* above the part of #fs-top that is behind the status bar */
+#fs-box { position: relative; }
+#fs-box svg { position: absolute; left: 12px; top: 12px; width: 20px; height: 20px; color: var(--muted); pointer-events: none; }
+#fs-q { display: block; width: 100%; height: 44px; padding: 0 12px 0 40px; font: 16px var(--ui); color: var(--fg); background: var(--bg);
+        border: 1px solid var(--muted); border-radius: 10px; outline: none; }
+#fs-q:focus { border-color: var(--link); box-shadow: 0 0 0 1px var(--link); }
+#fs-status { margin: 8px 8px 0; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#fs-found li { display: block; border-radius: 0; padding: 6px 0; }
+#fs-found li + li { border-top: 1px solid var(--border); }
+#fs-found button { display: flex; width: 100%; text-align: left; padding: 9px 8px; border-radius: 8px; }
+#fs-found button:active { background: var(--code); }
+#fs-found button.fs-last { background: var(--code); }
+#fs-found .fs-file { flex-wrap: wrap; align-items: center; gap: 0 8px; }
+.fs-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.fs-count { flex: none; min-width: 26px; padding: 1px 8px; border-radius: 12px; font-size: 13px; text-align: center; color: var(--muted); background: var(--code); border: 1px solid var(--border); }
+.fs-dir { flex: 0 0 100%; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.fs-line { gap: 10px; font-size: 15px; line-height: 1.4; }
+.fs-n { flex: none; min-width: 28px; text-align: right; font-size: 13px; line-height: 21px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.fs-text { flex: 1; min-width: 0; overflow-wrap: anywhere; unicode-bidi: plaintext; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.fs-text mark { background: #ffe14d; color: #000; border-radius: 2px; }
+#fs-found .fs-more { padding-left: 46px; font-size: 14px; color: var(--link); }
+.fs-note { margin: 4px 8px 4px 46px; font-size: 13px; color: var(--muted); }
 .image-placeholder { border-radius: 6px; padding: 4px 8px; max-width: 100%; overflow-wrap: anywhere;
   font-size: .85em; color: var(--link); background: var(--code); }
 @media print { .image-placeholder { display: none; } }

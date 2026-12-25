@@ -307,6 +307,15 @@ plus a small native plugin for files. It is one document at a time rather than t
   and its subfolders. Relative Markdown links and images work inside that tree. Back returns to the previous file.
   To forget a folder and release access, tap **✕** beside it. If you opened a file separately, tap a relative link
   or image placeholder to grant access. Some file providers require reopening the file through **Folders**.
+- **Search a folder:** open it under **Folders** and type in **Search text in this folder**. mdview looks through the
+  Markdown and text files of that folder and all its subfolders, except hidden ones and `node_modules`. Results appear as
+  they are found, by file, with the matching lines. Tap one to open the file in the preview at the match; Back returns to the results.
+  - Upper and lower case are the same. The open file is searched with your unsaved edits.
+  - Files over 10 MB and files that can't be read are skipped and counted. A search lists up to 100 lines per file and
+    10,000 in all, and stops after 20,000 files or 5,000 folders. It says so when it stops early.
+  - Phones read files one by one, so a folder with thousands of files takes a while. The search waits while a result is open.
+  - It searches the Markdown source, so a match in a link address, for example, can't be marked in the preview.
+  - GitHub repositories can't be searched this way.
 - `[[Note]]` links work there too: mdview looks next to the file first, then for a note with that name anywhere in the
   open folder or GitHub repository. In a very large folder it stops after 2,000 subfolders or 20,000 entries.
 - **Comments:** select text in the preview, tap **Comment** at the bottom right and write your note. Commented passages are
