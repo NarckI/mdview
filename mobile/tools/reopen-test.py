@@ -76,35 +76,22 @@ def shot(name):
         f.write(adb("exec-out", "screencap", "-p"))
 
 
-def drawn():
-    """Whether anything is drawn where the document is, by the pixels: below the app's bar, right of the closed menu's shadow."""
+def picture():
+    """(width, rows) of the app's part of the screen: no status bar, no shadow of the closed menu, no gesture bar."""
     raw = adb("exec-out", "screencap")
     if len(raw) < 16:
-        return False
+        return 0, []
     width, height = struct.unpack("<II", raw[:8])
-    pixels = raw[len(raw) - width * height * 4:]
-    top, bottom, left = height * 14 // 100, height * 90 // 100, width // 10
-    ink = 0
-    for y in range(top, bottom):
-        row = pixels[(y * width + left) * 4:(y + 1) * width * 4]
-        ink += sum(green < 100 for green in row[1::4])
-    return ink > 100
+    pixels, left = raw[len(raw) - width * height * 4:], width // 10
+    return width - left, [pixels[(y * width + left) * 4:(y + 1) * width * 4] for y in range(height * 5 // 100, height * 90 // 100)]
 
 
-def look_again(words, step):
-    """uiautomator can keep an old picture of a WebView that was made anew: the document is on the screen, but its text is not in the
-    dump (2026-12-25). The page must not be empty then, and the editor must hold the text. Back in the preview the dump is new."""
-    if not drawn():
-        fail(f"{step}: the page is empty")
-    print(f"{step}: something is drawn, but uiautomator has no text of it; looking in the editor", flush=True)
-    tap("Edit")
-    for _ in range(10):
-        if any(words in t for p, t, _ in screen() if p == PKG):
-            break
-        time.sleep(1)
-    else:
-        fail(f"{step}: {words!r} is not in the editor either")
-    tap("Preview")
+def same_picture(one, other):
+    """Whether two pictures show the same, but for a few pixels."""
+    if not one[1] or one[0] != other[0] or len(one[1]) != len(other[1]):
+        return False
+    differ = sum(abs(p - q) > 40 for a, b in zip(one[1], other[1]) if a != b for p, q in zip(a[1::4], b[1::4]))
+    return differ <= one[0] * len(one[1]) // 2000
 
 
 def fail(why):
@@ -124,9 +111,15 @@ def fail(why):
     sys.exit("::error::" + why)
 
 
+scale = "1.0"
+shown = {}   # {(words, font size): the picture of them, once uiautomator had read the words there}
+
+
 def wait_for(words, step, without=None, limit=45):
-    """Until the app shows these words, twice in a row: a page about to be replaced doesn't count."""
-    end, hits, seen, again = time.time() + limit, 0, [], time.time() + 15
+    """Until the app shows these words, twice in a row: a page about to be replaced doesn't count.
+    uiautomator can keep an old state of a WebView whose screen was made anew twice: the document is there, but not its text (2 of 2
+    runs, 2026-12-25). Then the screen has to look exactly as it did when the same words were read at the same font size."""
+    end, hits, seen = time.time() + limit, 0, []
     while time.time() < end:
         found = screen()
         nodes = [t for p, t, _ in found if p == PKG]
@@ -135,14 +128,15 @@ def wait_for(words, step, without=None, limit=45):
         bad += [t for t in nodes if "stopped unexpectedly" in t or (without and without in t)]
         if bad:
             fail(f"{step}: the app shows {bad[0]!r}")
-        hits = hits + 1 if any(words in t for t in nodes) else 0
+        read = any(words in t for t in nodes)
+        alike = not read and nodes and (words, scale) in shown and same_picture(picture(), shown[words, scale])
+        hits = hits + 1 if read or alike else 0
         if hits == 2:
+            if read:
+                shown.setdefault((words, scale), picture())
             shot(re.sub(r"\W+", "-", step))
-            print("ok:", step, flush=True)
+            print("ok:", step, "" if read else "(by its picture, uiautomator has no text)", flush=True)
             return
-        if words != START_PAGE and not hits and time.time() > again and "Edit" in nodes:
-            look_again(words, step)
-            again = end
         time.sleep(1)
     what = "the start page, the document is gone" if any(START_PAGE in t for t in seen) else f"last seen {seen[:12]}"
     fail(f"{step}: {words!r} not shown after {limit} s, but {what}")
@@ -165,8 +159,10 @@ def from_launcher():
     print(shell(f"am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {PKG}/.MainActivity"))
 
 
-def font(scale):
+def font(size):
     """Changes the font size and waits until Android has made the screen anew for it."""
+    global scale
+    scale = size
     before = created()
     shell(f"settings put system font_scale {scale}")
     for _ in range(20):
@@ -190,9 +186,9 @@ def killed():
 def check():
     share("kept on the screen")
     wait_for("kept on the screen", "shared text")
-    font(1.15)
+    font("1.15")
     wait_for("kept on the screen", "after another font size")
-    font(1.0)
+    font("1.0")
     wait_for("kept on the screen", "after the font size changed back")
     killed()
     from_launcher()
@@ -230,7 +226,7 @@ def check():
     else:
         shot("not-lent")
         return print("::warning::not checked: a file from another app, this script could not lend one:", row[:200], [t for _, t, _ in screen()][:12])
-    font(1.15)
+    font("1.15")
     wait_for("a lent file", "a lent file after another font size")
     share("shared after the file")
     wait_for("shared after the file", "a text after the file")
