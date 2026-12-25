@@ -115,6 +115,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
           script: |
             sh mobile/tools/smoke.sh "$(ls apk/*.apk | head -1)" smoke
+            if [ "${{ inputs.release }}" != "true" ]; then python3 mobile/tools/reopen-test.py smoke/recreate; fi
             if [ -f old/old.apk ]; then python3 mobile/tools/update-test.py old/old.apk smoke/update; fi
             if [ -f old/old.apk ]; then python3 mobile/tools/update-test.py old/old.apk smoke/reopen "$(ls apk/*.apk | head -1)"; fi
       - uses: actions/upload-artifact@v7
