@@ -142,13 +142,30 @@ def wait_for(words, step, without=None, limit=45):
     fail(f"{step}: {words!r} not shown after {limit} s, but {what}")
 
 
+def messages():
+    """How often Android said that another app hangs."""
+    log = adb("logcat", "-d").decode(errors="replace")
+    return len([l for l in log.splitlines() if "Application Not Responding" in l and "Setting back callback OnBack" in l and PKG not in l])
+
+
+def button(words):
+    return next((c for p, t, c in screen() if p == PKG and t == words), None)
+
+
 def tap(words):
+    """Such a message can come up just before the tap and take it (2026-12-25). Only then the button is tapped again."""
+    before = messages()
     for _ in range(15):
-        at = next((c for p, t, c in screen() if p == PKG and t == words), None)
+        at = button(words)
         if at:
-            return shell("input tap %d %d" % at)
+            shell("input tap %d %d" % at)
+            time.sleep(2)
+            if messages() == before or not button(words):
+                return
+            print("a message of Android took the tap on", words, flush=True)
+            before = messages()
         time.sleep(1)
-    fail(f"no button {words!r}")
+    fail(f"no button {words!r}, or it did nothing")
 
 
 def share(text):
