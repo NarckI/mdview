@@ -111,6 +111,8 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: true
+          # the usual options and fixed DNS servers: with those of the machine the emulator often can't find api.github.com
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
           script: |
             sh mobile/tools/smoke.sh "$(ls apk/*.apk | head -1)" smoke
             if [ -f old/old.apk ]; then python3 mobile/tools/update-test.py old/old.apk smoke/update; fi

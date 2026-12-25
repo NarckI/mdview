@@ -83,14 +83,12 @@ def ask_by_hand():
             tap(check[3], "check-now")
             time.sleep(1)
             shot("answer")
-            print("the app says:", [n[1] for n in screen() if n[0] == PKG and re.search("GitHub|updates:|latest version|available", n[1])], flush=True)
-            return
+            answer = [n[1] for n in screen() if n[0] == PKG and re.search("GitHub|updates:|latest version|available", n[1])]
+            print("the app says:", answer, flush=True)
+            return " ".join(answer)
         adb("shell", "input", "swipe", "120", "500", "120", "200", "300")
 
 
-adb("shell", "svc", "data", "enable")
-adb("shell", "svc", "wifi", "disable")   # the emulator's Wi-Fi often can't reach GitHub ("Failed to fetch"), its mobile data can
-time.sleep(5)
 for left in ("com.android.settings", "com.google.android.packageinstaller"):   # pages left open by an earlier run
     adb("shell", "am", "force-stop", left)
 adb("uninstall", PKG)
@@ -98,10 +96,11 @@ adb("install", APK, check=True)
 old = version()
 adb("shell", "am", "start", "-W", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT",
     "'# kept through the update'", "-n", PKG + "/.MainActivity", check=True)
-end, allowed, started, asked = time.time() + 150, 0, False, time.time()
+end, allowed, started, asked = time.time() + 300, 0, False, time.time()
+answer = ""
 while version() == old:
     if time.time() > end:
-        fail("not updated in time")
+        fail("not updated in time" + (": GitHub's hourly limit for this machine is used up, run this job again" if "answered 403" in (answer or "") else ""))
     nodes = screen()
     app = [n for n in nodes if n[0] == PKG]
     other = [n for n in nodes if n[0] != PKG]
@@ -129,7 +128,7 @@ while version() == old:
     elif pill and (not started or allowed):
         tap(pill[3], "pill")
     elif not started and time.time() - asked > 20:   # not offered: ask by hand, then the app says what is wrong
-        ask_by_hand()
+        answer = ask_by_hand()
         asked = time.time()
     elif allowed and not adb("shell", "pidof", PKG).strip():   # some Android versions stop the app here
         adb("shell", "am", "start", "-n", PKG + "/.MainActivity")
