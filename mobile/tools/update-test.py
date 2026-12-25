@@ -69,11 +69,9 @@ def fail(why):
 
 
 def ask_by_hand():
-    """☰ → Check for updates now. Prints what the app answers and what GitHub tells the phone and this machine."""
-    url = "https://api.github.com/repos/NarckI/mdview/releases/latest"
-    for where, run in ("phone", lambda *a: adb("shell", *a)), ("machine", lambda *a: subprocess.run(a, capture_output=True).stdout):
-        head = run("curl", "-sI", "-m", "10", url).decode(errors="replace")
-        print(where, "asks GitHub:", re.findall(r"(?im)^(HTTP\S* \d+|x-ratelimit-(?:remaining|used): \d+)", head), flush=True)
+    """☰ → Check for updates now. Prints what the app answers and what GitHub tells this machine."""
+    head = subprocess.run(["curl", "-sI", "-m", "10", "https://api.github.com/repos/NarckI/mdview/releases/latest"], capture_output=True).stdout.decode(errors="replace")
+    print("this machine asks GitHub:", re.findall(r"(?im)^(HTTP\S* \d+|x-ratelimit-remaining: \d+)", head), flush=True)
     menu = next((n for n in screen() if n[0] == PKG and n[1] == "Menu"), None)
     if not menu:
         return
@@ -90,6 +88,9 @@ def ask_by_hand():
         adb("shell", "input", "swipe", "120", "500", "120", "200", "300")
 
 
+adb("shell", "svc", "data", "enable")
+adb("shell", "svc", "wifi", "disable")   # the emulator's Wi-Fi often can't reach GitHub ("Failed to fetch"), its mobile data can
+time.sleep(5)
 for left in ("com.android.settings", "com.google.android.packageinstaller"):   # pages left open by an earlier run
     adb("shell", "am", "force-stop", left)
 adb("uninstall", PKG)
