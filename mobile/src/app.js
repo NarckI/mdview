@@ -51,6 +51,8 @@ DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
     if (key === linesKey) node.mdLines = range.split("-").map(Number);
     node.removeAttribute("data-lines");
     data.forceKeepAttr = true;   // it is gone already, nothing to check
+  } else if (data.attrName === "src" && node.nodeName === "INPUT" && doc.folder?.github) {
+    data.keepAttr = false;   // a picture button would be loaded
   } else if ((data.attrName === "id" || data.attrName === "name") && (APP_IDS.has(v) || v in document || v in form)) data.attrValue = DOC_ID + v;
 });
 
@@ -595,10 +597,13 @@ function render(force) {
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
     ...(doc.folder?.github ? {
       USE_PROFILES: { html: true },
-      FORBID_TAGS: ["style", "form", "audio", "video", "source", "track", "input"],
+      FORBID_TAGS: ["style", "form", "audio", "video", "source", "track"],
       FORBID_ATTR: ["srcset", "data-rel-src", "style", "background", "poster", "ping"],
     } : {}),
   });
+  if (doc.folder?.github) {   // of all fields only our own task boxes, and those can't be ticked
+    for (const x of fragment.querySelectorAll("input")) if (!x.dataset.mdtask?.startsWith(linesKey + ":")) x.remove();
+  }
   ticks.enable(fragment, linesKey, !doc.folder?.github);
   // Raw HTML in a document must not look like the app's marks.
   for (const x of fragment.querySelectorAll(".mdnew, .mdcut, .mdcut-end, .mdnote")) x.classList.remove("mdnew", "mdcut", "mdcut-end", "mdnote");

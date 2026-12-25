@@ -149,6 +149,18 @@ ui("files from GitHub are read only; a copy saved here isn't", async (p) => {
   assert.equal(await p.src(), "- [x] a\n");
 });
 
+ui("files from GitHub show which tasks are done, and no other fields", async (p) => {
+  const shown = await p.run(async () => {
+    const folder = { tree: "https://github.com/demo/book/tree/main", name: "demo/book", github: true, path: ["R.md"] };
+    const raw = '<input type="image" src="/spy.png"><input type="checkbox" class="task" data-mdtask="k0:1" checked>';
+    T.showDoc({ uri: folder.tree + "/R.md", name: "R.md", text: `- [ ] a\n- [x] b\n\n${raw}\n\n<p>c ${raw}</p>\n`, folder });
+    await T.wait(200);
+    return boxes().map((b) => [b.checked, b.disabled, b.closest("li").textContent.trim(), b.hasAttribute("data-mdtask")]);
+  });
+  assert.deepEqual(shown, [[false, true, "a", false], [true, true, "b", false]]);
+  assert.ok(!p.requests.includes("/spy.png"));
+});
+
 ui("where [x] is a link the page shows that", async (p) => {
   await p.run(() => T.open("content://a/t.md", "x\n\n".repeat(60) + "- [ ] a\n- [ ] b\n\n[x]: https://x.y/\n\n" + "y\n\n".repeat(60)));
   await p.run(() => B("a").scrollIntoView({ block: "center" }));
