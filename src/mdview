@@ -1593,6 +1593,7 @@ article { flex:none; box-sizing:border-box; width:100%; max-width:none !importan
 article > :first-child, article > .mdchunk:first-child > :first-child { margin-top:0; }
 article > :last-child, article > .mdchunk:last-child > :last-child { margin-bottom:0; }
 article img, article video, article .mermaid-block svg { max-height:var(--md-tall); }
+article .mermaid-block > svg { max-height:max(var(--md-tall), calc(var(--md-high, 0px) * var(--md-least))); }   /* see mdSlideFit */
 article iframe { max-width:100%; }
 .md-fits { overflow:hidden; }   /* no scroll bar for a rounding error */
 /* shrinking isn't enough: long lines go on below, and only then long words in tables */
@@ -1671,7 +1672,8 @@ function mdSlideLater() {   /* a picture came in, the window or a <details> chan
 }
 function mdSlideRoom() { return Math.max(0, MDROOT.scrollHeight - window.innerHeight); }
 /* The text is as large as the screen allows. If the slide is too tall or something in it too wide, first its pictures get
-   smaller, then everything, but not below a size that can be read. What is still too long then scrolls. */
+   smaller, then everything, but not below a size that can be read. What is still too long then scrolls. The words in a
+   diagram can be 0.45 times as large as that. One that isn't readable on one screen scrolls too, with words of 0.75. */
 function mdSlideFit() {
   var art = mdArticle(), H = window.innerHeight, W = window.innerWidth, room, at, most, least, big, small, now;
   if (!art || MDS.n < 0 || !H || !W) return;
@@ -1681,13 +1683,20 @@ function mdSlideFit() {
   small = 0.4 * H / most; big = 0.86 * H;   /* the height of a picture: the least while there is text, and the most on screen */
   var forms = mdAll('.math-block, .math-display'), wides = mdAll('article pre, article table, article iframe'), i;
   for (i = 0; i < forms.length; i++) forms[i].style.zoom = '';
+  Array.prototype.forEach.call(mdAll('article .mermaid-block > svg'), function (svg) {
+    var box = (DOM.getAttribute(svg, 'viewBox') || '').trim().split(/[\\s,]+/), high = +box[3];
+    if (!(high > 0)) return;
+    /* its scale if all of its height is on the screen, and if all of its width is; if the width makes it small, scrolling is no help */
+    var whole = big / least / high, wide = Math.min(1, (W / least - 92) / box[2]);
+    svg.style.setProperty('--md-high', (wide < (whole < 0.45 ? Math.max(0.35, 1.5 * whole) : 0.45) ? 0 : whole < 0.45 ? high / 0.6 : high) + 'px');
+  });
   function over(el) { return el.scrollWidth > el.clientWidth + 1; }
   /* wrap: 1 = long lines of code and tables go on below, 2 = words in tables too */
   function set(zoom, tall, wrap) {
     now = zoom;
     DOM.classList(MDROOT).toggle('md-wrap', wrap > 0);
     DOM.classList(MDROOT).toggle('md-break', wrap > 1);
-    art.style.zoom = zoom; art.style.setProperty('--md-tall', tall + 'px');
+    art.style.zoom = zoom; art.style.setProperty('--md-tall', tall + 'px'); art.style.setProperty('--md-least', 0.45 * least / zoom);
   }
   function narrow() { return MDROOT.scrollWidth <= W + 1; }
   function fits(wrap) {

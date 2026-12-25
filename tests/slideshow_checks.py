@@ -59,6 +59,49 @@ graph LR
 """.replace("LONG\n", "\n\n".join("Paragraph %d of the long slide. " % i + "Some words. " * 30 for i in range(30)) + "\n", 1
             ).replace("CODE", "one_long_line " * 60)
 
+NOTES = """# One
+
+[Deep](#deep) [Lost](#lost)
+
+[^n]: Note
+
+    PARTS
+
+    ## Deep
+
+    Last words. [again](#deep)
+
+[^u]: Nobody uses this
+
+    ## Lost
+
+---
+
+# Two
+
+---
+
+# Three
+
+Text[^n]
+
+---
+
+# Four
+
+More[^n]
+""".replace("PARTS", "\n\n    ".join("Some words of a long note. " * 20 for _ in range(12)))
+
+
+def diagram(steps, way="TD", branches=0):
+    return ("```mermaid\ngraph %s\n" % way + "".join("  N%d[Step %d] --> N%d[Step %d]\n" % (k, k, k + 1, k + 1) for k in range(steps)) +
+            "".join("  N0 --> X%d[Branch %d]\n" % (k, k) for k in range(branches)) + "```\n")
+
+
+DIAGRAMS = "\n---\n\n".join("# %s\n\n%s" % x for x in (
+    ("Small", diagram(2)), ("Fits", diagram(8)), ("Tall", "Before\n\n" + diagram(40) + "\nAFTERWORDS\n"), ("Wide", diagram(30, "LR")),
+    ("Huge", diagram(40, branches=25)), ("With text", "Words and more words. " * 25 + "\n\n" + diagram(4)), ("End", "")))
+
 HOSTILE = """# Traps
 
 <img name="body"><img name="activeElement"><img name="querySelector"><form><input name="closest"><input name="tagName"></form>
@@ -115,7 +158,9 @@ def slideshow_checks(w, M, folder, check, until, js, ui):
     run = (w, M, check, until, js, ui, write, open_md, start, at, turned, text, spot)
     key_checks(*run)
     link_checks(*run)
+    note_checks(*run)
     size_checks(*run)
+    diagram_checks(*run)
     hostile_checks(*run)
     refusal_checks(*run)
     life_checks(*run)
@@ -207,6 +252,73 @@ def link_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, t
           "slides: a link to another Markdown file closes them and opens it")
     w.nav(True)
     until(lambda: w.doc.path != other and w.doc.reading_ready, 10)
+
+
+def note_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, text, spot):
+    open_md("slides-notes.md", NOTES)
+    show = start(0)
+    top = "var h = document.getElementById('deep'), r = h && h.getBoundingClientRect(); return r && r.top >= -2 && r.bottom <= innerHeight && scrollY > 100"
+
+    def link(name):
+        ui.click(show, *spot(show, "[...document.links].find(function (a) { return a.textContent === '%s'; })" % name))
+
+    link("Lost")
+    until(lambda: False, .3)
+    check(at(show) == 0, "slides: a link to a heading in a footnote that nothing uses goes nowhere")
+    link("Deep")
+    check(turned(show, 2) and until(lambda: js(show.ui, top) is True, 5), "slides: a link to a heading in a footnote goes to it on the first slide that uses the footnote")
+    ui.key(show, "End")
+    turned(show, 3)
+    js(show.ui, "mdSlideTo('deep'); return 1")
+    check(until(lambda: js(show.ui, top) is True, 5) and at(show) == 3, "slides: or stays on the slide that is shown, if that uses it too")
+    show.go_to("deep")   # what a slide asks for whose last piece, with the footnotes, isn't there yet
+    until(lambda: False, .3)
+    check(at(show) == 3 and until(lambda: js(show.ui, top) is True, 5), "slides: also if the page doesn't have the footnote yet")
+    js(show.ui, "mdSlide(3, '<p>first piece</p>', false, ['later']); mdSlidePiece(3, '<p style=\"height:3000px\">a</p><h2 id=\"later\">b</h2>'"
+                " + '<p style=\"height:3000px\">c</p>', true); return 1")
+    check(until(lambda: abs(js(show.ui, "return document.getElementById('later').getBoundingClientRect().top")) < 3, 5),
+          "slides: a heading in a later piece of a long slide is gone to when it is there")
+    ui.key(show, "Esc")
+
+
+def diagram_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, text, spot):
+    d = open_md("slides-diagrams.md", DIAGRAMS)
+    d.js("window.scrollTo(0, 0)")
+    until(lambda: d.reading_line < 1, 5)
+    show = start(0)
+
+    def look(n):
+        show.go(n, "top")
+        turned(show, n)
+        until(lambda: False, .2)
+        got = js(show.ui, "var s = document.querySelector('.mermaid-block svg'), r = s.getBoundingClientRect(), b = s.viewBox.baseVal;"
+                          "return {scale: Math.min(r.width / b.width, r.height / b.height), room: mdSlideRoom(), zoom: +mdArticle().style.zoom,"
+                          "wide: MDROOT.scrollWidth - innerWidth, high: r.height / innerHeight, over: s.parentNode.scrollWidth - s.parentNode.clientWidth}")
+        check(got["wide"] <= 1 and got["over"] <= 1, "slides: diagram %d isn't wider than the screen: %s" % (n, got))
+        return got
+
+    small, fits, tall, wide, huge, words = (look(n) for n in range(6))
+    check(small["room"] <= 1 and abs(small["scale"] - small["zoom"]) < .02, "slides: a small diagram has its size: %s" % small)
+    check(fits["room"] <= 1 and .5 < fits["scale"] < 1, "slides: one that is a little too tall is made to fit: %s" % fits)
+    check(tall["room"] > 300 and tall["scale"] > .7 and tall["high"] > 1.5, "slides: a very tall one can be read, the slide scrolls: %s" % tall)
+    check(wide["room"] <= 1, "slides: a very wide one is all on the screen: %s" % wide)
+    check(huge["scale"] < .5, "slides: one that is very wide and tall isn't cut off: %s" % huge)
+    check(words["scale"] > .5, "slides: text over a diagram doesn't make it too small: %s" % words)
+    show.go(2, "top")
+    turned(show, 2)
+    seen, last = [0], "return [...document.querySelectorAll('article p')].pop().getBoundingClientRect().bottom <= innerHeight"
+    while at(show) == 2 and len(seen) < 40 and not js(show.ui, last):
+        ui.key(show, "Space")
+        until(lambda: js(show.ui, "return scrollY") > seen[-1], 3)
+        seen.append(js(show.ui, "return scrollY"))
+    check(at(show) == 2 and len(seen) > 2 and max(b - a for a, b in zip(seen, seen[1:])) < js(show.ui, "return innerHeight"),
+          "slides: the forward key goes through all of the tall diagram: %s" % seen)
+    ui.key(show, "Space")
+    check(turned(show, 3), "slides: and then to the next slide")
+    ui.key(show, "PgUp")
+    turned(show, 2)
+    check(until(lambda: (js(show.ui, "return scrollY") or 0) > 300, 5), "slides: back shows the end of the tall diagram")
+    ui.key(show, "Esc")
 
 
 def size_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, text, spot):
