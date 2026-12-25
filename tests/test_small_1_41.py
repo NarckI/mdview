@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import time
 import unittest
 
 SRC = os.environ.get("MDVIEW_SRC") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "mdview")
@@ -69,6 +70,45 @@ class InnerNotes(unittest.TestCase):
         self.assertEqual([deck.find(x) for x in ("one", "same", "two", "same-1", "same-2")], [0, 0, 1, 1, 1])
         html = "".join(piece[0] if isinstance(piece, tuple) else piece for piece in deck.render(1))
         self.assertEqual(M.re.findall(r'<h\d id="([^"]*)"', html), ["two", "same-1", "same-2"])
+
+
+class SyncTree(unittest.TestCase):
+    """What scan_tree says must be what the page has, or the preview scrolls to the wrong block (found with random documents)."""
+    def kinds(self, text):
+        def walk(nodes):
+            return [(line, kind, walk(kids)) if kids else (line, kind) for line, kind, kids, _ in nodes]
+        return walk(M.scan_tree(text)[0])
+
+    def item(self, *kids, kind="ul"):
+        return [(0, kind, [(0, "li", list(kids))])]
+
+    def test_line_under_the_text_of_an_item(self):
+        text = "- a\n  ===\n\n  b"
+        self.assertNotIn("<h1", M.render_body(text))
+        self.assertEqual(self.kinds(text), self.item((0, "p"), (3, "p")))
+        self.assertEqual(self.kinds("- a\n\n    b\n    ==="), self.item((0, "p"), (2, "h")))
+
+    def test_text_of_a_task(self):
+        for text in ("- [x] 1. a\n\n    b", "- [ ] # a\n\n    b", "- [ ] > a\n\n    b"):
+            self.assertRegex(M.render_body(text), r"(?s)checked>|disabled>")
+            self.assertEqual(self.kinds(text), self.item((0, "p"), (2, "p")), text)
+        self.assertEqual(self.kinds("- [x] * a\n    * b"), self.item((0, "p"), (1, "ul", [(1, "li", [(1, "p")])])))
+
+    def test_tags_and_comments_alone(self):
+        self.assertEqual(self.kinds("- <!-- c -->\n\n    b"), self.item((2, "p")))
+        self.assertEqual(self.kinds("> <!-- c -->\n>\n> b"), [(0, "quote", [(2, "p")])])
+        self.assertEqual(self.kinds("> <div>\n>\n> a\n>\n> </div>\n>\n> b"), [(0, "quote", [(0, "html"), (2, "p"), (6, "p")])])
+        self.assertEqual(self.kinds("> <br>\n>\n> <!-- c --> b"), [(0, "quote", [(0, "p"), (2, "p")])])
+
+    def test_footnote_at_the_start_of_an_item(self):
+        text = "- [^b]: x\n\n        code"
+        self.assertRegex(M.render_body(text), r"<code> *code")
+        self.assertEqual(self.kinds(text), self.item((2, "code")))
+
+    def test_many_comments(self):
+        began = time.process_time()
+        M.scan_tree("> " + "<!-- a -->" * 20000 + "x")
+        self.assertLess(time.process_time() - began, 5)
 
 
 if __name__ == "__main__":

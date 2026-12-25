@@ -5569,7 +5569,8 @@ def _html_end(lines, i, tag, depths):
     return j
 
 
-LAZY = "\x00"   # marks a list item's lazy continuation line, which never starts a block
+LAZY = "\x00"   # marks a list item's lazy continuation line, which never starts a block, and the text of a task
+LONE_TAG_RE = re.compile(r"<(/?)([a-z][\w-]*)(?:\s[^<>]*)?>|(?:<!--(?:(?!-->).)*-->\s*)+", re.I | re.S)
 
 
 def _scan(lines, base, top, item=False, depth=0):
@@ -5627,6 +5628,7 @@ def _scan(lines, base, top, item=False, depth=0):
             i += 1
             continue
         if FOOTNOTE_RE.match(ln):     # nor do footnotes (they go to the end): the paragraph, then indented blocks
+            first = i < tight         # of a list item: what comes later belongs to the item
             i += 1
             while True:
                 while i < n and lines[i].strip():
@@ -5634,7 +5636,7 @@ def _scan(lines, base, top, item=False, depth=0):
                 j = i
                 while j < n and not lines[j].strip():
                     j += 1
-                if j < n and INDENT_RE.match(lines[j]):
+                if j < n and INDENT_RE.match(lines[j]) and not first:
                     i = j
                     continue
                 break
@@ -5678,7 +5680,8 @@ def _scan(lines, base, top, item=False, depth=0):
                 last = add(i, "code")
             i = j
             continue
-        if not going and nxt and SETEXT_RE.match(nxt) and (HR_RE.match(ln) or not splits(i)):
+        joined = i + 1 < tight   # the next line keeps its indent, so it can't make this one a heading
+        if not going and not joined and nxt and SETEXT_RE.match(nxt) and (HR_RE.match(ln) or not splits(i)):
             add(i, "h", block_key(ln))
             last = None
             i += 2
@@ -5727,11 +5730,16 @@ def _scan(lines, base, top, item=False, depth=0):
                 j += 1
             i = j
             continue
-        add(i, "p", block_key(ln))   # a paragraph runs to the next blank or interrupting line
+        start = i
         last = None
         i += 1
-        while i < n and lines[i].strip() and not cuts(i):
+        while i < n and lines[i].strip() and not cuts(i):   # a paragraph runs to the next blank or interrupting line
             i += 1
+        tag = not top and "<" in ln and LONE_TAG_RE.fullmatch("\n".join(lines[start:i]).strip())
+        if not tag or tag[2] and tag[2].lower() not in BLOCK_TAGS:
+            add(start, "p", block_key(ln))
+        elif tag[2] and not tag[1]:   # <div> gets no <p>; </div> and comments give no element at all
+            add(start, "html")
         text = i
     for node, cont in conts:
         if node[1] == "quote":
@@ -5743,7 +5751,7 @@ def _scan(lines, base, top, item=False, depth=0):
             else:
                 node[2] = _scan(quoted, start, False, depth=depth + 1) or 0
         else:
-            node[2] = [[base + s, "li", _scan([TASK_PREFIX_RE.sub("", c[0])] + c[1:], base + s, False, True, depth + 1) or 0, ""]
+            node[2] = [[base + s, "li", _scan([TASK_PREFIX_RE.sub(LAZY, c[0])] + c[1:], base + s, False, True, depth + 1) or 0, ""]
                        for s, c in cont]   # a task item's "[ ]" becomes a checkbox, not words
     return out
 
