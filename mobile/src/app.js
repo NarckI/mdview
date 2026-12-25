@@ -6,7 +6,9 @@ import DOMPurify from "dompurify";
 import katex from "katex";
 import { App } from "@capacitor/app";
 import { SystemBars } from "@capacitor/core";
-import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, findAll, replacer, parseRelease, newer, plainHref } from "./render.js";
+import { bookmarkAt, updateBookmarks, resolveRel, isMarkdownName, isImageName, recentPositions, renderBody, parseRelease, newer, plainHref } from "./render.js";
+import { searcher, replacement } from "./find.js";
+import { editorHistory, putText } from "./undo.js";
 import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
@@ -136,6 +138,7 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   el.editor.value = draft?.text ?? doc.saved;
   changes.open(doc.folder?.github ? null : doc.uri, doc.saved);
   changeAt = -1;
+  edits.reset();
   renderedText = null;
   closeFind();
   setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
@@ -161,6 +164,7 @@ function closeDoc() {
   locating = false;
   doc.id++;
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
+  edits.reset();
   el.article.innerHTML = ""; renderedText = null;
   changes.close(); showChanges();
   closeFind();
@@ -1239,6 +1243,8 @@ function msg(e) { return (e && (e.message || e.errorMessage)) || String(e); }
 
 // ---------- find and replace ----------
 const findState = { open: false, q: "", marks: [], cur: -1, matches: [], regex: false, caseSensitive: false };
+const finder = searcher();
+const findOptions = (limit) => ({ regex: findState.regex, caseSensitive: findState.caseSensitive, limit });
 
 function openFind(replace) {
   if (!doc.open) return;
@@ -1255,6 +1261,7 @@ function closeFind() {
   findState.open = false;
   el.findbar.hidden = true;
   document.body.classList.remove("finding");
+  finder.close();
   clearMarks();
   findState.matches = []; findState.cur = -1;
 }
@@ -1268,10 +1275,7 @@ function clearMarks() {
   for (const p of parents) p.normalize();
   findState.marks = [];
 }
-function findInPreview() {
-  clearMarks();
-  const q = findState.q;
-  if (!q) return { n: 0 };
+function articleText() {
   // Search the text of the whole article as one string, so matches may cross inline tags.
   const walker = document.createTreeWalker(el.article, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   const nodes = [], starts = []; let all = "", n;
@@ -1284,17 +1288,40 @@ function findInPreview() {
     if (n.parentElement.closest(".image-placeholder")) continue;
     nodes.push(n); starts.push(all.length); all += n.nodeValue;
   }
-  const r = findAll(all, q, { regex: findState.regex, caseSensitive: findState.caseSensitive, limit: 2000 });
-  if (r.error) return { n: 0, error: r.error };
+  return { all, nodes, starts };
+}
+// Both searches call done({ n, more, error, slow, late }), a slow expression later (see searcher): by then the text or
+// the page's nodes may be others.
+function findInPreview(done) {
+  clearMarks();
+  if (!findState.q) { finder.stop(); return done({ n: 0 }); }
+  const before = articleText();
+  finder.run({ text: before.all, query: findState.q, opts: findOptions(2000) }, (r) => {
+    const now = r.late ? articleText() : before;
+    if (now.all !== before.all) return findInPreview(done);
+    done({ ...r, n: markMatches(r.matches, now) });
+  });
+}
+function findInEditor(done) {
+  const t = text();
+  findState.matches = [];
+  finder.run({ text: t, query: findState.q, opts: findOptions() }, (r) => {
+    if (r.late && text() !== t) return findInEditor(done);
+    findState.matches = r.matches;
+    done({ ...r, n: r.matches.length });
+  });
+}
+const findHere = (done) => doc.mode === "view" ? findInPreview(done) : findInEditor(done);
+function markMatches(matches, { nodes, starts }) {
   const pieces = []; let k = 0;
-  r.matches.forEach(([a, b], s) => {
+  matches.forEach(([a, b], s) => {
     while (k + 1 < nodes.length && starts[k + 1] <= a) k++;
     for (let i = k; i < nodes.length && starts[i] < b; i++) {
       const f = Math.max(a, starts[i]) - starts[i], t = Math.min(b, starts[i] + nodes[i].nodeValue.length) - starts[i];
       if (t > f) pieces.push([s, i, f, t]);
     }
   });
-  const marks = r.matches.map(() => []);
+  const marks = matches.map(() => []);
   for (let p = pieces.length - 1; p >= 0; p--) {
     const [s, i, f, t] = pieces[p];
     const mid = nodes[i].splitText(f); mid.splitText(t - f);
@@ -1303,21 +1330,30 @@ function findInPreview() {
     marks[s].unshift(mk);
   }
   findState.marks = marks.filter((x) => x.length);
-  return { n: findState.marks.length, more: r.more };
+  return findState.marks.length;
 }
+function showCount(s, error = false) {
+  el.fcount.textContent = s;
+  el.fcount.classList.toggle("err", error);
+}
+const editorCaret = () => document.activeElement === el.editor && el.editor.selectionStart + "-" + el.editor.selectionEnd;
 function runFind(fromStart) {
   findState.q = el.fq.value;
-  let res;
-  if (doc.mode === "view") {
-    res = findInPreview();
-  } else {
-    const r = findAll(text(), findState.q, { regex: findState.regex, caseSensitive: findState.caseSensitive });
-    findState.matches = r.matches;
-    res = { n: r.matches.length, more: r.more, error: r.error };
-  }
-  if (res.error) { findState.cur = -1; el.fcount.textContent = res.error; el.fcount.classList.add("err"); return; }
-  el.fcount.classList.remove("err");
-  if (!res.n) { findState.cur = -1; el.fcount.textContent = findState.q ? "No results" : ""; return; }
+  findState.cur = -1;
+  const caret = editorCaret();
+  findHere((res) => {
+    if (res.slow) toast("This expression takes too long on this text. Try a simpler one.");
+    // The user is in the editor by now: selecting a match there would make the next key replace it.
+    const away = res.late && doc.mode === "edit" && editorCaret() && editorCaret() !== caret;
+    if (res.error) showCount(res.error, true);
+    else if (!res.n) showCount(findState.q ? "No results" : "");
+    else if (away) showCount(`${res.n} found`);
+    else firstFind(fromStart, res.more);
+  });
+  if (finder.busy()) showCount("…");
+}
+function firstFind(fromStart, more) {
+  showCount("");
   let c = 0;
   if (doc.mode === "view") {
     const top = el.preview.getBoundingClientRect().top;
@@ -1328,15 +1364,14 @@ function runFind(fromStart) {
     const i = findState.matches.findIndex(([a]) => a >= pos);
     c = i >= 0 ? i : 0;
   }
-  goFind(c, res.more);
+  goFind(c, more);
 }
 // The text changed: the old match positions no longer fit.
 function refreshMatches(preview = false) {
   if (!findState.open || !findState.q || (doc.mode === "view" && !preview)) return;
-  const n = doc.mode === "view" ? findInPreview().n
-    : (findState.matches = findAll(text(), findState.q, findState).matches).length;
   findState.cur = -1;
-  el.fcount.textContent = n ? `${n} found` : "No results";
+  findHere(({ n, error }) => showCount(error || (n ? `${n} found` : "No results"), !!error));
+  if (finder.busy()) showCount("…");
 }
 function goFind(i, more) {
   const n = doc.mode === "view" ? findState.marks.length : findState.matches.length;
@@ -1359,7 +1394,7 @@ function goFind(i, more) {
 function replaceOne() {
   if (doc.mode !== "edit" || findState.cur < 0) return;
   const [a, b] = findState.matches[findState.cur];
-  const rep = replacement(text())(a, b);
+  const rep = replacement(text(), findState.q, el.fr.value, findState)(a, b);
   el.editor.focus();
   el.editor.setSelectionRange(a, b);
   insertText(rep);
@@ -1368,38 +1403,30 @@ function replaceOne() {
 }
 function replaceAll() {
   if (doc.mode !== "edit" || !findState.matches.length) return;
-  const { regex, caseSensitive } = findState;
-  const t = text(), { matches } = findAll(t, findState.q, { regex, caseSensitive, limit: Infinity });   // not only those listed
-  const first = matches[0][0], end = matches[matches.length - 1][1], replace = replacement(t);
-  let out = "", last = first;
-  for (const [a, b] of matches) { out += t.slice(last, a) + replace(a, b); last = b; }
-  const top = el.editor.scrollTop, length = t.length - (end - first) + out.length;
-  const caret = Math.min(el.editor.selectionStart, length);
-  el.editor.focus();
-  el.editor.setSelectionRange(first, end);
-  insertText(out);   // one undo step
-  el.editor.setSelectionRange(caret, caret);
-  el.editor.scrollTop = top;
-  runFind(false);
-  toast(`Replaced ${matches.length}`);
-}
-function replacement(t) {
-  const rep = el.fr.value, { regex, caseSensitive } = findState;
-  if (!regex) return () => rep;
-  const expand = replacer(t, findAll(t, findState.q, { regex, caseSensitive, limit: 1 }).re, rep);
-  return (a, b) => expand(a) ?? t.slice(a, b);
+  const t = text();
+  finder.run({ text: t, query: findState.q, opts: findOptions(), rep: el.fr.value, wait: 5000 }, (r) => {   // not only the matches listed
+    if (r.error || !r.n || text() !== t) {
+      toast(r.slow ? "Replacing takes too long with this expression. Nothing was changed." : "Nothing was replaced.");
+      return runFind(false);
+    }
+    const top = el.editor.scrollTop, caret = Math.min(el.editor.selectionStart, t.length - (r.end - r.first) + r.out.length);
+    el.editor.focus();
+    el.editor.setSelectionRange(r.first, r.end);
+    insertText(r.out, caret);   // one undo step
+    el.editor.setSelectionRange(caret, caret);
+    el.editor.scrollTop = top;
+    runFind(false);
+    toast(`Replaced ${r.n}`);
+  });
+  if (finder.busy()) { findState.matches = []; findState.cur = -1; showCount("…"); }
 }
 
 // ---------- editor helpers ----------
-function insertText(s) {
-  // execCommand keeps the textarea's own undo history; fall back to setRangeText. Its time grows with the square of
-  // the number of lines (2,000 lines: seconds, 6,000: minutes), so a long text goes in without undo.
-  let lines = 0;
-  for (let i = s.indexOf("\n"); i >= 0 && lines <= 500; i = s.indexOf("\n", i + 1)) lines++;
-  if (lines > 500 || !document.execCommand("insertText", false, s)) {
-    el.editor.setRangeText(s, el.editor.selectionStart, el.editor.selectionEnd, "end");
-    el.editor.dispatchEvent(new Event("input"));
-  }
+const edits = editorHistory(el.editor);
+// caret: where it is before and after, if not at the change (for undo).
+function insertText(s, caret) {
+  edits.note(caret);
+  putText(el.editor, s);
 }
 function wrapSel(before, after = before, placeholder = "") {
   const e = el.editor, a = e.selectionStart, b = e.selectionEnd;
@@ -1433,8 +1460,8 @@ const FORMAT = {
     e.focus(); insertText(`[${sel}](url)`);
     e.setSelectionRange(a + sel.length + 3, a + sel.length + 6);
   },
-  undo: () => { el.editor.focus(); document.execCommand("undo"); },
-  redo: () => { el.editor.focus(); document.execCommand("redo"); },
+  undo: edits.undo,
+  redo: edits.redo,
   tab: () => { el.editor.focus(); insertText("    "); },
 };
 FORMAT.h = () => {

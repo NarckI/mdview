@@ -1,5 +1,7 @@
 node_modules/
 www/app.js
 www/app.js.map
+www/findworker.js
+www/findworker.js.map
 www/katex/
 www/mermaid/
