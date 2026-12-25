@@ -68,6 +68,28 @@ def fail(why):
     sys.exit("::error::" + why)
 
 
+def ask_by_hand():
+    """☰ → Check for updates now. Prints what the app answers and what GitHub tells the phone and this machine."""
+    url = "https://api.github.com/repos/NarckI/mdview/releases/latest"
+    for where, run in ("phone", lambda *a: adb("shell", *a)), ("machine", lambda *a: subprocess.run(a, capture_output=True).stdout):
+        head = run("curl", "-sI", "-m", "10", url).decode(errors="replace")
+        print(where, "asks GitHub:", re.findall(r"(?im)^(HTTP\S* \d+|x-ratelimit-(?:remaining|used): \d+)", head), flush=True)
+    menu = next((n for n in screen() if n[0] == PKG and n[1] == "Menu"), None)
+    if not menu:
+        return
+    tap(menu[3], "menu")
+    for _ in range(4):
+        time.sleep(1)
+        check = next((n for n in screen() if n[0] == PKG and n[1].startswith("Check for updates now") and n[3][1] < 600), None)
+        if check:
+            tap(check[3], "check-now")
+            time.sleep(1)
+            shot("answer")
+            print("the app says:", [n[1] for n in screen() if n[0] == PKG and re.search("GitHub|updates:|latest version|available", n[1])], flush=True)
+            return
+        adb("shell", "input", "swipe", "120", "500", "120", "200", "300")
+
+
 for left in ("com.android.settings", "com.google.android.packageinstaller"):   # pages left open by an earlier run
     adb("shell", "am", "force-stop", left)
 adb("uninstall", PKG)
@@ -105,13 +127,9 @@ while version() == old:
         started = True
     elif pill and (not started or allowed):
         tap(pill[3], "pill")
-    elif not started and time.time() - asked > 25:   # no answer from GitHub: the app asks again when it comes back to the front
+    elif not started and time.time() - asked > 20:   # not offered: ask by hand, then the app says what is wrong
+        ask_by_hand()
         asked = time.time()
-        limit = subprocess.run(["curl", "-s", "-m", "10", "https://api.github.com/rate_limit"], capture_output=True).stdout.decode()
-        print("no update offered; requests this machine has left at GitHub:", re.findall(r'"core":\s*\{[^}]*?"remaining":\s*(\d+)', limit), flush=True)
-        adb("shell", "input", "keyevent", "KEYCODE_HOME")
-        time.sleep(1)
-        adb("shell", "am", "start", "-n", PKG + "/.MainActivity")
     elif allowed and not adb("shell", "pidof", PKG).strip():   # some Android versions stop the app here
         adb("shell", "am", "start", "-n", PKG + "/.MainActivity")
     time.sleep(2)
