@@ -74,15 +74,15 @@ let settings = loadSettings();
 function store(key, value) {
   try { put(key, value); } catch { /* storage full */ }
 }
-// Every write but that of the hashes for change marks: those make room for anything else.
-const SEEN_KEY = "mdview.seen";
-function put(key, value) {
-  try { localStorage.setItem(key, value); }
-  catch (e) {
-    if (localStorage.getItem(SEEN_KEY) === null) throw e;
-    localStorage.removeItem(SEEN_KEY);
-    localStorage.setItem(key, value);
+// Every write but those of the undo steps, the hashes for change marks and the state of the screen: they make room for
+// anything else, in this order.
+const SEEN_KEY = "mdview.seen", UNDO_KEY = "mdview.undo", SCREEN_KEY = "mdview.screen";
+function put(key, value, spare = [UNDO_KEY, SEEN_KEY, SCREEN_KEY]) {
+  for (const other of spare) {
+    try { return localStorage.setItem(key, value); }
+    catch { localStorage.removeItem(other); }
   }
+  localStorage.setItem(key, value);
 }
 function setSetting(k, v) {
   settings[k] = v;
@@ -122,12 +122,53 @@ function rememberSession(dirty = isDirty()) {
   sessionDirty = dirty;
   const { uri, name, folder, mode, newKey, place, unanswered } = doc;
   const session = JSON.stringify({ uri, name, folder, mode, dirty, newKey, place, unanswered });
-  if (!doc.open) return localStorage.removeItem(SESSION);
+  if (!doc.open) return forgetSession();
+  rememberScreen();
   try { put(SESSION, session); }
   catch {   // storage full: another document must not come back instead of this one
     localStorage.removeItem(SESSION);
     try { localStorage.setItem(SESSION, session); } catch { /* then none does */ }
   }
+}
+
+function forgetSession() { for (const key of [SESSION, SCREEN_KEY, UNDO_KEY]) localStorage.removeItem(key); }
+
+// ---------- Back, the find bar and undo, for a screen made again ----------
+// Kept apart from the session and the draft, small, and the first to go: the document never depends on it.
+const MAX_BACK = 50, MAX_FIND = 5000, MAX_UNDO = 300000;   // files, characters, characters
+const backStep = (step) => step.found ? { found: { query: step.found.query, folder: step.found.folder } } : step;
+function rememberScreen() {
+  if (!doc.open) return;
+  const { q, regex, caseSensitive, landed, cur } = findState, r = el.fr.value;
+  const n = (doc.mode === "view" ? findState.marks : findState.matches).length;
+  const find = !findState.open || q.length + r.length > MAX_FIND ? null
+    : findState.resume || { q, r, regex, caseSensitive, landed, cur, n, replace: !el.frow.hidden };
+  try { put(SCREEN_KEY, JSON.stringify({ key: draftKey(), find, back: historyStack.slice(-MAX_BACK).map(backStep) }), [UNDO_KEY]); }
+  catch { localStorage.removeItem(SCREEN_KEY); }
+}
+// key: the document it has to belong to. Anything that isn't as rememberScreen wrote it is left out.
+function readScreen(key) {
+  const screen = readDraft(SCREEN_KEY), text = (...all) => all.every((s) => typeof s === "string");
+  if (screen?.key !== key) return { find: null, back: [] };
+  const isFolder = (f) => text(f?.tree, f?.name) && Array.isArray(f.path) && text(...f.path);
+  const isStep = (s) => s?.found ? text(s.found.query) && isFolder(s.found.folder) : text(s?.uri) && (!s.folder || isFolder(s.folder));
+  const { find, back } = screen;
+  return {
+    find: text(find?.q, find?.r) && Number.isInteger(find.cur) && Number.isInteger(find.n) ? find : null,
+    back: Array.isArray(back) && back.every(isStep) ? back : [],
+  };
+}
+// The steps only fit the very text they left: its fingerprint goes with them, and one of the steps for damaged storage.
+function rememberUndo() {
+  const steps = edits.pack(MAX_UNDO);
+  if (!steps) return localStorage.removeItem(UNDO_KEY);
+  try { put(UNDO_KEY, [textId(text()), textId(steps), steps].join("\n"), []); }
+  catch { localStorage.removeItem(UNDO_KEY); }
+}
+function restoreUndo(stored) {
+  const [id, check, steps] = (stored || "").split("\n");
+  if (steps && textId(steps) === check && textId(text()) === id) edits.unpack(steps);
+  rememberUndo();   // Android can make the screen again right away
 }
 
 function keepFormat(file) {
@@ -161,6 +202,7 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   changes.open(doc.folder?.github ? null : doc.uri, doc.saved);
   changeAt = -1;
   edits.reset();
+  localStorage.removeItem(UNDO_KEY);
   forgetPage();
   closeFind();
   setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false, at: lastPlace()?.line });
@@ -313,9 +355,9 @@ async function forget({ tree, name }) {
     forgetSeen(tree);
     if (doc.folder?.tree === tree) {
       doc.folder = null;
+      historyStack.length = 0;
       rememberSession();
       images.clear();
-      historyStack.length = 0;
       render(true);
     }
     refreshFolders();
@@ -368,13 +410,15 @@ async function browse({ tree, name, github }, path = []) {
 async function openFolder(attach = false) {
   closeDrawer();
   try {
-    const folder = await MdFile.openFolder();
-    refreshFolders();
-    if (!attach) return browse(folder);
-    if (await locateDoc(folder)) return true;
-    toast("That folder doesn't contain this file.");
-    await browse(folder);
+    return await folderPicked(await MdFile.openFolder({ attach }), attach);
   } catch (e) { if (msg(e) !== "cancelled") toast(msg(e)); }
+}
+async function folderPicked(folder, attach) {
+  refreshFolders();
+  if (!attach) return browse(folder);
+  if (await locateDoc(folder)) return true;
+  toast("That folder doesn't contain this file.");
+  await browse(folder);
 }
 
 async function locateDoc(picked) {
@@ -502,11 +546,16 @@ async function openFound(state, path, row) {
     }
   } catch (e) { return toast(`Can't open ${path[path.length - 1]}: ${msg(e)}`); }
   historyStack.push({ found: state });
+  rememberScreen();
   const { id } = doc;
   if (here) await checkDisk();   // the newest text, if there are no edits
   if (id === doc.id && !browsing && doc.mode === "view") await landOn(state.query, row);
 }
 function showResults(state) {
+  if (!state.list) {   // from before the screen was made again: only what was searched and where
+    browse(state.folder, state.folder.path);
+    return folderSearch.again(state.query);
+  }
   showBrowser(state.folder);
   folderSearch.restore(state);
 }
@@ -622,7 +671,7 @@ function renderPieces(t, line) {
         decorate(fragment);
         return fragment;
       },
-      ready() { building = null; showChanges(); comments.paint(); },
+      ready() { building = null; showChanges(); comments.paint(); resumeFind(); },
       failed() {
         const line = previewTopLine();
         forgetPage(); render(true);
@@ -1239,6 +1288,7 @@ function writeDraft() {
     if (isDirty()) put(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
     else localStorage.removeItem(key);
     draftFailed = false;
+    rememberUndo();   // after the draft
   } catch {
     if (!draftFailed) toast("mdview's storage on this phone is full: unsaved edits are lost if the app closes. Save the file soon.");
     draftFailed = true;
@@ -1282,7 +1332,7 @@ async function load(read) {
 }
 async function openPicker() {
   try {
-    const f = await load(() => MdFile.pick());
+    const f = await load(() => MdFile.pick({ discarded: doc.discarded === null ? "" : textId(doc.discarded) }));
     if (f && f.uri) showDoc(f);
   } catch (e) {
     if (!/cancel/i.test(String(e && e.message))) toast("Could not open the file: " + msg(e));
@@ -1376,31 +1426,35 @@ async function saveDoc() {
 async function saveAs() {
   const t = text();
   const { id } = doc, old = draftKey();
+  if (isDirty()) writeDraft();   // the app can be ended behind the file picker
   try {
-    const f = await MdFile.saveAs({ name: doc.name || "untitled.md", text: withNewline(t, doc.newline) });
+    const f = await MdFile.saveAs({ name: doc.name || "untitled.md", text: withNewline(t, doc.newline), key: old, id: textId(t) });
     if (!f || !f.uri) return false;
-    if (id !== doc.id) return true;   // t is saved; the document open now has its own state
-    if (!doc.unanswered) localStorage.removeItem(old);
-    doc.unanswered = false;
-    doc.encoding = "";   // copies are UTF-8
-    doc.id++; doc.base = textId(t);
-    doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
-    changes.saved(doc.uri, t);
-    if (doc.folder?.github) historyStack.length = 0;
-    doc.folder = null;
-    rememberSession();
-    comments.moved();
-    images.clear();
-    render(true);
-    addRecent(doc.uri, doc.name);
-    locateDoc();
-    writeDraft();   // what was typed while it was saved
-    updateTitle(); toast("Saved as " + doc.name);
+    if (id === doc.id) nowIn(f, t, old);   // else t is saved; the document open now has its own state
     return true;
   } catch (e) {
     if (!/cancel/i.test(String(e && e.message))) toast("Could not save: " + msg(e));
     return false;
   }
+}
+// The open document is the file f from now on, which holds the text t.
+function nowIn(f, t, old) {
+  if (!doc.unanswered) localStorage.removeItem(old);
+  doc.unanswered = false;
+  doc.encoding = "";   // copies are UTF-8
+  doc.id++; doc.base = textId(t);
+  doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
+  changes.saved(doc.uri, t);
+  if (doc.folder?.github) historyStack.length = 0;
+  doc.folder = null;
+  rememberSession();
+  comments.moved();
+  images.clear();
+  render(true);
+  addRecent(doc.uri, doc.name);
+  locateDoc();
+  writeDraft();   // what was typed while it was saved
+  updateTitle(); toast("Saved as " + doc.name);
 }
 
 // Back in the app: show the newer version of a clean document; with unsaved edits only say so (Save asks).
@@ -1452,12 +1506,14 @@ const openUrl = url => MdFile.openUrl({ url }).catch(e => toast(msg(e)));
 function msg(e) { return (e && (e.message || e.errorMessage)) || String(e); }
 
 // ---------- find and replace ----------
-const findState = { open: false, q: "", marks: [], cur: -1, matches: [], regex: false, caseSensitive: false };
+// resume: the find bar of the screen before this one, until its search has run.
+const findState = { resume: null, open: false, q: "", marks: [], cur: -1, matches: [], regex: false, caseSensitive: false };
 const finder = searcher();
 const findOptions = (limit) => ({ regex: findState.regex, caseSensitive: findState.caseSensitive, limit });
 
 function showFind(replace) {
   findState.open = true;
+  findState.resume = null;
   findState.landed = false;   // opened by a search result: Back then returns to the results at once
   el.findbar.hidden = false;
   el.frow.hidden = !(replace && doc.mode === "edit");
@@ -1473,11 +1529,37 @@ function openFind(replace) {
 }
 function closeFind() {
   findState.open = findState.landed = false;
+  findState.resume = null;
   el.findbar.hidden = true;
   document.body.classList.remove("finding");
   finder.close();
   clearMarks();
   findState.matches = []; findState.cur = -1;
+  rememberScreen();
+}
+// Shows the find bar as it was. In a large file it searches when all of the document is there.
+function restoreFind(find) {
+  Object.assign(findState, { q: find.q, regex: !!find.regex, caseSensitive: !!find.caseSensitive });
+  $("#f-regex").classList.toggle("on", findState.regex);
+  $("#f-case").classList.toggle("on", findState.caseSensitive);
+  el.fq.value = find.q; el.fr.value = find.r;
+  showFind(find.replace);
+  findState.landed = !!find.landed;
+  findState.resume = find;
+  rememberScreen();
+  showCount(find.q ? "…" : "");
+  if (!building || doc.mode !== "view") resumeFind();
+}
+// The page and the caret stay: the reader may have moved on since the match was shown.
+function resumeFind() {
+  const find = findState.resume;
+  if (!find) return;
+  findHere((res) => {
+    findState.resume = null;
+    if (res.n && res.n === find.n && find.cur >= 0 && find.cur < res.n) goFind(find.cur, res.more, true);
+    else showCount(res.error || (res.n ? `${res.n} found` : findState.q ? "No results" : ""), !!res.error);
+    rememberScreen();
+  });
 }
 function clearMarks() {
   const parents = new Set();
@@ -1554,6 +1636,7 @@ function showCount(s, error = false) {
 }
 const editorCaret = () => document.activeElement === el.editor && el.editor.selectionStart + "-" + el.editor.selectionEnd;
 function runFind(fromStart) {
+  findState.resume = null;
   findState.q = el.fq.value;
   findState.cur = -1;
   const caret = editorCaret();
@@ -1567,6 +1650,7 @@ function runFind(fromStart) {
     else firstFind(fromStart, res.more);
   });
   if (finder.busy()) showCount("…");
+  rememberScreen();
 }
 function firstFind(fromStart, more) {
   showCount("");
@@ -1586,21 +1670,25 @@ function firstFind(fromStart, more) {
 function refreshMatches(preview = false) {
   if (!findState.open || !findState.q || (doc.mode === "view" && !preview)) return;
   findState.cur = -1;
+  findState.resume = null;
   findHere(({ n, error }) => showCount(error || (n ? `${n} found` : "No results"), !!error));
   if (finder.busy()) showCount("…");
+  rememberScreen();
 }
-function goFind(i, more) {
+function goFind(i, more, stay = false) {
   const n = doc.mode === "view" ? findState.marks.length : findState.matches.length;
   if (!n) return;
   findState.cur = ((i % n) + n) % n;
-  el.fcount.textContent = `${findState.cur + 1} of ${n}${more ? "+" : ""}`;
+  showCount(`${findState.cur + 1} of ${n}${more ? "+" : ""}`);
+  rememberScreen();
   if (doc.mode === "view") {
     for (const m of el.article.querySelectorAll("mark.cur")) m.classList.remove("cur");
     const ms = findState.marks[findState.cur];
     for (const m of ms) m.classList.add("cur");
+    if (stay) return;
     const r = ms[0].getBoundingClientRect(), box = el.preview.getBoundingClientRect();
     if (r.top < box.top + 40 || r.bottom > box.bottom - 40) el.preview.scrollTop += r.top - box.top - box.height / 3;
-  } else {
+  } else if (!stay) {
     const [a, b] = findState.matches[findState.cur];
     el.editor.setSelectionRange(a, b);
     const line = text().slice(0, a).split("\n").length - 1;
@@ -1865,6 +1953,7 @@ async function onBack() {
   if (doc.open && doc.mode === "edit" && doc.uri) return setMode("view");
   if (doc.open && results) {
     historyStack.pop();
+    rememberScreen();
     return showResults(results);
   }
   if (doc.open && historyStack.length) {
@@ -1962,6 +2051,7 @@ function wire() {
 
   el.fq.addEventListener("input", () => { findState.landed = false; runFind(true); });
   el.fq.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); goFind(findState.cur + (e.shiftKey ? -1 : 1)); } });
+  el.fr.addEventListener("input", rememberScreen);
   $("#f-next").onclick = () => goFind(findState.cur + 1);
   $("#f-prev").onclick = () => goFind(Math.max(findState.cur, 0) - 1);
   $("#f-close").onclick = closeFind;
@@ -2010,7 +2100,9 @@ function wire() {
     App.addListener("backButton", onBack);
     App.addListener("resume", checkDisk);   // also after split screen, where the page was never hidden
     App.addListener("pause", () => { if (isDirty()) writeDraft(); });
+    MdFile.addListener("pickerAnswer", pickerAnswer);
     MdFile.addListener("fileOpened", async (f) => {
+      arrived++;
       if (f && (typeof f.text === "string" || f.error) && await confirmLeave()) openIncoming(f);
     });
   }
@@ -2034,6 +2126,7 @@ async function restoreSession() {
   const session = readDraft(SESSION);
   if (!session) return true;
   const { uri, name, folder, mode, dirty, newKey = "draft:new", place, unanswered } = session;
+  const { find, back } = readScreen(uri ? "draft:" + uri : newKey), undo = localStorage.getItem(UNDO_KEY);
   if (folder?.github) return true; // Reconnect only on explicit user action.
   const draft = dirty && !unanswered && readDraft(uri ? "draft:" + uri : newKey);   // one that was never answered for is offered again
   const { id } = doc, mine = ++opening;
@@ -2047,15 +2140,52 @@ async function restoreSession() {
     } catch { failed = true; }   // a temporary URI grant may have expired: a draft then opens as a new file
     if (id !== doc.id || mine !== opening) return true;   // something else was opened while it was read
     if (failed && !draft) {
-      localStorage.removeItem(SESSION);
+      forgetSession();
       toast(`Can't open ${name} again: it was moved or deleted, or access to it has ended.`);
       return false;
     }
   }
-  showDoc(file, { mode, draft });
+  historyStack.splice(0, Infinity, ...back);
+  showDoc(file, { mode, draft, navigating: true });
+  cameBack = { id: doc.id, key: uri ? "draft:" + uri : newKey, textId: textId(text()) };
+  restoreUndo(undo);
+  if (find) restoreFind(find);
   if (!file.uri && draft) writeDraft();
   if (uri && !file.uri) comments.moved(uri);
   return true;
+}
+
+// The answer of the file picker when Android made the screen again behind it: the page that asked is gone. method and
+// options: what it called (MdFilePlugin.java gives them back). What was open is brought back first.
+let arrived = 0;       // how many files other apps have sent: those are newer than what was picked before
+let cameBack = null;   // the document of the screen before this one: { id, key: its draft's, textId }
+let launched;
+const launching = new Promise((ok) => { launched = ok; });
+async function pickerAnswer({ method, options = {}, error, ...file }) {
+  const before = arrived;
+  await launching;
+  try {
+    if (error) return toast((method === "saveAs" ? "Could not save: " : method === "pick" ? "Could not open the file: " : "") + error);
+    if (method === "openFolder") return await folderPicked(file, options.attach && doc.open);
+    if (method === "saveAs") return await savedBefore(file, options);
+    if (method !== "pick" || arrived !== before) return;
+    if (doc.id === cameBack?.id && isDirty() && textId(text()) === options.discarded) doc.discarded = text();   // the user said so before picking
+    else if (!await load(async () => file)) return;
+    if (arrived === before) showDoc(file);
+  } catch (e) { toast(msg(e)); }
+}
+// file: what was saved, a document with the draft `key` and the text `id` (its fingerprint). Another document must not
+// take its place, nor lose anything.
+async function savedBefore(file, { key, id }) {
+  const now = doc.id, mine = doc.open && now === cameBack?.id && key === cameBack.key, same = mine && cameBack.textId === id;
+  if (textId(readDraft(key)?.text) === id) localStorage.removeItem(key);
+  if (same && textId(text()) === id) return nowIn(file, text(), draftKey());
+  toast("Saved as " + file.name);
+  if (doc.open && !mine) return;
+  const read = await MdFile.read({ uri: file.uri }).catch(() => null);
+  if (!read || now !== doc.id || textId(read.text) !== id) return;
+  if (same) nowIn(file, editorText(read.text), draftKey());   // the user has typed since
+  else if (!isDirty()) showDoc(read);   // the edits did not come back, but they are in the file
 }
 
 const updated = !__PLAY__ && localStorage.getItem(INSTALLING);   // read before "resume" can remove it
@@ -2063,9 +2193,9 @@ if (!__PLAY__ && updated) localStorage.removeItem(INSTALLING);
 // recreated: Android made the screen anew (another font size, or it was closed in the background to free memory).
 async function launch({ crashed, recreated }, incoming) {
   let told = false;
-  if (typeof incoming?.text === "string") openIncoming(incoming);
+  if (typeof incoming?.text === "string") { arrived++; openIncoming(incoming); }
   else if (crashed || recreated || updated) told = !await restoreSession();
-  else localStorage.removeItem(SESSION);
+  else forgetSession();
   if (incoming?.error) openIncoming(incoming);
   else if (crashed && !told) toast("The page stopped unexpectedly and was reloaded.");
 }
@@ -2091,9 +2221,11 @@ async function start() {
   updateTitle();
   $("#about-ver").textContent = VERSION;
   try {
-    const notice = await MdFile.takeCrashNotice();
-    await launch(notice, await MdFile.launchFile());
+    const notice = await MdFile.takeCrashNotice(), incoming = await MdFile.launchFile();
+    if (incoming?.answer) pickerAnswer(incoming.answer);
+    await launch(notice, incoming);
   } catch (e) { toast("Could not open the file: " + msg(e)); }
+  finally { launched(); }
 }
 
 // Test hooks (used by test/ui.html in a desktop browser).
