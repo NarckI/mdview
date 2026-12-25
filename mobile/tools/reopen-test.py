@@ -117,8 +117,8 @@ shown = {}   # {(words, font size): the picture of them, once uiautomator had re
 
 def wait_for(words, step, without=None, limit=45):
     """Until the app shows these words, twice in a row: a page about to be replaced doesn't count.
-    uiautomator can keep an old state of a WebView whose screen was made anew twice: the document is there, but not its text (2 of 2
-    runs, 2026-12-25). Then the screen has to look exactly as it did when the same words were read at the same font size."""
+    uiautomator often keeps an old state of a WebView whose screen was made anew: the document is there, but not its text (3 of 4
+    runs, 2026-12-25). Then the screen has to look exactly as it did when the same words were read at the same font size: see learn."""
     end, hits, seen = time.time() + limit, 0, []
     while time.time() < end:
         found = screen()
@@ -172,6 +172,23 @@ def font(size):
     fail(f"font size {scale}: Android did not make the screen anew, so this checks nothing (is fontScale in configChanges now?)")
 
 
+def font_before_start(size):
+    global scale
+    scale = size
+    shell(f"am force-stop {PKG}; settings put system font_scale {size}")
+    time.sleep(2)
+
+
+def learn(words, size, show):
+    """The picture of these words at this font size, in an app that was just started: there uiautomator can read them."""
+    font_before_start(size)
+    show()
+    wait_for(words, f"to compare with: {words}, font size {size}")
+    if (words, size) not in shown:
+        fail(f"{words!r} could not be read in a fresh app")
+    shell(f"am force-stop {PKG}")
+
+
 def killed():
     """Ends the process in the background, as Android does when memory is short."""
     shell("input keyevent KEYCODE_HOME")
@@ -184,6 +201,11 @@ def killed():
 
 
 def check():
+    learn("kept on the screen", "1.15", lambda: share("kept on the screen"))
+    learn("shared after the file", "1.15", lambda: share("shared after the file"))
+    learn("kept on the screen", "1.0", lambda: share("kept on the screen"))
+    from_launcher()
+    wait_for(START_PAGE, "a fresh start before all")
     share("kept on the screen")
     wait_for("kept on the screen", "shared text")
     font("1.15")
@@ -216,9 +238,9 @@ def check():
     shell(f"content call --uri content://media --method scan_file --arg /sdcard/Download/{FILE}")
     row = shell(f"""content query --uri content://media/external/file --projection _id --where "_display_name='{FILE}'\"""")
     number = re.search(r"_id=(\d+)", row)
-    if number:
-        print(shell(f"am start -W -a android.intent.action.VIEW -t text/markdown --grant-read-uri-permission "
-                    f"-d content://media/external/file/{number[1]} -n {PKG}/.MainActivity"))
+    lend = (f"am start -W -a android.intent.action.VIEW -t text/markdown --grant-read-uri-permission "
+            f"-d content://media/external/file/{number[1] if number else 0} -n {PKG}/.MainActivity")
+    shell(lend)
     for _ in range(15):
         if any("a lent file" in t for _, t, _ in screen()):
             break
@@ -226,6 +248,10 @@ def check():
     else:
         shot("not-lent")
         return print("::warning::not checked: a file from another app, this script could not lend one:", row[:200], [t for _, t, _ in screen()][:12])
+    learn("a lent file", "1.15", lambda: shell(lend))
+    font_before_start("1.0")
+    shell(lend)
+    wait_for("a lent file", "a lent file")
     font("1.15")
     wait_for("a lent file", "a lent file after another font size")
     share("shared after the file")
