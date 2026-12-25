@@ -103,6 +103,24 @@ class Deck(unittest.TestCase):
         self.assertEqual([starts[deck.find(x)] for x in ("t", "raw", "a", "b", "a-1", "c")], ["# T", "# T", "## A", "## B", "## A", "## C"])
         self.assertEqual([re.findall(r'^<h2 id="([^"]*)"', shown(deck, n), re.M)[-1] for n in (2, 3, 4)], ["b", "a-1", "c"])
 
+    def test_headings_in_footnotes(self):
+        """They are on the slides that use the footnote, also through another one, wherever it is defined."""
+        text = ("# Note\n\n[^a]: See[^c]\n\n    ## Inner\n\n`[^b]`\n\n---\n\n# Two\n\nx[^a]\n\n---\n\n# Three\n\ny[^b] z[^a]\n\n"
+                "[^c]: C\n\n    ## Note\n\n    <a name='spot'></a>\n\n    <h3>Raw</h3>\n\n[^b]: B\n\n    ## Bee\n\n[^u]: unused\n\n    ## Lost\n\n"
+                "---\n\n# Four\n")
+        deck = M.SlideDeck(text)
+        rows = M.document_headings(text)
+        for deck in (deck, M.SlideDeck(text, rows)):
+            for anchor, places in (("note", [0, 0, 0, 0]), ("inner", [1, 1, 2, 1]), ("note-1", [1, 1, 2, 1]), ("spot", [1, 1, 2, 1]),
+                                   ("raw", [1, 1, 2, 1]), ("bee", [2, 2, 2, 2]), ("lost", [None] * 4), ("four", [3, 3, 3, 3])):
+                self.assertEqual([deck.find(anchor, now) for now in range(4)], places, anchor)
+            ids = [re.findall(r'<h\d id="([^"]*)"', shown(deck, n)) for n in range(4)]
+            self.assertEqual(ids, [["note"], ["two", "inner", "note-1", "raw"], ["three", "bee", "inner", "note-1", "raw"], ["four"]])
+
+    def test_footnotes_in_a_circle(self):
+        deck = M.SlideDeck("# A\n\n---\n\nx[^1]\n\n[^1]: a[^2]\n[^2]: b[^1]\n\n    ## N\n\n[^3]: c[^3]\n\n    ## M\n")
+        self.assertEqual([deck.find("n"), deck.find("m")], [1, None])
+
     def test_place(self):
         deck = M.SlideDeck("# A\n\ntext\n\n---\n\n# B\n\n---\n\n---\n\n# C\n")
         self.assertEqual([deck.at_line(k) for k in (0, 3, 4, 6, 7, 8, 10, 12, 99)], [0, 0, 1, 1, 1, 1, 2, 2, 2])

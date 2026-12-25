@@ -1593,6 +1593,7 @@ article { flex:none; box-sizing:border-box; width:100%; max-width:none !importan
 article > :first-child, article > .mdchunk:first-child > :first-child { margin-top:0; }
 article > :last-child, article > .mdchunk:last-child > :last-child { margin-bottom:0; }
 article img, article video, article .mermaid-block svg { max-height:var(--md-tall); }
+article .mermaid-block > svg { max-height:max(var(--md-tall), calc(var(--md-high, 0px) * var(--md-least))); }   /* see mdSlideFit */
 article iframe { max-width:100%; }
 .md-fits { overflow:hidden; }   /* no scroll bar for a rounding error */
 /* shrinking isn't enough: long lines go on below, and only then long words in tables */
@@ -1606,9 +1607,9 @@ body > .md-slide-count { position:fixed; right:0; bottom:0; padding:.3em .9em; b
 
 SLIDE_JS = """
 /* n: the slide in the page, want: the one Python was asked for, asked: it is on its way, whole: all of its pieces are here, place: where to stay
-   while pictures and diagrams come in ('top', 'end', an element, or null once the user scrolled), turn: counts the slides
-   shown, tabbed: the user moved the focus with Tab (a document can take the focus with autofocus). */
-var MDS = {n: -1, want: -1, asked: false, count: 0, zoom: 1, whole: true, many: false, place: 'top', turn: 0, tabbed: false, bar: null,
+   while pictures and diagrams come in ('top', 'end', an element, or null once the user scrolled), goal: see mdSlideGoal,
+   turn: counts the slides shown, tabbed: the user moved the focus with Tab (a document can take the focus with autofocus). */
+var MDS = {n: -1, want: -1, asked: false, count: 0, zoom: 1, whole: true, many: false, place: 'top', goal: null, turn: 0, tabbed: false, bar: null,
            libs: [], down: null, x: null, y: null, idle: 0, frame: 0};
 function mdSlidePost(m) {
   var w = window.webkit, h = w && w.messageHandlers && w.messageHandlers.slide;
@@ -1627,14 +1628,19 @@ function mdSlide(n, html, whole, place) {
   mdArticle().textContent = '';
   MDS.bar.textContent = (n + 1) + ' / ' + MDS.count;
   mdSlideAdd(html);
-  MDS.place = Array.isArray(place) ? mdTarget(place[0]) || 'top' : place;
-  if (MDS.place instanceof Element) mdUnfold(MDS.place);
+  MDS.place = 'top'; MDS.goal = null;
+  if (Array.isArray(place)) { MDS.goal = place[0]; mdSlideGoal(); } else MDS.place = place;
   mdSlideSettle();
+}
+function mdSlideGoal() {   /* the heading that a link goes to can be in a piece that comes later */
+  var el = MDS.goal !== null && MDS.place === 'top' && mdTarget(MDS.goal);
+  if (el) { MDS.goal = null; MDS.place = el; mdUnfold(el); }
 }
 function mdSlidePiece(n, html, whole) {
   if (n !== MDS.n) return;
   MDS.whole = whole;
   mdSlideAdd(html);
+  mdSlideGoal();
   mdSlideSettle();
 }
 function mdSlideAdd(html) {
@@ -1666,7 +1672,8 @@ function mdSlideLater() {   /* a picture came in, the window or a <details> chan
 }
 function mdSlideRoom() { return Math.max(0, MDROOT.scrollHeight - window.innerHeight); }
 /* The text is as large as the screen allows. If the slide is too tall or something in it too wide, first its pictures get
-   smaller, then everything, but not below a size that can be read. What is still too long then scrolls. */
+   smaller, then everything, but not below a size that can be read. What is still too long then scrolls. The words in a
+   diagram can be 0.45 times as large as that. One that isn't readable on one screen scrolls too, with words of 0.75. */
 function mdSlideFit() {
   var art = mdArticle(), H = window.innerHeight, W = window.innerWidth, room, at, most, least, big, small, now;
   if (!art || MDS.n < 0 || !H || !W) return;
@@ -1676,13 +1683,20 @@ function mdSlideFit() {
   small = 0.4 * H / most; big = 0.86 * H;   /* the height of a picture: the least while there is text, and the most on screen */
   var forms = mdAll('.math-block, .math-display'), wides = mdAll('article pre, article table, article iframe'), i;
   for (i = 0; i < forms.length; i++) forms[i].style.zoom = '';
+  Array.prototype.forEach.call(mdAll('article .mermaid-block > svg'), function (svg) {
+    var box = (DOM.getAttribute(svg, 'viewBox') || '').trim().split(/[\\s,]+/), high = +box[3];
+    if (!(high > 0)) return;
+    /* its scale if all of its height is on the screen, and if all of its width is; if the width makes it small, scrolling is no help */
+    var whole = big / least / high, wide = Math.min(1, (W / least - 92) / box[2]);
+    svg.style.setProperty('--md-high', (wide < (whole < 0.45 ? Math.max(0.35, 1.5 * whole) : 0.45) ? 0 : whole < 0.45 ? high / 0.6 : high) + 'px');
+  });
   function over(el) { return el.scrollWidth > el.clientWidth + 1; }
   /* wrap: 1 = long lines of code and tables go on below, 2 = words in tables too */
   function set(zoom, tall, wrap) {
     now = zoom;
     DOM.classList(MDROOT).toggle('md-wrap', wrap > 0);
     DOM.classList(MDROOT).toggle('md-break', wrap > 1);
-    art.style.zoom = zoom; art.style.setProperty('--md-tall', tall + 'px');
+    art.style.zoom = zoom; art.style.setProperty('--md-tall', tall + 'px'); art.style.setProperty('--md-least', 0.45 * least / zoom);
   }
   function narrow() { return MDROOT.scrollWidth <= W + 1; }
   function fits(wrap) {
@@ -1727,7 +1741,7 @@ function mdSlideFit() {
 function mdSlideGo(n, place) {
   n = Math.max(0, Math.min(MDS.count - 1, n));
   if (n === MDS.want) {
-    if (n === MDS.n) { MDS.place = place; mdSlideFit(); }
+    if (n === MDS.n) { MDS.place = place; MDS.goal = null; mdSlideFit(); }
     return;
   }
   MDS.want = n; MDS.asked = true;
@@ -5525,7 +5539,7 @@ def scan_tree(text, front=True, show_front=True):
 def tag_call(text, body=None, doc=None):
     tree, total = scan_tree(text, show_front=doc is None or doc.win.settings["show_front"])
     if doc is not None:
-        doc.set_headings(heading_rows(body, tree))
+        doc.set_headings(text_headings(body, tree, text))
     return "mdTag(%s,%d);%s" % (json.dumps(tree, separators=(",", ":")), total, doc.task_script(text) if doc else "")
 
 
@@ -8272,31 +8286,119 @@ def convert_cli(args):
     return 0
 
 
-def heading_rows(body, tree, text=None):
-    """Use actual rendered IDs and labels, paired with the scanner's zero-based source lines. With the text, headings
-    in raw HTML count too."""
-    text_lines = text.split("\n") if text else []
+HEADING_TAG_RE = re.compile(r"<(h([1-6]))((?:\s[^<>]*)?)>", re.I)
+HEADING_END_RE = {n: re.compile(r"</h%s\s*>" % n, re.I) for n in "123456"}
+ID_RE = re.compile(r"""\sid\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""", re.I)
 
-    def lines(nodes):
+
+def heading_tags(html):
+    """(position, level, id, inner HTML) of the headings that have an id in the preview, or in Markdown source, get one
+    there (None). Not those in comments."""
+    parts, pos = [], 0
+    while (a := html.find("<!--", pos)) >= 0 and (b := html.find("-->", a + 4)) >= 0:
+        parts += [html[pos:a], re.sub(r"[^\n]", " ", html[a:b + 3])]
+        pos = b + 3
+    html, pos, unclosed = "".join(parts) + html[pos:], 0, set()
+    while m := HEADING_TAG_RE.search(html, pos):
+        pos = m.end()
+        end = m[2] not in unclosed and HEADING_END_RE[m[2]].search(html, pos)
+        if not end:
+            unclosed.add(m[2])   # nor are later ones: don't look through the rest for each
+            continue
+        slug, inner, pos = ID_RE.search(m[3]), html[pos:end.start()], end.end()
+        if slug or not m[3] and m[0][1] == "h" and end[0] == "</h%s>" % m[2]:   # see add_heading_ids
+            yield m.start(), int(m[2]), slug and htmlmod.unescape(slug[1].strip("\"'")), inner
+
+
+def heading_lines(tree, text=None, front=True):
+    """The zero-based lines of the headings of a text, in order, by its scan_tree. With the text itself, raw <h2>s count
+    too. Those in footnotes don't: see note_headings."""
+    lines = []
+    if text and re.search(r"<h[1-6]", text, re.I):
+        lines = scan_notes(text, front)[0].split("\n")
+        fm = front_matter(text) if front else None
+        if fm:
+            lines[:fm[1]] = [""] * fm[1]
+
+    def walk(nodes, end):
         for k, (line, kind, kids, _) in enumerate(nodes):
+            stop = nodes[k + 1][0] if k + 1 < len(nodes) else end
             if kind == "h":
                 yield line
-            elif kind == "html" and text_lines:
-                block = "\n".join(text_lines[line:nodes[k + 1][0] if k + 1 < len(nodes) else None])
-                yield from [line] * len(re.findall(r'<h([1-6])(?: id="[^"]*")?>.*?</h\1>', block, re.S))
+            elif lines and kind not in ("code", "hr"):
+                block = "\n".join(lines[line:kids[0][0] if kids else stop])
+                if "<h" in block:
+                    if kind != "html" and "`" in block:
+                        block = NOTE_CODE_RE.sub(lambda m: "\n" * m[0].count("\n"), block)
+                    now, pos = line, 0
+                    for at, *_ in heading_tags(block):
+                        now, pos = now + block.count("\n", pos, at), at
+                        yield now
             if kids:
-                yield from lines(kids)
+                yield from walk(kids, stop)
+    return walk(tree, len(lines))
 
-    source = lines(tree)
+
+def heading_rows(body, tree, text=None, front=True):
+    """Use actual rendered IDs and labels, paired with the scanner's zero-based source lines. text: see heading_lines.
+    One in a footnote has the label of that instead of a line, for place_notes: it can be defined in another chunk."""
+    source = heading_lines(tree, text, front)
+    notes = body.rfind('<div class="footnote">')
+    labels = [(m.start(), htmlmod.unescape(m[1])) for m in re.finditer(r'<li id="fn:([^"]*)">', body)
+              if m.start() > notes] if notes >= 0 else []
     rows = []
-    for level, slug, inner in re.findall(r'<h([1-6]) id="([^"]*)">(.*?)</h\1>', body, re.S):
+    for at, level, slug, inner in heading_tags(body):
+        if slug is None:
+            continue
         label = htmlmod.unescape(re.sub(r"<[^>]*>", "", inner))
-        rows.append((int(level), " ".join(label.split()) or slug or "§", slug, next(source, 0)))
+        note = bisect.bisect_left(labels, (at,)) - 1
+        rows.append((level, " ".join(label.split()) or slug or "§", slug, labels[note][1] if note >= 0 else next(source, 0)))
     return rows
 
 
+@functools.lru_cache(maxsize=64)
+def note_spans(text, front=True):
+    """[(first line, line after the last one, label, source)] for each footnote that is defined in a text."""
+    source, defs, _ = scan_notes(text, front)
+    lines, left, at, spans = text.split("\n") if defs else [], source.split("\n") if defs else [], 0, []
+    for label, raw in defs:
+        first, size = raw.split("\n", 1)[0], raw.count("\n") + 1
+        while lines[at] != first or left[at]:
+            at += 1
+        spans.append((at, at + size, label, raw))
+        at += size
+    return spans
+
+
+@functools.lru_cache(maxsize=1024)
+def note_headings(raw):
+    """The lines of the headings in a footnote, counted from its first line."""
+    first, *rest = NOTE_DEF.sub("", raw).split("\n")
+    text = "\n".join([first.lstrip(), *map(_deindent, rest)])
+    return list(heading_lines(scan_tree(text, False)[0], text, False))
+
+
+def place_notes(rows, chunks, starts):
+    """heading_rows with lines for the headings in footnotes. chunks: the whole text, starts: their first lines."""
+    wanted = {row[3] for row in rows if isinstance(row[3], str)}
+    if not wanted:
+        return rows
+    found = {}
+    for k, (chunk, start) in enumerate(zip(chunks, starts)):
+        for at, _, label, raw in note_spans(chunk, not k):
+            if label in wanted:   # the last definition of a label counts
+                found[label] = start + at, raw
+    lines = {label: iter([at + line for line in note_headings(raw)]) for label, (at, raw) in found.items()}
+    return [(*row[:3], next(lines[row[3]], found[row[3]][0]) if row[3] in lines else 0) if row[3] in wanted else row for row in rows]
+
+
+def text_headings(body, tree, text):
+    """The headings of a document that isn't in chunks, body: its HTML."""
+    return place_notes(heading_rows(body, tree, text), [text], [0])
+
+
 def document_headings(text):
-    return heading_rows(render_body(text), scan_tree(text)[0])
+    return text_headings(render_body(text), scan_tree(text)[0], text)
 
 
 class ReadingHistory:
@@ -9326,7 +9428,12 @@ class ReadingDoc:
             self.win.schedule_history()
 
     def set_headings(self, rows):
-        self.heading_lines = [row[3] for row in rows]
+        lines = [row[3] for row in rows]
+        for k in range(1, len(lines)):
+            if lines[k] < lines[k - 1]:   # footnotes, which are shown at the end: no part of the text is theirs
+                lines[k:] = [float("inf")] * (len(lines) - k)
+                break
+        self.heading_lines = lines
         self.headings = rows
         if self is self.win.doc:
             self.win.refresh_outline()
@@ -9338,7 +9445,7 @@ class ReadingDoc:
             msg = "Large file: rendering %d%%" % (100 * i // n) if i < n else ""
             self.js("mdSplice(%d,0,%s,null,%d,%s)" % (len(self.chunks), json.dumps([item]), total, json.dumps(msg)))
             self.chunks.append(chunk)
-            self.heading_parts.append(heading_rows(*item[:2]))
+            self.heading_parts.append(heading_rows(*item[:2], chunk, not self.heading_starts))
             self.heading_starts.append(item[2])
             if i == n:
                 self.chunk_headings(self.heading_starts)
@@ -9357,8 +9464,9 @@ class ReadingDoc:
             self.js("%smdSplices(%s,%s,%d,'');%s" % (self.change_script(text), json.dumps(ops), json.dumps(starts), total,
                                                      self.task_script(text)))
             self.chunks, self.refs = final, refs
+            chunk_at = dict(zip(starts, final))
             for at, count, items in ops:
-                self.heading_parts[at:at + count] = [heading_rows(*item[:2]) for item in items]
+                self.heading_parts[at:at + count] = [heading_rows(body, tree, chunk_at[line], not line) for body, tree, line in items]
             self.chunk_headings(starts)
             if not self.preview_busy() and self.current_text() != text:   # edited and undone meanwhile
                 self.update_large()
@@ -9366,9 +9474,10 @@ class ReadingDoc:
         return False
 
     def chunk_headings(self, starts):
-        self.set_headings([(level, title, slug, start + line)
-                           for start, rows in zip(starts, self.heading_parts)
-                           for level, title, slug, line in rows])
+        rows = [(level, title, slug, line if isinstance(line, str) else start + line)
+                for start, rows in zip(starts, self.heading_parts)
+                for level, title, slug, line in rows]
+        self.set_headings(place_notes(rows, self.chunks, starts))
 
     def live_html(self, text, body=None):
         if not self.reading_ready:
@@ -9495,15 +9604,21 @@ class SlideDeck:
         self.slides = slide_spans(text, tree)
         self.starts = [slide.start for slide in self.slides]
         if rows is None:
-            rows = heading_rows(render_body(text, show_front=False) if body is None else body, tree, text)
-        rows = sorted(rows, key=lambda row: row[3])
-        self.id_lines, self.ids = [row[3] for row in rows], [row[2] for row in rows]
-        self.places = {}   # {id: slide}
-        for line, slug in zip(self.id_lines, self.ids):
-            self.places.setdefault(slug, self.at_line(line))
+            rows = text_headings(render_body(text, show_front=False) if body is None else body, tree, text)
         source, notes, _ = scan_notes(text, True)
         self.lines = source.split("\n")   # without the footnotes, on the same lines
         self.notes = dict(notes)
+        self.spans = [span[:3] for span in note_spans(text)]   # where they are defined
+        rows, self.id_lines, self.ids = sorted(rows, key=lambda row: row[3]), [], []
+        self.places, self.note_ids = {}, {}   # {id: its line}, {footnote: [ids]}
+        for _, _, slug, line in rows:
+            self.places.setdefault(slug, line)
+            note = self.note_at(line)
+            if note is None:
+                self.id_lines.append(line)
+                self.ids.append(slug)
+            else:
+                self.note_ids.setdefault(note, []).append(slug)
         self.refs = ref_map(doc_refs(text))
         self.styles = []
         for k, node in enumerate(tree):
@@ -9517,23 +9632,50 @@ class SlideDeck:
         """The slide this line is on."""
         return max(0, bisect.bisect_right(self.starts, line) - 1)
 
-    def find(self, anchor):
-        """The slide a link to #anchor goes to, or None. Not only headings: raw HTML can have ids and <a name>."""
-        for name in (anchor, anchor.lower()):
-            if name in self.places:
-                return self.places[name]
-        m = anchor and re.search(r"<[A-Za-z][^<>]*\s(?:id|name)\s*=\s*([\"']?)%s(?=[\s>/\"'])" % re.escape(anchor), self.text)
-        return self.at_line(self.text.count("\n", 0, m.start())) if m else None
+    def note_at(self, line):
+        """The footnote that this line defines, or None."""
+        k = bisect.bisect_right(self.spans, (line, len(self.lines))) - 1
+        return self.spans[k][2] if k >= 0 and line < self.spans[k][1] else None
+
+    def source(self, n):
+        return "\n".join(self.lines[self.slides[n].first:self.slides[n].end])
+
+    def find(self, anchor, now=0):
+        """The slide a link to #anchor goes to, or None. Not only headings: raw HTML can have ids and <a name>. now: the
+        slide that is shown. A place in a footnote is on each slide that uses it: this one or the first; or on none."""
+        line = next((self.places[name] for name in (anchor, anchor.lower()) if name in self.places), None)
+        if line is None:
+            m = anchor and re.search(r"<[A-Za-z][^<>]*\s(?:id|name)\s*=\s*([\"']?)%s(?=[\s>/\"'])" % re.escape(anchor), self.text)
+            if not m:
+                return None
+            line = self.text.count("\n", 0, m.start())
+        note = self.note_at(line)
+        if note is None:
+            return self.at_line(line)
+        users = {}
+        for label, raw in self.notes.items():
+            for used in NOTE_MARK.findall(raw):
+                users.setdefault(used, []).append(label)
+        ways, todo = {note}, [note]   # and the footnotes that lead to it
+        while todo:
+            more = set(users.get(todo.pop(), ())) - ways
+            ways |= more
+            todo += more
+        for n in (now, *range(len(self.slides))):
+            source = self.source(n)
+            if not ways.isdisjoint(NOTE_MARK.findall(source)) and note in self.used_notes(source):   # one can be in code
+                return n
+        return None
 
     def used_notes(self, source):
-        """The footnotes a text uses, also from inside other footnotes, in the order they are used."""
+        """The labels of the footnotes a text uses, also from inside other footnotes, in the order they are used."""
         found, todo = {}, [source]
         while todo and self.notes:
             for label in scan_notes(todo.pop(0), False)[2]:
                 if label in self.notes and label not in found:
-                    found[label] = self.notes[label]
+                    found[label] = True
                     todo.append(re.sub(NOTE_DEF, "", self.notes[label]))
-        return list(found.values())
+        return list(found)
 
     def used_refs(self, source):
         labels = {" ".join(x.split()).lower() for x in re.findall(r"\[([^\[\]]*)\]", source)} if self.refs else ()
@@ -9542,11 +9684,12 @@ class SlideDeck:
     def render(self, n):
         """The HTML of slide n, in pieces if it is very long: (html, whether it is the last one)."""
         slide = self.slides[n]
-        source = "\n".join(self.lines[slide.first:slide.end])
-        source = "\n\n".join([source, *self.used_notes(source)])
+        source = self.source(n)
+        notes = self.used_notes(source)
+        source = "\n\n".join([source, *(self.notes[label] for label in notes)])
         refs = "\n".join(self.used_refs(source))
         a, b = (bisect.bisect_left(self.id_lines, line) for line in (slide.start, slide.end))
-        ids = self.ids[a:b]
+        ids = self.ids[a:b] + [slug for label in notes for slug in self.note_ids.get(label, ())]
         if len(source) <= 1.5 * self.chunk:
             pieces = [render_body(source + "\n\n" + refs, False)]
         else:
@@ -9652,7 +9795,7 @@ class Slideshow:
 
     def go_to(self, anchor):
         """Follow a link to a heading of this document."""
-        n = self.deck.find(anchor) if self.deck and self.at is not None else None
+        n = self.deck.find(anchor, self.at) if self.deck and self.at is not None else None
         if n is not None:
             self.go(n, [anchor])
 
@@ -9722,9 +9865,9 @@ def repo_script(images):
 
 
 def bookmark_label(text, headings, line):
-    for _, title, _, start in reversed(headings):
-        if start <= line and title:
-            return title
+    before = [row for row in headings if row[3] <= line and row[1]]
+    if before:   # in the order of the page: those of footnotes come last
+        return max(reversed(before), key=lambda row: row[3])[1]
     lines = text.split("\n")
     return (lines[line].strip()[:40] if line < len(lines) else "") or f"Line {line + 1}"
 
