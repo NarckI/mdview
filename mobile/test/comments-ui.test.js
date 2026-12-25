@@ -347,6 +347,30 @@ ui("on a small phone there is room for a long count of changes beside the button
   return [T.$("#c-count").textContent, a.right < b.left, b.right <= innerWidth];
 }, (r) => { assert.match(r[0], /^1 of \d{3}$/); assert.deepEqual(r.slice(1), [true, true]); }, { width: 320 });
 
+ui("undo and redo in the editor, and search marks that come late", async () => {
+  await T.open("content://a/1.md", "One line of text here.\n\nMove ten users first.\n\nThe end of it.\n");
+  await C.add("n", "ten users");
+  const see = async () => { await T.wait(900); T.setMode("view"); await T.wait(50); const r = [C.marks(), (await C.list())[0][0]]; T.onBack(); T.setMode("edit"); await T.wait(30); return r; };
+  T.setMode("edit");
+  const e = T.$("#editor"); e.focus(); e.setSelectionRange(0, 48); document.execCommand("insertText", false, "New\n\nNew");
+  const gone = await see();
+  T.$("[data-fmt=undo]").click(); const undone = await see();
+  T.$("[data-fmt=redo]").click(); const again = await see();
+  T.$("[data-fmt=undo]").click(); await T.wait(50); T.setMode("view"); await T.wait(50);
+  T.openFind(false); T.findState.regex = true; T.$("#f-q").value = "(t\\w+ )+users"; T.runFind(true);
+  await T.until(() => document.querySelector("mark.mdfind")); await T.wait(30);
+  return [gone, undone, again, document.querySelectorAll("mark.mdfind").length > 0, C.marks(), CSS.highlights.get("mdnote").values().next().value.getClientRects().length > 0];
+}, (r) => {
+  const stale = [[], "Line 3 · passage changed"], good = [["ten users"], "Line 3"];
+  assert.deepEqual(r, [stale, good, stale, true, ["ten users"], true]);
+});
+
+ui("text nested too deeply to be drawn", async () => {
+  await T.open("content://a/1.md", "Before.\n\n" + ">".repeat(130) + " deep words\n\nAfter.\n");
+  const quote = await C.add("n", "deep words");
+  return [quote, (await C.list())[0][0]];
+}, (r) => assert.deepEqual(r, ["deep words", "Line 3"]));
+
 ui("full storage: the hashes of change marks make room for a comment", async () => {
   localStorage.setItem("mdview.seen", JSON.stringify([{ u: "content://x", k: "y".repeat(3000) }]));
   localStorage.setItem("fill", "x".repeat(5 * 1024 * 1024 - 3400));

@@ -123,12 +123,31 @@ export function readArticle(article, first, total) {
   }
   return pieces;
 }
-function between(pieces, line, end) {   // the pieces on these lines, and those of unknown lines among them
-  let i = 0, j = pieces.length;
-  const on = (p) => p.a < end && p.b > line;
-  while (i < j && !on(pieces[i])) i++;
-  while (j > i && !on(pieces[j - 1])) j--;
-  return pieces.slice(i, j).filter((p) => on(p) || p.a !== p.a);
+// A function that gives the pieces on some lines, and those of unknown lines among them. Neighbours on the same lines are
+// looked at together: a large file has 100,000 pieces and 200 comments.
+function byLines(pieces) {
+  const runs = [];
+  pieces.forEach((p, i) => {
+    const last = runs[runs.length - 1];
+    if (last && last.a === p.a && last.b === p.b) last.to = i + 1; else runs.push({ a: p.a, b: p.b, from: i, to: i + 1 });
+  });
+  return (line, end) => {
+    let i = 0, j = runs.length;
+    const out = [], on = (r) => r.a < end && r.b > line;
+    while (i < j && !on(runs[i])) i++;
+    while (j > i && !on(runs[j - 1])) j--;
+    for (; i < j; i++) if (on(runs[i]) || runs[i].a !== runs[i].a) for (let k = runs[i].from; k < runs[i].to; k++) out.push(pieces[k]);
+    return out;
+  };
+}
+// The pieces a range touches. By halves: the browser counts all blocks before one to compare it.
+function within(range, pieces) {
+  const first = (test) => {
+    let lo = 0, hi = pieces.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (test(pieces[m].n)) hi = m; else lo = m + 1; }
+    return lo;
+  };
+  return pieces.slice(first((n) => range.comparePoint(n, n.nodeType === 3 ? n.length : n.childNodes.length) >= 0), first((n) => range.comparePoint(n, 0) > 0));
 }
 
 // The text of pieces without white space, and where each starts in it. how: 0 = what can be seen, with what is in a
@@ -167,9 +186,9 @@ function rangeOf(t, from, to) {   // characters of textOf() as a range of the do
 // A function that finds the passages of comments in the article: { range, els: the blocks it is in }, or null if it is
 // drawn nowhere. range is null if the quote isn't there exactly once more (edited since): then only the blocks are known.
 export function finder(article, pieces) {
-  const sight = new Sight(article);
+  const sight = new Sight(article), between = byLines(pieces);
   return ({ line, end, quote, nth, of }) => {
-    const mine = between(pieces, line, end), q = bare(quote);
+    const mine = between(line, end), q = bare(quote);
     if (!mine.length) return null;
     for (const how of [0, 1, 2]) {
       const t = textOf(mine, sight, how), at = places(t.s, q);
@@ -204,7 +223,7 @@ export function pickPassage(article, range, pieces) {
   const cut = (p) => p.atom ? atomText(p.n, sight)
     : p.n.data.slice(p.n === range.startContainer ? range.startOffset : 0, p.n === range.endContainer ? range.endOffset : undefined);
   const shown = (p) => sight.look(p.atom ? p.n : p.n.parentElement).seen && sight.laid(p.n);
-  const mine = pieces.filter((p) => range.intersectsNode(p.n)), solid = (p) => /\S/.test(cut(p)) && shown(p);
+  const mine = within(range, pieces), solid = (p) => /\S/.test(cut(p)) && shown(p);
   const i = mine.findIndex(solid);
   if (i < 0) return null;
   let j = mine.length - 1;
@@ -217,7 +236,7 @@ export function pickPassage(article, range, pieces) {
   const line = Math.min(mine[i].a, mine[j].a), end = Math.max(mine[i].b, mine[j].b);
   if (line !== line || end !== end) return false;
   const quote = join(parts, article).slice(0, QUOTE_CHARS).replace(/[\ud800-\udbff]$/, "").trim();
-  const t = textOf(between(pieces, line, end), sight, 0), at = places(t.s, bare(quote)), first = t.ps.indexOf(mine[i]);
+  const t = textOf(byLines(pieces)(line, end), sight, 0), at = places(t.s, bare(quote)), first = t.ps.indexOf(mine[i]);
   const start = first < 0 ? 0 : t.at[first] + (mine[i].atom ? 0 : bare(mine[i].n.data.slice(0, mine[i].n === range.startContainer ? range.startOffset : 0)).length);
   const nth = at.length > 1 ? at.indexOf(start) : 0;
   return { line, end, quote, nth: Math.max(nth, 0), of: nth < 0 ? 0 : Math.max(at.length, 1) };
