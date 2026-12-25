@@ -232,6 +232,8 @@ def slideshow_test(w):
         key=key, click=click, full=lambda show: show.ui.isFullScreen(), parents=parents,
         edit=lambda d, text: QTextCursor(d.editor.document()).insertText(text),
         crash=lambda show: os.kill(show.ui.page.renderProcessPid(), 9)))
+    from small_checks import wide_diagram_checks
+    wide_diagram_checks(w, M, D, check, until, js, key)
 
 
 def finish():

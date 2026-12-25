@@ -20,5 +20,56 @@ class WikiPipes(unittest.TestCase):
         self.assertIn('<h1 id="ab">', M.render_body("# `a|b`"))
 
 
+class InnerNotes(unittest.TestCase):
+    """Headings in a footnote that is defined inside another one."""
+    TEXT = ("# A1\n\nx[^a] y[^d]\n\n[^a]: Note[^b]\n\n    [^b]: Inner[^c]\n\n        ## I1\n\n        [^c]: Last\n\n            ## I2\n\n"
+            "    ## N1\n\n[^d]: D[^e]\n\n    # D1\n\n    [^e]: E\n\n        ## E1\n\n# A2\n")
+
+    def places(self, text):
+        """[title], each checked: its line has it, and it occurs once in the text."""
+        lines, rows = text.split("\n"), M.document_headings(text)
+        for row in rows:
+            self.assertEqual([k for k, line in enumerate(lines) if row[1] in line], [row[3]], (row, text))
+        return [row[1] for row in rows]
+
+    def test_lines(self):
+        self.assertEqual(sorted(self.places(self.TEXT)), ["A1", "A2", "D1", "E1", "I1", "I2", "N1"])
+        self.assertEqual(self.places("# A1\n\nx[^a]\n\n[^a]: [^b]: # I1\n"), ["A1", "I1"])
+        self.assertEqual(self.places("# A1\n\nx[^a]\n\n[^a]: Note\n\n    ```\n    [^b]: # no\n    ```\n\n    # N1\n"), ["A1", "N1"])
+
+    def test_the_definition_that_is_shown(self):
+        inner, top = "[^a]: A\n\n    [^b]: ## I1\n\n", "[^b]: ## T1\n\n"
+        self.assertEqual(self.places("x[^a] y[^b]\n\n" + inner + top), ["I1"])
+        self.assertEqual(self.places("x[^a] y[^b]\n\n" + top + inner), ["T1"])
+
+    def test_large_file(self):
+        part = "# P%03d.\n\n" + "words\n\n" * 9 + "x[^%d]\n\n[^%d]: Note[^i%d]\n\n    ## N%03d.\n\n    [^i%d]: Inner\n\n        ## I%03d.\n\n"
+        text = "".join(part % ((k,) * 7) for k in range(40))
+        chunks, starts = M.split_chunks(text, 1000), [0]
+        self.assertGreater(len(chunks), 5)
+        for chunk in chunks:
+            starts.append(starts[-1] + chunk.count("\n") + 1)
+        render, rows = M.chunk_renderer(chunks, "", True), []
+        for k, chunk in enumerate(chunks):
+            rows += [(*row[:3], row[3] if isinstance(row[3], str) else row[3] + starts[k])
+                     for row in M.heading_rows(*render(k, starts[k])[:2], chunk, not k)]
+        lines = text.split("\n")
+        rows = M.place_notes(rows, chunks, starts)
+        self.assertEqual(len(rows), 120)
+        for row in rows:
+            self.assertIn(row[1], lines[row[3]])
+
+    def test_slides(self):
+        """A link finds the slide, and the headings have the ids of the preview there: inner footnotes come last."""
+        text = ("# One\n\n## Same\n\n---\n\n# Two\n\nx[^a] y[^d]\n\n[^a]: Note[^b]\n\n    [^b]: Inner\n\n        ## Same\n\n"
+                "[^d]: D\n\n    ## Same\n")
+        deck = M.SlideDeck(text)
+        rows = {row[3]: row[2] for row in M.document_headings(text)}
+        self.assertEqual(rows, {0: "one", 2: "same", 6: "two", 18: "same-1", 14: "same-2"})
+        self.assertEqual([deck.find(x) for x in ("one", "same", "two", "same-1", "same-2")], [0, 0, 1, 1, 1])
+        html = "".join(piece[0] if isinstance(piece, tuple) else piece for piece in deck.render(1))
+        self.assertEqual(M.re.findall(r'<h\d id="([^"]*)"', html), ["two", "same-1", "same-2"])
+
+
 if __name__ == "__main__":
     unittest.main()

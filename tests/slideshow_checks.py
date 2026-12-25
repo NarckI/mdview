@@ -294,14 +294,14 @@ def diagram_checks(w, M, check, until, js, ui, write, open_md, start, at, turned
         got = js(show.ui, "var s = document.querySelector('.mermaid-block svg'), r = s.getBoundingClientRect(), b = s.viewBox.baseVal;"
                           "return {scale: Math.min(r.width / b.width, r.height / b.height), room: mdSlideRoom(), zoom: +mdArticle().style.zoom,"
                           "wide: MDROOT.scrollWidth - innerWidth, high: r.height / innerHeight, over: s.parentNode.scrollWidth - s.parentNode.clientWidth}")
-        check(got["wide"] <= 1 and got["over"] <= 1, "slides: diagram %d isn't wider than the screen: %s" % (n, got))
+        check(got["wide"] <= 1 and (got["over"] <= 1 or n == 3), "slides: diagram %d isn't wider than the screen: %s" % (n, got))
         return got
 
     small, fits, tall, wide, huge, words = (look(n) for n in range(6))
     check(small["room"] <= 1 and abs(small["scale"] - small["zoom"]) < .02, "slides: a small diagram has its size: %s" % small)
     check(fits["room"] <= 1 and .5 < fits["scale"] < 1, "slides: one that is a little too tall is made to fit: %s" % fits)
     check(tall["room"] > 300 and tall["scale"] > .7 and tall["high"] > 1.5, "slides: a very tall one can be read, the slide scrolls: %s" % tall)
-    check(wide["room"] <= 1, "slides: a very wide one is all on the screen: %s" % wide)
+    check(wide["room"] <= 1 and wide["scale"] > .7 and wide["over"] > 300, "slides: a very wide one can be read, it scrolls sideways: %s" % wide)
     check(huge["scale"] < .5, "slides: one that is very wide and tall isn't cut off: %s" % huge)
     check(words["scale"] > .5, "slides: text over a diagram doesn't make it too small: %s" % words)
     show.go(2, "top")

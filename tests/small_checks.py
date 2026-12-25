@@ -1,0 +1,62 @@
+"""Checks of the small fixes of 1.41 that both GUI suites run."""
+import os
+
+SIDES = ("return [MDS.n, scrollY, mdSlideRoom(), innerHeight].concat([...document.querySelectorAll('.mermaid-block')].map(function (e) {"
+         "var r = e.getBoundingClientRect(); return [e.scrollLeft, e.scrollWidth, e.clientWidth, r.top, r.bottom]; }))")
+
+
+def wide_diagram_checks(w, M, folder, check, until, js, key):
+    """A diagram that is too wide for one screen scrolls from side to side, with the same keys as the rest."""
+    from slideshow_checks import diagram
+    path = os.path.join(folder, "small-wide.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# First\n\n---\n\n# Wide\n\n" + "Words before it. " * 110 + "\n\n" + diagram(12, "LR") + "\n" + "Words between them. " * 200 +
+                "\n\n" + diagram(20, "LR") + "\n" + "Words after it. " * 150 + "\n\nLASTWORDS\n\n---\n\n# Last\n")
+    w.open_path(path)
+    until(lambda: w.doc.reading_ready, 10)
+    w.actions["slideshow"]()
+    show = w.slides
+
+    def at():
+        return js(show.ui, "return window.MDS ? MDS.n : -1")
+
+    def drawn():
+        until(lambda: js(show.ui, "return !mdSlideDrawing() && !DOM.classList(MDROOT).contains('md-wait')") is True, 10)
+
+    until(lambda: at() == 0, 10)
+    show.go(1, "top")
+    until(lambda: at() == 1, 5)
+    drawn()
+
+    def walk(name, there):
+        """What was on the screen after each key, until the slide is turned. Per diagram the parts seen of it, all of its height."""
+        seen, stops = [[], []], 0
+        now = js(show.ui, SIDES)
+        while now[0] == 1 and stops < 60:
+            for part, (left, _, width, top, bottom) in zip(seen, now[4:]):
+                if top >= -2 and bottom <= now[3] + 2:
+                    part.append((left, left + width))
+            stops += 1
+            key(show, name)
+            until(lambda: js(show.ui, SIDES) != now, 3)
+            now = js(show.ui, SIDES)
+        check(now[0] == there, "small: %s goes through the slide and then turns it: %s stops, now %s" % (name, stops, now[0]))
+        return seen
+
+    size = js(show.ui, SIDES)
+    scale = js(show.ui, "return [...document.querySelectorAll('.mermaid-block > svg')].map(function (s) {"
+                        "var r = s.getBoundingClientRect(), b = s.viewBox.baseVal; return Math.min(r.width / b.width, r.height / b.height); })")
+    check(min(scale) > .7 and all(x[1] > 1.5 * x[2] and x[0] == 0 for x in size[4:]), "small: wide diagrams can be read: %s, %s" % (scale, size))
+    for name, there in (("PgDown", 2), ("PgUp", 0)):
+        for part, (_, whole, *_) in zip(walk(name, there), size[4:]):
+            part.sort()
+            gaps = [b[0] - a[1] for a, b in zip(part, part[1:])]
+            check(part and part[0][0] <= 2 and part[-1][1] >= whole - 2 and max(gaps, default=0) <= 0,
+                  "small: %s shows all of a wide diagram: %s of %s" % (name, part, whole))
+        if there == 2:
+            key(show, "PgUp")
+            until(lambda: at() == 1, 5)
+            drawn()
+            now = js(show.ui, SIDES)
+            check(now[1] >= now[2] - 2 and all(x[0] + x[2] >= x[1] - 2 for x in now[4:]), "small: back begins at the end of the diagrams: %s" % now)
+    w.end_slides()

@@ -43,7 +43,7 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   It starts at the place you are reading, and the preview is at the last slide shown when you close it.
   Go on with the arrow keys, `Space`, `Enter` or a click, back with `Backspace`, and close it with `Esc`.
   Text is as large as fits on the screen. A slide that is still too long scrolls before the next one comes, and so does a
-  very tall Mermaid diagram, so that its words can be read.
+  very tall Mermaid diagram, so that its words can be read. A very wide one scrolls to the right first, with the same keys.
   Footnotes are at the bottom of the slide that uses them. Links work, and a click on one doesn't turn the slide.
 - **Print…** and **Export PDF…** use the live desktop preview, including rendered math and Mermaid diagrams.
   Both use light colours on paper, even in dark mode.
