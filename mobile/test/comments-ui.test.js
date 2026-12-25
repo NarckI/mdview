@@ -252,6 +252,22 @@ ui("Save as: a new file's comments go with it, a copied file keeps its own, thro
   assert.deepEqual(r.end, ["mdview.commentDrafts:content://a/2.md", "mdview.comments:content://a/1.md", "mdview.comments:content://a/2.md"]);
 });
 
+ui("comments of restored text: a new file, and a file that can't be read any more after a crash", async () => {
+  T.showDoc({ uri: null, name: "untitled.md", text: "" }, { mode: "edit" });
+  T.type("My novel.\n"); T.setMode("view"); await T.wait(30); await C.add("n1", "novel");
+  T.$("#w-new").click(); await T.press("Cancel");
+  T.doc.open = false;   // the app was ended
+  T.$("#w-new").click(); await T.press("Restore"); T.setMode("view"); await T.wait(50);
+  const novel = [T.doc.newKey, C.marks()];
+  T.doc.open = false;
+  const uri = "content://a/lent.md";
+  await T.open(uri, "Borrowed text.\n"); await C.add("n2", "text");
+  T.setMode("edit"); T.type("Borrowed text.\n\nMore.\n"); await T.wait(900);
+  delete T.files[uri]; T.doc.open = false;
+  await T.simulateCrashRestart(); T.setMode("view"); await T.wait(50);
+  return [novel, T.doc.uri, C.marks(), C.stored(T.doc.newKey).length, C.stored(uri).length];
+}, (r) => assert.deepEqual(r, [["draft:new", ["novel"]], null, ["text"], 1, 1]));
+
 ui("GitHub files have comments, named with their repository; Share sends the prompt; Delete all asks", async () => {
   const uri = "https://github.com/o/r/tree/main/docs/a.md", folder = { tree: "https://github.com/o/r/tree/main", name: "o/r", github: true, path: ["docs", "a.md"] };
   const show = () => T.showDoc({ uri, name: "a.md", text: "Read me.\n", writable: false, folder });
