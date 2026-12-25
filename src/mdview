@@ -322,7 +322,13 @@ function mdTaskSeen(box, e) {
    take part in the pointer's search for a moment here. */
 function mdTaskCovered(box, x, y) {
   var changed = [], top;
-  Array.prototype.forEach.call(DOM.querySelectorAll(mdArticle(), '*'), function (el) {
+  /* Without style sheets only elements with one of these attributes, and those in them, can have it. Asking for the style of
+     every element of a large file takes a second. */
+  function some(what) { return DOM.querySelectorAll(mdArticle(), what).length; }
+  var from = some('style, link, set, animate') ? '*' : some('[style], [pointer-events]') ?
+             '[style], [style] *, [pointer-events], [pointer-events] *' : '';
+  if (!from) return false;
+  Array.prototype.forEach.call(DOM.querySelectorAll(mdArticle(), from), function (el) {
     if (getComputedStyle(el).pointerEvents !== 'none') return;
     var d = Object.getOwnPropertyDescriptor((el instanceof SVGElement ? SVGElement : HTMLElement).prototype, 'style'), css;
     try { css = d.get.call(el); } catch (e) { return; }   /* a formula in MathML */
@@ -396,9 +402,10 @@ document.addEventListener('click', function (e) {
 });
 /* Copy buttons: every <pre> gets a button in a wrapper (top-level blocks keep their count, so
    the scroll-sync block mapping below is unaffected). Re-run after each render / appended chunk. */
-function mdDecorate() {
+function mdDecorate(added) {   /* added: the new sections of a large file, else the whole page */
   mdMath(); mdMermaid();
-  var pres = mdAll('article pre');
+  var pres = added ? [] : mdAll('article pre');
+  if (added) added.forEach(function (s) { pres.push.apply(pres, DOM.querySelectorAll(s, 'pre')); });
   for (var i = 0; i < pres.length; i++) {
     var pre = pres[i], up = DOM.parentNode(pre), box = up;
     if (!mdHas(box, 'codehilite') && !mdHas(box, 'wrap-code')) {
@@ -636,26 +643,32 @@ function mdSplice(at, del, items, starts, total, msg) { mdSplices([[at, del, ite
 /* Several splices at once: ops = [[at, del, items]], positions before any of them, last first. */
 function mdSplices(ops, starts, total, msg) {
   var a = mdArticle(); if (!a) return;
-  var secs = a.children, k, focus = mdTaskFocus();
+  var secs = a.children, k, focus = mdTaskFocus(), added = [], moved = !MD.chunked || MD.total !== total;
   for (var o = 0; o < ops.length; o++) {
     var at = ops[o][0], del = ops[o][1], items = ops[o][2], ref = secs[at + del] || null;
     if (del === 1 && items.length === 1 && secs[at] && secs[at]._bare && mdTaskSame(secs[at], items[0][0])) {
-      mdSet(secs[at], items[0][0]); secs[at]._b = items[0][1]; secs[at]._l = items[0][2];
+      mdSet(secs[at], items[0][0]);
+      moved = moved || secs[at]._l !== items[0][2] || JSON.stringify(secs[at]._b) !== JSON.stringify(items[0][1]);
+      secs[at]._b = items[0][1]; secs[at]._l = items[0][2];
       continue;
     }
     for (k = 0; k < del && secs[at]; k++) a.removeChild(secs[at]);
     for (k = 0; k < items.length; k++) {
       var s = DOM.createElement(document, 'section');
       s.className = 'mdchunk'; mdSet(s, items[k][0]); s._b = items[k][1]; s._l = items[k][2];
-      a.insertBefore(s, ref);
+      a.insertBefore(s, ref); added.push(s);
     }
+    if (del || items.length) moved = true;
   }
-  if (starts) for (k = 0; k < starts.length && k < secs.length; k++) secs[k]._l = starts[k];
+  if (starts) for (k = 0; k < starts.length && k < secs.length; k++) if (secs[k]._l !== starts[k]) { secs[k]._l = starts[k]; moved = true; }
   mdTaskRefocus(focus);
-  MD.chunked = true; MD.tree = null; MD.total = total; MD.anchors = null; MD.pts = null;
-  mdDecorate();
+  if (moved) { MD.chunked = true; MD.tree = null; MD.total = total; MD.anchors = null; MD.pts = null; }   /* not after a tick */
+  if (added.length) mdDecorate(added);
   mdStatus(msg || '');
-  if (!msg) { mdMarkChanges(); mdMarkComments(); }   /* once a large file is complete, not for every piece */
+  if (!msg) {   /* once a large file is complete, not for every piece */
+    if (moved || MDC.r.length || MDC.groups.length) mdMarkChanges();
+    mdMarkComments();
+  }
   mdFindRefresh();
 }
 /* The anchors in line order. A quote or list starts on its first child's line: only the child is kept. */
@@ -2452,7 +2465,7 @@ def gfm_extension():
             text, out, stash = "\n".join(lines), [], self.md.htmlStash.rawHtmlBlocks
             for more in range(20, -1, -1):   # each one means reading the rest again
                 parser = HTMLExtractor(self.md)
-                parser.feed(text)
+                parser.rawdata = text   # not feed(): 3.7 loses its place there at a "<!--" that is never closed
                 parser.close()
                 out.extend(parser.cleandoc)
                 end = more and parser.inraw and parser.stack[0] not in ("pre", "script", "style", "textarea") and (
@@ -2609,7 +2622,10 @@ def gfm_extension():
 
 TASK_RE = re.compile("<li>(\n?<p>)?([\U00100000-\U0010fffd]?)\\[([ xX])\\][ \t]")
 TASK_MARK_RE = re.compile("[\U00100000-\U0010fffd]")   # private characters, which no font uses
-TASK_LINE_RE = re.compile(r"[ \t>]*(?:(?:[*+-]|\d{1,9}[.)])[ \t]+(?:>[ \t>]*)?)+(?=\[[ xX]\][ \t])")
+TASK_START = r"[ \t>]*(?:(?:[*+-]|\d{1,9}[.)])[ \t]+(?:>[ \t>]*)?)+"
+TASK_LINE_RE = re.compile(TASK_START + r"(?=\[[ xX]\][ \t])")
+TICKS_RE = re.compile(r"^(%s\[)([ xX])(?=\][ \t])" % TASK_START, re.M)
+TICK_LABEL_RE = re.compile(r"\[\s*x?\s*\]:", re.I)   # with a definition of "x", a ticked box can be a link
 TASK_NAME_RE = re.compile("(data)-(mdtask)", re.I)
 
 
@@ -2631,6 +2647,42 @@ def mark_tasks(text, count, front):
     return "\n".join(lines), marks
 
 
+def split_ticks(text):
+    """(text with all its tasks open, what was in their brackets): versions that differ only by ticks have the same first part."""
+    ticks = []
+
+    def clear(m):
+        ticks.append(m.group(2))
+        return m.group(1) + " "
+    return TICKS_RE.sub(clear, text), "".join(ticks)
+
+
+def changed_ticks(text, was, now):
+    """{line: ticked} of the tasks of this text that differ in two results of split_ticks."""
+    out, at, line = {}, 0, 0
+    for m, a, b in zip(TICKS_RE.finditer(text), was, now):
+        if a != b:
+            line += text.count("\n", at, m.start())
+            at = m.start()
+            out[line] = b != " "
+    return out
+
+
+def set_ticks(body, on):
+    """The page (see task_boxes) with these boxes {line: ticked}, or None if one of the lines isn't a box in it."""
+    found = []
+
+    def box(m):
+        line = int(m.group(2))
+        if line not in on:
+            return m.group()
+        found.append(line)
+        return m.group(1) + " checked" * on[line]
+    if on:
+        body = re.sub(r'( data-mdtask="(\d+)" disabled)(?: checked)?', box, body)
+    return body if len(found) == len(on) else None
+
+
 def drop_marks(text, marks):
     return TASK_MARK_RE.sub(lambda m: "" if m.group() in marks else m.group(), text) if marks else text
 
@@ -2638,7 +2690,9 @@ def drop_marks(text, marks):
 def task_boxes(body, marks=None):
     """GitHub task lists: "- [ ] x" / "- [x] x" items get a checkbox. It is disabled; with `marks` (see mark_tasks) it
     also says its line, and mdSet in the page lets the user tick it. Nothing else in the page may say so: the same
-    attribute in raw HTML gets an entity in its name, which reads the same as text but isn't one in a name."""
+    attribute in raw HTML gets an entity in its name, which reads the same as text but isn't one in a name.
+    A box whose text Markdown drew twice gets no line, so that set_ticks can rely on having changed all of it."""
+    once = {mark for mark, n in collections.Counter(TASK_MARK_RE.findall(body)).items() if n == 1} if marks else ()
     if marks is not None:
         body = TASK_NAME_RE.sub(r"\1&#45;\2", body)
 
@@ -2647,7 +2701,7 @@ def task_boxes(body, marks=None):
         if mark and mark not in (marks or ()):
             return m.group()
         return '<li class="task-item">%s<input type="checkbox" class="task"%s disabled%s> ' % (
-            m.group(1) or "", ' data-mdtask="%d"' % marks[mark] if mark else "", "" if m.group(3) == " " else " checked")
+            m.group(1) or "", ' data-mdtask="%d"' % marks[mark] if mark in once else "", "" if m.group(3) == " " else " checked")
     return drop_marks(TASK_RE.sub(box, body), marks)
 
 
@@ -4023,12 +4077,16 @@ def large_update_plan(old, old_refs, text, size=None):
         users.add(len(old) - 1)
     redo = []
     for k in range(len(old)):
-        if k < p or k >= p + dele:
-            j = k if k < p else k + shift
-            if k in users or before[k].dependencies != after[j].dependencies or (k == 0) != (j == 0):
-                redo.append(k)
+        edited = p <= k < p + dele
+        if edited and shift:
+            continue
+        j = k if k < p else k + shift
+        # The text of a footnote is drawn with the last chunk: after an edit in it, the chunk it is written in stays as it is.
+        if (k in users or before[k].dependencies != after[j].dependencies or (k == 0) != (j == 0)
+                or edited and before[k].source != after[j].source):
+            redo.append(k)
     ops = [(k, 1, [k if k < p else k + shift]) for k in redo]
-    if dele or mid:
+    if shift:
         ops.append((p, dele, list(range(p, p + len(mid)))))
     ops.sort(key=lambda o: o[0], reverse=True)
     return ops, final, starts, line, refs
@@ -4101,52 +4159,75 @@ def _prune_render_cache():
             pass
 
 
-def render_chunk(chunk, refs, line, show_front=True, notes=None):
-    """[html, block tree, first line] for one chunk of a large file (called in worker threads).
-    Results are cached in memory and on disk, so a large file opens quickly the second time."""
-    if notes:
-        refs_key = refs + "\0notes" + json.dumps(notes.dependencies)
-    else:
-        refs_key = refs
-    key = _render_key(chunk, refs_key + "\0tasks" + ("\0hidden" if not show_front else "") + ("\0front" if line == 0 else ""))
+def _stored_chunk(key):
+    """What _store_chunk kept, from memory or from disk, or None."""
     hit = _render_mem.get(key)
-    path = os.path.join(RENDER_CACHE_DIR, key)
     if hit is None:
+        path = os.path.join(RENDER_CACHE_DIR, key)
         try:
             with open(path, encoding="utf-8") as f:
                 hit = json.load(f)
             os.utime(path)
         except (OSError, ValueError):
-            hit = None
-    if hit is None:
-        try:
-            source = chunk
-            if notes and notes.tail:
-                source += "\n\n" + notes.tail
-            body = render_body(source + "\n\n" + refs if refs else source, line == 0, show_front, notes,
-                               chunk.count("\n") + 1)   # not the footnotes at the end: their lines are elsewhere
-        except Exception as e:   # keep going rather than leave the page half empty
-            log_error("Render chunk: " + type(e).__name__)
-            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0, show_front)[0], line]
-        hit = [body, scan_tree(chunk, line == 0, show_front)[0]]
-        try:
-            os.makedirs(RENDER_CACHE_DIR, exist_ok=True)
-            tmp = "%s.%d.tmp" % (path, threading.get_ident())
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(hit, f)
-            os.replace(tmp, path)
-            with _render_lock:
-                _render_writes[0] += 1
-                prune = _render_writes[0] % 50 == 1
-            if prune:
-                _prune_render_cache()
-        except OSError:
-            pass
+            return None
+    _remember_chunk(key, hit)
+    return hit
+
+
+def _remember_chunk(key, hit):
     with _render_lock:
         _render_mem.pop(key, None)
         _render_mem[key] = hit
         while len(_render_mem) > 64:
             del _render_mem[next(iter(_render_mem))]
+
+
+def _store_chunk(key, hit):
+    _remember_chunk(key, hit)
+    path = os.path.join(RENDER_CACHE_DIR, key)
+    try:
+        os.makedirs(RENDER_CACHE_DIR, exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(hit, f)
+        os.replace(tmp, path)
+        with _render_lock:
+            _render_writes[0] += 1
+            prune = _render_writes[0] % 50 == 1
+        if prune:
+            _prune_render_cache()
+    except OSError:
+        pass
+
+
+def render_chunk(chunk, refs, line, show_front=True, notes=None):
+    """[html, block tree, first line] for one chunk of a large file (called in worker threads).
+    Results are cached in memory and on disk, so a large file opens quickly the second time. They are kept by the text
+    without its ticks: after a tick only the box changes, because rendering takes a second. The boxes in the footnotes at the
+    end get the lines after those of the chunk (see note_line)."""
+    source, how = chunk, "ticks" + "\0hidden" * (not show_front) + "\0front" * (line == 0)
+    if notes:
+        how += "\0notes" + json.dumps([notes.dependencies[0], bool(notes.tail) and chunk.count("\n")])
+        if notes.tail:
+            source += "\n\n" + notes.tail
+    bare, ticks = (source, "") if TICK_LABEL_RE.search(source) or TICK_LABEL_RE.search(refs) else split_ticks(source)
+    key = _render_key(bare, refs + "\0" + how)
+    hit = _stored_chunk(key)
+    if hit and hit[2] != ticks:
+        body = set_ticks(hit[0], changed_ticks(source, hit[2], ticks))
+        if body is None:   # one of them isn't a box, so its text is on the page
+            key = _render_key(source, refs + "\0" + how + "\0exact")
+            hit = _stored_chunk(key)
+        else:
+            hit = [body, hit[1], ticks]
+    if hit is None:
+        try:
+            body = render_body(source + "\n\n" + refs if refs else source, line == 0, show_front, notes, source.count("\n") + 1)
+        except Exception as e:   # keep going rather than leave the page half empty
+            log_error("Render chunk: " + type(e).__name__)
+            return ["<pre>%s</pre>" % htmlmod.escape(str(e)), scan_tree(chunk, line == 0, show_front)[0], line]
+        hit = [body, scan_tree(chunk, line == 0, show_front)[0], ticks]
+        _store_chunk(key, hit)
     return [hit[0], hit[1], line]
 
 
@@ -4155,7 +4236,7 @@ NOTE_MARK = re.compile(r"\[\^([^\]\n]{1,999})\]")
 NOTE_CODE_RE = re.compile(r"(?<!\\)((?:\\\\)*)(`+)(?!`).+?(?<!`)\2(?!`)", re.S)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=256)   # more than a file has chunks, or each edit scans all of them again
 def scan_notes(chunk, first):
     """Chunks break outside fences and indented continuations. Keep source line offsets."""
     if "[^" not in chunk:
@@ -4255,6 +4336,19 @@ def note_plan(chunks):
         deps = [(label, numbers[label], n) for label, n in previous.items()]
         plan.append(ChunkNotes(source, labels, previous, tail, (deps, tail)))
     return plan
+
+
+def note_line(chunks, n):
+    """The line of the document that line n of the footnotes at the end (ChunkNotes.tail) comes from, or None."""
+    places, first = {}, 0
+    for k, chunk in enumerate(chunks):
+        places.update((label, (first + a, b - a)) for a, b, label, _ in note_spans(chunk, not k))
+        first += chunk.count("\n") + 1
+    for start, size in places.values():
+        if n < size:
+            return start + n if n >= 0 else None
+        n -= size + 1
+    return None
 
 
 def chunk_renderer(chunks, refs, show_front):
@@ -8452,7 +8546,7 @@ def heading_rows(body, tree, text=None, front=True):
     return rows
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=256)
 def note_spans(text, front=True):
     """[(first line, line after the last one, label, source)] for each footnote that is defined in a text."""
     source, defs, _ = scan_notes(text, front)
@@ -9193,10 +9287,10 @@ class ReadingDoc:
     def tick_body(self, was, line, on):
         """The page of the text after a tick without rendering it again, which takes a second for 200 KB."""
         (key, *how), body = self.body_memo
-        if key != text_key(was) or re.search(r"^ {0,3}\[x\]:", was, re.I | re.M):   # "[x]" can be a link there
+        if key != text_key(was) or TICK_LABEL_RE.search(was):
             return
-        body, n = re.subn(r'( data-mdtask="%d" disabled)(?: checked)?' % line, r"\1" + " checked" * on, body)
-        self.body_memo = ((text_key(self.tick_text), *how), body) if n == 1 else ((None,), "")
+        body = set_ticks(body, {line: on})
+        self.body_memo = ((None,), "") if body is None else ((text_key(self.tick_text), *how), body)
 
     def task_script(self, text):
         """Script that tells the page which text it shows now, and so which of its ticks are in it."""
@@ -9226,7 +9320,7 @@ class ReadingDoc:
         if text != self.tick_text:
             self.tick_text, self.tick_keys = text, {text_key(text): self.tick_last}
         self.tick_last = n
-        at = task_mark(text, line) if key in self.tick_keys else None
+        at = self.task_place(text, line) if key in self.tick_keys else None
         if at is None or (text[at] != " ") == on:
             self.js("mdTaskBack(%d)" % n)
             if self.reading_ready:
@@ -9240,6 +9334,14 @@ class ReadingDoc:
         self.tick_keys[text_key(self.tick_text)] = n
         self.tick_redo |= {was}
         self.tick_undo |= {(self.undo_depth(), text_key(self.tick_text))}
+
+    def task_place(self, text, line):
+        """task_mark for the line of a box in the page: in a large file, the footnotes at its end have the lines after the text."""
+        beyond = line - text.count("\n") - 2 if self.large else -1   # an empty line comes first
+        if beyond >= 0:
+            p, q, mid = chunk_diff(self.chunks, text) if self.chunks else (0, 0, [])
+            line = note_line(self.chunks[:p] + mid + self.chunks[len(self.chunks) - q:], beyond)
+        return None if line is None else task_mark(text, line)
 
     def step_ticks(self, undo):
         """Undo or redo from the preview. Without the editor only ticks: nobody would see what else changes."""
@@ -11588,7 +11690,8 @@ def run(argv, server=None):
                     if gen != self.render_gen:
                         return
                     item = render_item(i - 1, line)
-                    GLib.idle_add(self.on_chunk, gen, chunk, item, i, len(chunks), total)
+                    GLib.idle_add(self.on_chunk, gen, chunk, item, i, len(chunks), total,
+                                  priority=GLib.PRIORITY_DEFAULT)
                     line += chunk.count("\n") + 1
             threading.Thread(target=work, daemon=True).start()
 
@@ -11628,7 +11731,8 @@ def run(argv, server=None):
                             return
                         items.append(render_item(k, starts[k]))
                     done.append([at, dele, items])
-                GLib.idle_add(self.apply_large, gen, done, starts, total, final, refs)
+                GLib.idle_add(self.apply_large, gen, done, starts, total, final, refs,
+                              priority=GLib.PRIORITY_DEFAULT)
             threading.Thread(target=work, daemon=True).start()
             return False
 

@@ -1081,6 +1081,7 @@ def click_at(view, x, y):
 
 def checkbox_test(w):
     from checkbox_checks import checkbox_checks
+    from large_tick_checks import large_tick_checks
     from leftovers_checks import covered_box_checks
     names = {"Tab": "Tab", " ": "space"}
 
@@ -1097,6 +1098,8 @@ def checkbox_test(w):
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
                     lambda d: d.step_history(True))
     covered_box_checks(w, M, D, check, until, js, click)
+    large_tick_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+                      lambda d: d.step_history(True))
 
 
 def search_keys_test(w):
