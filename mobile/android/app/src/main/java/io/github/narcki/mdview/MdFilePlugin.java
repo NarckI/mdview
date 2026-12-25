@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @CapacitorPlugin(name = "MdFile")
 public class MdFilePlugin extends Plugin {
-    private static final String CONSUMED = "io.github.narcki.mdview.CONSUMED";
+    static final String CONSUMED = "io.github.narcki.mdview.CONSUMED";
     private static final String[] MIME_TYPES = {
         "text/markdown", "text/x-markdown", "text/plain", "text/*", "application/octet-stream"
     };
@@ -76,6 +76,7 @@ public class MdFilePlugin extends Plugin {
         String action = intent.getAction();
         if (!opensFile(action) && !Intent.ACTION_SEND.equals(action)) return;
         seen = intent;
+        getActivity().setIntent(intent);   // if the activity is recreated before the page has the file, the new one gets it
         io.execute(() -> {
             JSObject file = fileFromIntent(intent);
             if (file == null) return;
@@ -154,6 +155,7 @@ public class MdFilePlugin extends Plugin {
         SharedPreferences prefs = getContext().getSharedPreferences(MainActivity.RECOVERY, Context.MODE_PRIVATE);
         JSObject result = new JSObject();
         result.put("crashed", prefs.getBoolean("didCrash", false));
+        result.put("recreated", ((MainActivity) getActivity()).recreated);
         prefs.edit().remove("didCrash").apply();
         call.resolve(result);
     }

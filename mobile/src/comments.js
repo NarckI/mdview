@@ -8,6 +8,7 @@
 // To find it again: source (its Markdown), more (lines after the ones in source), now (its Markdown today, if it was
 // edited since), before and after (the lines around it, nearest first), copy and copies (which of how many equal
 // passages). stale: it isn't in the text any more, line and end are its last place.
+import { boxIn } from "./ticks.js";
 
 export const MAX_COMMENTS = 200;   // per file; a new one is refused, never an old one dropped
 export const NOTE_CHARS = 10000;
@@ -31,9 +32,14 @@ export const cleanText = (s) => s.replace(/\r\n|[\r\x0b\x0c\x85\u2028\u2029]/g, 
   .replace(/[\0-\x08\x0e-\x1f\x7f-\x9f]/g, "").replace(LONE, "\ufffd");
 const trimEnd = (s) => s.replace(/[^\S\ufeff]+$/, "");   // like Python's rstrip()
 
+// Ticked or not, it is the same task, also behind the "> " of a quote or the label of a footnote, which stay in a line.
+function unticked(line) {
+  const at = /\[[xX]\]/.test(line) ? boxIn(line) : -1;
+  return at < 0 ? line : line.slice(0, at) + " " + line.slice(at + 1);
+}
 // A line without what reformatting changes: indentation, list marker, check box, number, padding of table cells.
 function plainLine(line) {
-  line = line.slice(0, LINE_CHARS).trim();
+  line = unticked(line.slice(0, LINE_CHARS).trim());
   const first = line[0];
   if (first === "|") return /^[|:\- \t]+$/.test(line) ? "|---|" : line.replace(/^\|+|\|+$/g, "").split("|").map((x) => x.trim()).join(" | ");
   if (first === "#") return line.replace(/^(#{1,6}[ \t]+)\d{1,9}[.)][ \t]+(?=\S)/, "$1");
@@ -248,7 +254,7 @@ export function makeComment({ line, end, quote, nth = 0, of = 1, note = "" }, te
 export function validComment(raw, draft = false) {
   if (!raw || typeof raw !== "object" || !count(raw.line) || !count(raw.end) || raw.end <= raw.line) return null;
   if (!(count(raw.id) && (raw.id || draft)) || !str(raw.note).trim()) return null;
-  const keys = (v) => Array.isArray(v) ? v.filter((k) => typeof k === "string").slice(0, AROUND_COPY) : [];
+  const keys = (v) => Array.isArray(v) ? v.filter((k) => typeof k === "string").slice(0, AROUND_COPY).map(unticked) : [];   // up to 1.39 they were kept with their tick
   const copies = Math.max(count(raw.copies) ? raw.copies : 1, 1), of = count(raw.of) ? raw.of : 1;
   return { id: raw.id, line: raw.line, end: raw.end, quote: str(raw.quote), note: raw.note, nth: count(raw.nth) ? raw.nth : 0, of,
     source: str(raw.source), more: count(raw.more) ? raw.more : 0, now: str(raw.now), before: keys(raw.before), after: keys(raw.after),

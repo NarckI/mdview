@@ -106,8 +106,9 @@ function applySettings() {
 // version the text started from. warned: fingerprint of a newer version the user was already told about.
 // newKey: where a file without a uri keeps its draft. unanswered: an older draft was offered and is still kept.
 // discarded: the text the user chose to throw away, once another document takes its place.
+// place: the reading place in a document without a uri, kept with the session (those of files are in mdview.positions).
 // newline, encoding: how the file is written, so saving keeps them (the editor itself only has "\n").
-const doc = { newline: "\n", encoding: "", newKey: "", unanswered: false, discarded: null, id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
+const doc = { newline: "\n", encoding: "", newKey: "", place: null, unanswered: false, discarded: null, id: 0, folder: null, open: false, uri: null, name: "untitled.md", saved: "", base: "", warned: "", writable: false, mode: "view" };
 let renderTimer = 0, draftTimer = 0, renderedText = null;
 
 function text() { return el.editor.value; }
@@ -117,9 +118,9 @@ const SESSION = "mdview.session";
 let sessionDirty = false;
 function rememberSession(dirty = isDirty()) {
   sessionDirty = dirty;
-  const { uri, name, folder, mode, newKey } = doc;
+  const { uri, name, folder, mode, newKey, place } = doc;
   try {
-    if (doc.open) put(SESSION, JSON.stringify({ uri, name, folder, mode, dirty, newKey }));
+    if (doc.open) put(SESSION, JSON.stringify({ uri, name, folder, mode, dirty, newKey, place }));
     else localStorage.removeItem(SESSION);
   } catch { /* storage full */ }
 }
@@ -142,6 +143,7 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   doc.open = true;
   doc.uri = file.uri || null;
   doc.newKey = doc.uri ? "" : file.newKey || freeKey();
+  doc.place = file.place || null;
   doc.unanswered = false;
   doc.name = file.name || "untitled.md";
   doc.id++;
@@ -826,9 +828,11 @@ function positions() {
   return [];
 }
 
+const placeOf = (uri) => positions().find(p => p.uri === uri);
+
 function rememberPlace() {
   clearTimeout(positionTimer);
-  if (!doc.uri || restoring) return;
+  if (!doc.open || restoring) return;
   let line = 0, offset = 0;
   if (document.body.dataset.mode === "edit") {
     line = Math.floor(el.editor.scrollTop / Math.max(1, el.editor.scrollHeight) * text().split("\n").length);
@@ -839,6 +843,10 @@ function rememberPlace() {
       const box = block.getBoundingClientRect();
       offset = (el.preview.getBoundingClientRect().top - box.top) / Math.max(1, box.height);
     }
+  }
+  if (!doc.uri) {
+    doc.place = { line, offset };
+    return rememberSession();
   }
   const list = recentPositions(positions(), { uri: doc.uri, line, offset });
   try { put("mdview.positions", JSON.stringify(list)); } catch {}
@@ -858,7 +866,7 @@ async function waitForLayout(cancelled, redraw = false) {
 }
 
 async function restorePlace() {
-  const place = doc.uri && positions().find(p => p.uri === doc.uri);
+  const place = doc.uri ? placeOf(doc.uri) : doc.place;
   if (!place) return;
   restoring = place;
   await waitForLayout(() => restoring !== place || document.body.dataset.mode === "edit");
@@ -1944,36 +1952,45 @@ function openIncoming(f) {
   }
 }
 
+// Opens what was open before the page or the whole screen was made anew. False: it can't be, and the user was told.
 async function restoreSession() {
   const session = readDraft(SESSION);
-  if (!session) return;
-  const { uri, name, folder, mode, dirty, newKey = "draft:new" } = session;
-  if (folder?.github) return; // Reconnect only on explicit user action.
+  if (!session) return true;
+  const { uri, name, folder, mode, dirty, newKey = "draft:new", place } = session;
+  if (folder?.github) return true; // Reconnect only on explicit user action.
   const draft = dirty && readDraft(uri ? "draft:" + uri : newKey);
-  let file = { name, text: "", newKey: uri ? "" : newKey };
+  const { id } = doc, mine = ++opening;
+  let file = { name, text: "", newKey: uri ? "" : newKey, place: uri ? placeOf(uri) : place };
   if (uri) {
+    let failed = false;
     try {
       file = await MdFile.read({ uri });
       file.folder = folder;
       file.persisted = recentList().some(item => item.uri === uri);
-    } catch (e) {
-      if (!draft) throw e;
-      // A temporary URI grant may have expired. Keep the draft available as a new file.
+    } catch { failed = true; }   // a temporary URI grant may have expired: a draft then opens as a new file
+    if (id !== doc.id || mine !== opening) return true;   // something else was opened while it was read
+    if (failed && !draft) {
+      localStorage.removeItem(SESSION);
+      toast(`Can't open ${name} again: it was moved or deleted, or access to it has ended.`);
+      return false;
     }
   }
   showDoc(file, { mode, draft });
   if (!file.uri && draft) writeDraft();
   if (uri && !file.uri) comments.moved(uri);
+  return true;
 }
 
 const updated = !__PLAY__ && localStorage.getItem(INSTALLING);   // read before "resume" can remove it
 if (!__PLAY__ && updated) localStorage.removeItem(INSTALLING);
-async function launch(crashed, incoming) {
-  if (incoming?.error) return openIncoming(incoming);
+// recreated: Android made the screen anew (another font size, or it was closed in the background to free memory).
+async function launch({ crashed, recreated }, incoming) {
+  let told = false;
   if (typeof incoming?.text === "string") openIncoming(incoming);
-  else if (crashed || updated) await restoreSession();
+  else if (crashed || recreated || updated) told = !await restoreSession();
   else localStorage.removeItem(SESSION);
-  if (crashed) toast("The page stopped unexpectedly and was reloaded.");
+  if (incoming?.error) openIncoming(incoming);
+  else if (crashed && !told) toast("The page stopped unexpectedly and was reloaded.");
 }
 
 async function start() {
@@ -1997,15 +2014,15 @@ async function start() {
   updateTitle();
   $("#about-ver").textContent = VERSION;
   try {
-    const { crashed } = await MdFile.takeCrashNotice();
-    await launch(crashed, await MdFile.launchFile());
+    const notice = await MdFile.takeCrashNotice();
+    await launch(notice, await MdFile.launchFile());
   } catch (e) { toast("Could not open the file: " + msg(e)); }
 }
 
 // Test hooks (used by test/ui.html in a desktop browser).
 window.mdviewTest = {
   shareDoc, snapshotHtml,
-  simulateCrashRestart: incoming => launch(true, incoming),
+  simulateCrashRestart: incoming => launch({ crashed: true }, incoming),
   MdFile, confirmLeave, checkDisk, onBack,
   ...(__PLAY__ ? {} : { MdUpdate, checkUpdates, maybeCheck }),
   showDoc, setMode, doc, render, nextChange, openFind, runFind, goFind, findState, save, settings: () => settings,
