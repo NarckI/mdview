@@ -11,6 +11,8 @@ import { noteLink, noteAt, findNote, findRepoNote } from "./notes.js";
 import { newlineOf, withNewline, editorText, textId, draftBase, changedOnDisk, returnAction, saveQuestion, SAVE_CHOICES } from "./diskcheck.js";
 import { MdFile, isNative } from "./files.js";
 import { commentsUi } from "./comments-ui.js";
+import { ReadingChanges, readSeen, addSeen, unpackKeys } from "./changes.js";
+import { markChanges, unmarkChanges, replaceMarked } from "./changemarks.js";
 
 const VERSION = __VERSION__;
 const REPO = "https://github.com/NarckI/mdview";
@@ -38,7 +40,7 @@ DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
 });
 
 // ---------- settings ----------
-const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, showFront: true, openInEdit: false, checkUpdates: true };
+const DEFAULTS = { theme: "auto", textSize: 100, editorSize: 15, wrap: true, showFront: true, markChanges: true, openInEdit: false, checkUpdates: true };
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem("mdview.settings") || "{}") || {}; } catch { s = {}; }
@@ -46,13 +48,23 @@ function loadSettings() {
   if (["auto", "light", "dark"].includes(s.theme)) out.theme = s.theme;
   if (Number.isFinite(s.textSize)) out.textSize = Math.min(200, Math.max(60, s.textSize));
   if (Number.isFinite(s.editorSize)) out.editorSize = Math.min(28, Math.max(10, s.editorSize));
-  for (const k of ["wrap", "showFront", "openInEdit", "checkUpdates"]) if (typeof s[k] === "boolean") out[k] = s[k];
+  for (const k of ["wrap", "showFront", "markChanges", "openInEdit", "checkUpdates"]) if (typeof s[k] === "boolean") out[k] = s[k];
   return out;
 }
 let settings = loadSettings();
 // Full storage must not stop what the user asked for: the change then lasts until the app closes.
 function store(key, value) {
-  try { localStorage.setItem(key, value); } catch { /* storage full */ }
+  try { put(key, value); } catch { /* storage full */ }
+}
+// Every write but that of the hashes for change marks: those make room for anything else.
+const SEEN_KEY = "mdview.seen";
+function put(key, value) {
+  try { localStorage.setItem(key, value); }
+  catch (e) {
+    if (localStorage.getItem(SEEN_KEY) === null) throw e;
+    localStorage.removeItem(SEEN_KEY);
+    localStorage.setItem(key, value);
+  }
 }
 function setSetting(k, v) {
   settings[k] = v;
@@ -90,7 +102,7 @@ function rememberSession(dirty = isDirty()) {
   sessionDirty = dirty;
   const { uri, name, folder, mode, newKey } = doc;
   try {
-    if (doc.open) localStorage.setItem(SESSION, JSON.stringify({ uri, name, folder, mode, dirty, newKey }));
+    if (doc.open) put(SESSION, JSON.stringify({ uri, name, folder, mode, dirty, newKey }));
     else localStorage.removeItem(SESSION);
   } catch { /* storage full */ }
 }
@@ -122,6 +134,8 @@ function showDoc(file, { mode, navigating = false, draft } = {}) {
   doc.warned = "";
   doc.writable = !!file.writable;
   el.editor.value = draft?.text ?? doc.saved;
+  changes.open(doc.folder?.github ? null : doc.uri, doc.saved);
+  changeAt = -1;
   renderedText = null;
   closeFind();
   setMode(mode || (settings.openInEdit || !file.uri ? "edit" : "view"), { keepPlace: false });
@@ -148,6 +162,7 @@ function closeDoc() {
   doc.id++;
   doc.open = false; doc.uri = null; doc.saved = ""; el.editor.value = "";
   el.article.innerHTML = ""; renderedText = null;
+  changes.close(); showChanges();
   closeFind();
   setMode("view", { keepPlace: false });
   updateTitle(); renderRecent();
@@ -209,7 +224,7 @@ async function githubDialog() {
     const target = githubTarget(input);
     if (value) {
       if (!/^[a-zA-Z0-9_-]+$/.test(value)) return toast("Invalid GitHub token format.");
-      localStorage.setItem(tokenKey, value);
+      put(tokenKey, value);
       client = null;
     }
     const previous = doc.uri;
@@ -269,6 +284,7 @@ async function forget({ tree, name }) {
     await MdFile.release({ uri: tree });
     saveRecent(recentList().filter(it => !it.uri.startsWith(tree + "/")).map(it =>
       it.folder?.tree === tree ? { ...it, folder: null } : it));
+    forgetSeen(tree);
     if (doc.folder?.tree === tree) {
       doc.folder = null;
       rememberSession();
@@ -435,7 +451,7 @@ function loadImages(root) {
   // A picker file can acquire a tree after its first render. Restore only its images,
   // preserving headings, search marks and any in-progress layout or print work.
   for (const button of root.querySelectorAll(".image-placeholder")) {
-    if (button.mdImage) button.replaceWith(button.mdImage);
+    if (button.mdImage) replaceMarked(changed, button, button.mdImage);
   }
   for (const img of root.querySelectorAll("img[data-rel-src]")) {
     const src = img.dataset.relSrc;
@@ -448,7 +464,7 @@ function loadImages(root) {
         "🖼 " + (img.alt || src.split("/").pop()) + " — tap to open its folder";
       if (folder?.github) b.disabled = true;
       else b.onclick = e => { e.preventDefault(); e.stopPropagation(); openFolder(true); };
-      img.replaceWith(b);
+      replaceMarked(changed, img, b);
     };
     const target = folder && resolveRel(folder.path.slice(0, -1), src);
     if (!target || !isImageName(target.path[target.path.length - 1])) { placeholder(); continue; }
@@ -508,9 +524,74 @@ function render(force) {
     b.type = "button"; b.className = "btn-copy"; b.setAttribute("aria-label", "Copy code");
     box.appendChild(b);
   }
+  showChanges();
   // In the editor a search selects its match, and the next key typed would replace it.
   if (findState.open && findState.q && doc.mode === "view") runFind(true);
 }
+
+// ---------- what changed since the file was last read ----------
+// changes.js decides what is news, changemarks.js marks it. changed: the elements of each change, in page order.
+const changes = new ReadingChanges({
+  on: () => settings.markChanges,
+  get: (uri) => { const s = readSeen(localStorage.getItem(SEEN_KEY)).find((x) => x.u === uri); return s ? unpackKeys(s.k) : null; },
+  put: (uri, keys) => writeSeen((list) => addSeen(list, uri, keys)),
+});
+const changeBar = $("#changes");
+let changed = [], changeAt = -1;
+function writeSeen(edit) {
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(edit(readSeen(localStorage.getItem(SEEN_KEY))))); }
+  catch { localStorage.removeItem(SEEN_KEY); }   // full: what was read is the first thing to go
+}
+function forgetSeen(tree) {
+  if (doc.uri?.startsWith(tree + "/")) changes.reset(null);   // the marks on screen go with the next render
+  writeSeen((list) => list.filter((s) => !s.u.startsWith(tree + "/")));
+}
+function showChanges() {
+  unmarkChanges(changed);
+  changed = doc.open && renderedText !== null ? markChanges(el.article, changes.show(renderedText), renderedText) : [];
+  if (changeAt >= changed.length) changeAt = -1;
+  changeBar.hidden = !changed.length;
+  $("#main").classList.toggle("has-changes", changed.length > 0);
+  countChanges();
+}
+function countChanges() {
+  const n = changed.length, word = n === 1 ? "change" : "changes", at = changeAt < 0 ? "" : `${changeAt + 1} of `;
+  $("#c-count").textContent = at ? at + n : `${n} ${word}`;
+  $("#c-next").setAttribute("aria-label", `${at}${n} ${word}, go to the next one`);
+}
+// To the next change: from the current one while it is in view, else from the view. After the last comes the first.
+function nextChange() {
+  const n = changed.length, view = el.preview.getBoundingClientRect();
+  if (!n) return;
+  restoring = null;
+  // Of something in a closed <details>: the place of that. Hidden HTML has none.
+  const box = (i) => {
+    let e = changed[i][0];
+    while (e !== el.article && !e.getClientRects().length) e = e.parentElement;
+    return e.getBoundingClientRect();
+  };
+  let i = changeAt + 1;
+  if (changeAt < 0 || box(changeAt).bottom <= view.top || box(changeAt).top >= view.bottom) {
+    for (i = 0; i < n && box(i).bottom <= view.top; i++);
+  }
+  let target;
+  for (let tries = 0; tries < n && !target?.getClientRects().length; tries++, i++) {
+    changeAt = i % n;
+    target = changed[changeAt][0];
+    for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+  }
+  if (!target.getClientRects().length) return;
+  const r = target.getBoundingClientRect();
+  el.preview.scrollTop += r.top - view.top - (r.height > view.height * 0.7 ? 8 : (view.height - r.height) / 2);
+  countChanges();
+}
+$("#c-next").onclick = nextChange;
+$("#c-clear").onclick = () => { changes.clear(); showChanges(); };
+// In the background the app can be ended at any time.
+const countAsRead = () => { if (doc.open) changes.read(); };
+document.addEventListener("visibilitychange", () => { if (document.hidden) countAsRead(); });
+window.addEventListener("pagehide", countAsRead);
+
 // Math: render.js leaves the TeX in .math-inline / .math-display / .math-block elements (after DOMPurify);
 // KaTeX draws them here. Its stylesheet and fonts (www/katex, copied by build.mjs) load with the first formula.
 function renderMath(root) {
@@ -634,7 +715,7 @@ function rememberPlace() {
     }
   }
   const list = recentPositions(positions(), { uri: doc.uri, line, offset });
-  try { localStorage.setItem("mdview.positions", JSON.stringify(list)); } catch {}
+  try { put("mdview.positions", JSON.stringify(list)); } catch {}
 }
 
 async function waitForLayout(cancelled, redraw = false) {
@@ -663,7 +744,11 @@ async function restorePlace() {
 
 function snapshotHtml() {
   render();
+  unmarkChanges(changed);
+  comments.unmark();
   const copy = el.article.cloneNode(true);
+  showChanges();
+  comments.paint();
   const originals = el.article.querySelectorAll(".image-placeholder");
   copy.querySelectorAll(".image-placeholder").forEach((button, i) => {
     const img = originals[i].mdImage;
@@ -766,7 +851,7 @@ function renderBookmarks() {
   saved[uri] = entries.filter(m => Number.isSafeInteger(m?.line) && m.line >= 0 && typeof m.label === "string").slice(-100);
   function save(line, mark) {
     try {
-      localStorage.setItem(key, JSON.stringify(updateBookmarks(saved, uri, line, mark)));
+      put(key, JSON.stringify(updateBookmarks(saved, uri, line, mark)));
       renderBookmarks();
     } catch (e) { toast(msg(e)); }
   }
@@ -942,7 +1027,7 @@ function writeDraft() {
   if (doc.unanswered) return;
   const key = draftKey();
   try {
-    if (isDirty()) localStorage.setItem(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
+    if (isDirty()) put(key, JSON.stringify({ name: doc.name, text: text(), base: doc.base, t: Date.now() }));
     else localStorage.removeItem(key);
   } catch { /* storage full: drafts are best effort */ }
 }
@@ -1060,8 +1145,9 @@ async function saveDoc() {
     const t = text();
     try {
       await MdFile.write({ uri, text: withNewline(t, doc.newline), encoding: doc.encoding });
-      if (id !== doc.id) return true;   // t is saved; the document open now has its own state
+      if (id !== doc.id) { changes.wrote(uri, t); return true; }   // t is saved; the document open now has its own state
       doc.saved = t; doc.base = textId(t); doc.writable = true;
+      changes.saved(uri, t);
       writeDraft();   // removes the draft, or keeps what was typed while saving
       comments.follow();
       updateTitle(); toast("Saved");
@@ -1086,6 +1172,7 @@ async function saveAs() {
     doc.encoding = "";   // copies are UTF-8
     doc.id++; doc.base = textId(t);
     doc.uri = f.uri; doc.name = f.name || doc.name; doc.saved = t; doc.writable = f.writable !== false;
+    changes.saved(doc.uri, t);
     if (doc.folder?.github) historyStack.length = 0;
     doc.folder = null;
     rememberSession();
@@ -1127,6 +1214,8 @@ async function reloadDoc(disk) {
   doc.saved = editorText(disk);
   doc.base = textId(disk);
   const same = text() === doc.saved;
+  if (same) changes.saved(doc.uri, doc.saved);   // the user typed the same: no news
+  else changes.reload(doc.saved);
   if (same) writeDraft();   // nothing unsaved any more; a draft not yet restored stays
   else e.value = doc.saved;
   updateTitle();
@@ -1415,6 +1504,7 @@ function syncSettingsUi() {
   $("#s-size").textContent = settings.textSize + "%";
   $("#s-esize").textContent = settings.editorSize + "px";
   $("#s-front").checked = settings.showFront;
+  $("#s-changes").checked = settings.markChanges;
   $("#s-wrap").checked = settings.wrap;
   $("#s-openedit").checked = settings.openInEdit;
   if (!__PLAY__) $("#s-updates").checked = settings.checkUpdates;
@@ -1464,7 +1554,7 @@ function about() {
 
 // ---------- comments on passages ----------
 const comments = commentsUi({
-  doc, text, isDirty, ask, toast, msg, closeDrawer, rendered: () => renderedText, share: (o) => MdFile.share(o),
+  doc, text, isDirty, put, ask, toast, msg, closeDrawer, rendered: () => renderedText, share: (o) => MdFile.share(o),
   goTo(line) {
     restoring = null;
     if (doc.mode === "edit") scrollEditorToLine(line, true);
@@ -1543,6 +1633,13 @@ function wire() {
     setSetting("showFront", e.target.checked);
     renderedText = null;
     renderOutline();
+  };
+  $("#s-changes").onchange = (e) => {
+    setSetting("markChanges", e.target.checked);
+    if (!settings.markChanges) localStorage.removeItem(SEEN_KEY);   // forget what was read, too
+    changes.reset(doc.folder?.github ? null : doc.uri);
+    if (doc.open && !isDirty()) changes.saved(changes.uri, doc.saved);   // with edits: from the next save or reload on
+    showChanges();
   };
   $("#s-wrap").onchange = (e) => setSetting("wrap", e.target.checked);
   $("#s-openedit").onchange = (e) => setSetting("openInEdit", e.target.checked);
@@ -1692,6 +1789,6 @@ window.mdviewTest = {
   shareDoc, snapshotHtml,
   simulateCrashRestart: incoming => launch(true, incoming),
   MdFile, confirmLeave, checkDisk, onBack,
-  showDoc, setMode, doc, render, openFind, runFind, goFind, findState, save, settings: () => settings,
+  showDoc, setMode, doc, render, nextChange, openFind, runFind, goFind, findState, save, settings: () => settings,
 };
 start();

@@ -52,8 +52,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   marks the new text in green and places where text was removed in red. Changes made while the file was closed are
   marked when you open it again. `F8` / `Shift+F8` or the arrows in the corner go from change to change, `Ctrl+F8` or ✕
   hides the marks. Your own edits aren't marked, and prints and exports leave the marks out. For this mdview keeps a
-  short code (a hash) per line of the last 500 files, never their text. Turn it off in Preferences.
-- **Comment on passages** (desktop) and hand them to the AI agent that wrote the file. Select text in the preview, click
+  short code (a hash) per line of the last 500 files, never their text. Turn it off in Preferences. The Android app has
+  this too, with a button for the next change (see [Android](#android)).
+- **Comment on passages** (desktop and Android) and hand them to the AI agent that wrote the file. Select text in the preview, click
   **Comment** (`Ctrl+Shift+M`) and write; `Ctrl+Enter` saves. **Copy as prompt** (`Ctrl+Shift+C`) puts all comments of the
   file on the clipboard, with line numbers and quotes. See [Comments](#comments)
 - A file with unsaved edits is never replaced silently: if another program changed it meanwhile, mdview asks before
@@ -284,6 +285,11 @@ plus a small native plugin for files. It is one document at a time rather than t
 - Editor with a formatting bar above the keyboard (undo/redo, heading, bold, italic, code, link, lists, task,
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
 - Tap a heading in **☰ → Outline** to jump there. The app remembers your place when you reopen the same file URI.
+- **See what changed:** when another app changed the file, new text gets a green bar and a red line shows where text was
+  removed, also for changes made while the file was closed. The button at the bottom left goes from change to change, and
+  ✕ clears the marks. Your own edits aren't marked, and prints and shared files leave the marks out. For this the app keeps
+  a short code (a hash) per line of the last 200 files (fewer if they are long), never their text. Files from GitHub aren't
+  marked. Turn it off with **Mark what changed** in ☰.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
@@ -297,6 +303,17 @@ plus a small native plugin for files. It is one document at a time rather than t
   or image placeholder to grant access. Some file providers require reopening the file through **Folders**.
 - `[[Note]]` links work there too: mdview looks next to the file first, then for a note with that name anywhere in the
   open folder or GitHub repository. In a very large folder it stops after 2,000 subfolders or 20,000 entries.
+- **Comments:** select text in the preview, tap **Comment** at the bottom right and write your note. Commented passages are
+  coloured: tap one to change or delete its comment. **☰ → Comments** lists all comments of the file, with **Copy as
+  prompt**, **Share…** and **Delete all**. The prompt is the same as on the desktop (see [Comments](#comments)).
+  - Comments follow their passage when the file changes. The phone is stricter than the desktop: if it isn't sure where a
+    passage went, the comment says "passage changed".
+  - Back keeps a note you haven't saved: it is in ☰ → Comments as "unfinished". **Cancel** throws it away.
+  - Comments are stored on the phone as plain text, together with their passage and a few lines around it. This includes
+    comments on GitHub files. They stay when you forget a folder or remove the file from Recent. **Delete all** removes
+    those of the open file; clearing mdview's storage in Android's settings removes everything.
+  - Comments on a new file go with it when you save it, and are gone if you discard it. **Save a copy** takes them along.
+  - They are never in the file, in prints or in what you send with ☰ → Share. A file can have up to 200.
 - Large-file mode and editor colouring are still unavailable.
 
 Build it (needs Node 22, JDK 21 and the Android SDK):

@@ -57,6 +57,10 @@
   <textarea id="editor" spellcheck="false" autocapitalize="sentences" aria-label="Markdown source"></textarea>
   <div id="preview"><article class="markdown"></article></div>
   <button id="b-comment" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11h-9l-5 4v-4H4z"/></svg>Comment</button>
+  <div id="changes" role="group" aria-label="Changes since you last read this file" hidden>
+    <button id="c-next"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg><span id="c-count"></span></button>
+    <button id="c-clear" aria-label="Clear the change marks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
 </main>
 
 <div id="fmt" hidden>
@@ -101,6 +105,7 @@
   <div class="srow"><span>Text size</span><span class="step"><button id="s-size-dn">−</button><span id="s-size"></span><button id="s-size-up">+</button></span></div>
   <div class="srow"><span>Editor font</span><span class="step"><button id="s-esize-dn">−</button><span id="s-esize"></span><button id="s-esize-up">+</button></span></div>
   <label class="srow"><span>Show front matter</span><input type="checkbox" id="s-front"></label>
+  <label class="srow"><span>Mark what changed</span><input type="checkbox" id="s-changes"></label>
   <label class="srow"><span>Wrap long lines</span><input type="checkbox" id="s-wrap"></label>
   <label class="srow"><span>Open files in the editor</span><input type="checkbox" id="s-openedit"></label>
   <label class="srow"><span>Check for updates</span><input type="checkbox" id="s-updates"></label>

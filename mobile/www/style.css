@@ -147,9 +147,10 @@ body:not(.has-doc) .doc-only { display: none; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* ---------- comments on passages (see comments-ui.js) ---------- */
-#b-comment { position: absolute; right: calc(var(--sr) + 16px); bottom: calc(var(--sb) + 16px); z-index: 5; height: 48px; padding: 0 18px 0 14px;
+#b-comment { position: absolute; right: calc(var(--sr) + 12px); bottom: calc(var(--sb) + 12px); z-index: 5; height: 48px; padding: 0 18px 0 14px;
              display: flex; align-items: center; gap: 8px; border-radius: 24px; font-size: 16px; font-weight: 600; color: var(--bg);
              background: var(--note); box-shadow: 0 2px 10px rgba(0,0,0,.35); user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+@media (max-width: 379px) { .has-changes #b-comment { font-size: 0; gap: 0; width: 48px; padding: 0; justify-content: center; } }   /* room for #changes */
 #notes { position: fixed; left: 0; right: 0; top: 0; height: var(--vvh, 100%); z-index: 15; background: var(--scrim);
          display: flex; align-items: flex-end; justify-content: center; padding-top: calc(var(--st) + 24px); }
 .nbox { background: var(--bg); width: min(640px, 100%); max-height: 100%; overflow-y: auto; border-radius: 16px 16px 0 0; outline: none;
@@ -214,6 +215,40 @@ article blockquote.markdown-alert { color:var(--fg); border-left-color:var(--ale
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
 mark.mdfind { background: #ffe14d !important; color: #000 !important; border-radius: 2px; box-shadow: 0 0 0 1px #c9a400; }
 mark.mdfind.cur { background: #ff7a00 !important; color: #fff !important; box-shadow: 0 0 0 2px #c24e00; }
+
+/* ---------- what changed since the file was last read (src/changemarks.js) ---------- */
+/* Shadows, so the layout doesn't move. For the screen only: prints and shared HTML have no marks. */
+@media screen {
+  body { --new:#1f883d; --new-bg:rgba(31,136,61,.10); --cut:#cf222e; }
+  :root[data-theme="dark"] body { --new:#3fb950; --new-bg:rgba(63,185,80,.13); --cut:#f85149; }
+  .mdnew { background: var(--new-bg); box-shadow: -5px 0 0 var(--bg), -8px 0 0 var(--new); }
+  .mdcut { box-shadow: 0 -3px 0 var(--cut); }
+  .mdcut-end { box-shadow: 0 3px 0 var(--cut); }
+  .mdnew.mdcut { box-shadow: 0 -3px 0 var(--cut), -5px 0 0 var(--bg), -8px 0 0 var(--new); }
+  .mdnew.mdcut-end { box-shadow: 0 3px 0 var(--cut), -5px 0 0 var(--bg), -8px 0 0 var(--new); }
+  .mdnew pre { background: none; }
+  /* a list inside a changed item is only marked where it changed itself */
+  li.mdnew > ul, li.mdnew > ol { background: var(--bg); box-shadow: -8px 0 0 var(--bg); }
+  .markdown tr.mdnew:nth-child(n) { background: var(--new-bg); }
+  tr.mdnew, tr.mdcut { box-shadow: none; }
+  tr.mdnew > :first-child { box-shadow: inset 4px 0 0 var(--new); }
+  tr.mdcut > * { box-shadow: inset 0 3px 0 var(--cut); }
+  #changes { position: absolute; left: calc(var(--sl) + 12px); bottom: calc(var(--sb) + 12px); z-index: 8; display: flex;
+             background: var(--bg); border: 1px solid var(--new); border-radius: 24px; box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+  #changes button { height: 46px; min-width: 46px; display: flex; align-items: center; justify-content: center; gap: 6px; border-radius: 23px;
+                    font-size: 15px; font-weight: 600; white-space: nowrap; user-select: none; }
+  #changes button:active { background: var(--border); }
+  #changes svg { width: 20px; height: 20px; }
+  #c-next { padding: 0 8px 0 14px; } #c-next svg { color: var(--new); }
+  #c-clear { color: var(--muted); }
+  body[data-mode="edit"] #changes { display: none; }
+  body[data-mode="split"] #changes { left: calc(50% + 12px); bottom: 76px; }   /* above the toast */
+  #main.has-changes #preview { padding-bottom: calc(var(--sb) + 76px); }   /* the end can be scrolled clear of the button */
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) body { --new:#3fb950; --new-bg:rgba(63,185,80,.13); --cut:#f85149; }
+}
+
 /* syntax colours (highlight.js classes mapped to the desktop's token colours) */
 .hljs-comment, .hljs-quote, .hljs-meta { color: var(--t-comment); }
 .hljs-keyword, .hljs-selector-tag, .hljs-operator, .hljs-doctag { color: var(--t-keyword); }

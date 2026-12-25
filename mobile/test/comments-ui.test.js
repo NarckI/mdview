@@ -6,8 +6,9 @@ import { openPage } from "./browser.js";
 let page;
 before(async () => { page = await openPage(); });
 after(() => page?.close());
-async function fresh({ wide } = {}) {
-  await page.send("Emulation.setDeviceMetricsOverride", { width: wide ? 1100 : 390, height: 800, deviceScaleFactor: 1, mobile: false });
+async function fresh({ width = 390 } = {}) {
+  await page.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+  await page.run(() => localStorage.clear());
   await page.load();
   await helpers();
 }
@@ -287,7 +288,7 @@ ui("search marks, drawing again and the editor beside the preview leave the mark
 }, (r) => {
   const good = ["pha beta ga", true];
   assert.deepEqual(r, [[good, "alpha beta gamma"], good, ["split", good], true, good]);
-}, { wide: true });
+}, { width: 1100 });
 
 // share() gives whether the shared HTML has anything of a comment in it.
 const paper = async () => {
@@ -317,6 +318,42 @@ test("a WebView without the highlight API outlines the blocks", async (t) => {
     assert.deepEqual(page.errors, []);
   } finally { await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier }); }
 });
+
+ui("a passage that is changed and commented shows both, after a reload and beside each other's buttons; neither is shared", async () => {
+  const uri = "content://a/1.md", old = "# T\n\nMove ten users first.\n\n![p](p.png)\n\n- same\n- [ ] Call the bank\n";
+  const both = () => [...document.querySelectorAll("article .mdnew")].map((x) => [x.tagName, x.classList.contains("mdnote"), C.marks().some((m) => x.textContent.includes(m))]);
+  await T.open(uri, old);
+  await C.add("n1", "ten users"); await C.add("n2", "Call the bank");
+  T.files[uri] = { text: old.replace("Move ten users first.", "Move ten users first, then wait.").replace("Call the", "Phone the") };
+  await T.checkDisk(); await T.wait(80);
+  const reloaded = both(), html = T.snapshotHtml().split("</style>")[1], after = both();
+  await T.open("content://a/2.md", "x"); await T.open(uri, old + "\nMore.\n"); await T.wait(50);   // read again, changed again
+  const again = both();
+  C.select("More"); await C.button();
+  const a = T.$("#changes").getBoundingClientRect(), b = T.$("#b-comment").getBoundingClientRect();
+  return { reloaded, html: /mdnew|mdnote|mdcut/.test(html), after, again, marks: C.marks(), apart: a.width > 0 && a.right <= b.left };
+}, (r) => {
+  const both = [["P", false, true], ["LI", true, false]];
+  assert.deepEqual([r.reloaded, r.html, r.after], [both, false, both]);
+  assert.deepEqual([r.again.length > 0, r.marks, r.apart], [true, ["ten users", "Call the bank"], true]);
+});
+
+ui("on a small phone there is room for a long count of changes beside the button", async () => {
+  await T.open("content://a/1.md", "x\n\n".repeat(1200));
+  T.files["content://a/1.md"] = { text: Array.from({ length: 1200 }, (_, i) => (i % 2 ? "x" : "y" + i)).join("\n\n") };
+  await T.checkDisk(); T.nextChange();
+  C.select("y"); await C.button();
+  const a = T.$("#changes").getBoundingClientRect(), b = T.$("#b-comment").getBoundingClientRect();
+  return [T.$("#c-count").textContent, a.right < b.left, b.right <= innerWidth];
+}, (r) => { assert.match(r[0], /^1 of \d{3}$/); assert.deepEqual(r.slice(1), [true, true]); }, { width: 320 });
+
+ui("full storage: the hashes of change marks make room for a comment", async () => {
+  localStorage.setItem("mdview.seen", JSON.stringify([{ u: "content://x", k: "y".repeat(3000) }]));
+  localStorage.setItem("fill", "x".repeat(5 * 1024 * 1024 - 3400));
+  await T.open("content://a/1.md", "One.\n");
+  await C.add("w".repeat(600), "One");
+  return [C.sheet(), C.stored("content://a/1.md").length];
+}, (r) => assert.deepEqual(r, [null, 1]));
 
 ui("document text can't pose as the app: headings and boxes with its names", async () => {
   await T.open("content://a/1.md", "# Notes\n\n# B comment\n\n<div id='n-text'>x</div>\n\nabc\n");

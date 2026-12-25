@@ -169,7 +169,8 @@ class Finder {
     if (n === 1 && c.copies === 1) {
       const [a] = starts, near = this.around(a, a + size, 1);
       const fit = c.before.filter((k) => near[0].includes(k)).length + c.after.filter((k) => near[1].includes(k)).length;
-      return wordsOf(text).join(" ").length >= SAYS_MUCH || (fit && fit * 2 >= c.before.length + c.after.length) ? a : -1;
+      const next = this.beside(c.before, a - 1, -1) || this.beside(c.after, a + size, 1);
+      return next || wordsOf(text).join(" ").length >= SAYS_MUCH || (fit && fit * 2 >= c.before.length + c.after.length) ? a : -1;
     }
     const own = headingLevel(keyOf(text)), below = starts.filter((a) => this.underItsHeading(c, own, a));
     return below.length === 1 ? below[0] : -1;

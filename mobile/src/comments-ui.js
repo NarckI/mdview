@@ -14,7 +14,7 @@ const SHARE_CHARS = 200000;              // a longer prompt is shared as a file
 const plural = (n, what = "comment") => `${n} ${what}${n === 1 ? "" : "s"}`;
 const short = (s, n) => (s.length > n ? s.slice(0, n).replace(/[\ud800-\udbff]$/, "") + "…" : s);
 
-// app: { doc, text, rendered: the text the preview shows, isDirty, ask, toast, msg, share, goTo(line), closeDrawer }
+// app: { doc, text, rendered: the text the preview shows, isDirty, put: writes to localStorage or throws, ask, toast, msg, share, goTo(line), closeDrawer }
 export function commentsUi(app) {
   const $ = (s) => document.querySelector(s);
   const { doc, text } = app, root = document.documentElement;
@@ -34,7 +34,7 @@ export function commentsUi(app) {
   function stored(address) {
     const json = localStorage.getItem(STORE + address), found = readComments(json);
     if (found) return found;
-    try { localStorage.setItem(STORE + address + ":damaged", json); } catch { /* storage full */ }
+    try { app.put(STORE + address + ":damaged", json); } catch { /* storage full */ }
     return [[], []];
   }
   function storedDrafts(address) {
@@ -49,7 +49,7 @@ export function commentsUi(app) {
     // Edits that aren't saved move the passages of this text only, not of the file.
     const rows = next.map((c) => (app.isDirty() && kept.has(c.id) ? { ...kept.get(c.id), note: c.note } : c));
     try {
-      if (rows.length + odd.length) localStorage.setItem(STORE + key, JSON.stringify([...rows, ...odd]));
+      if (rows.length + odd.length) app.put(STORE + key, JSON.stringify([...rows, ...odd]));
       else localStorage.removeItem(STORE + key);
     } catch { return false; }
     kept = new Map(rows.map((c) => [c.id, c]));
@@ -62,7 +62,7 @@ export function commentsUi(app) {
     if (d) rows.push(d);
     memory.delete(key);
     try {
-      if (rows.length) localStorage.setItem(DRAFTS + key, JSON.stringify(rows)); else localStorage.removeItem(DRAFTS + key);
+      if (rows.length) app.put(DRAFTS + key, JSON.stringify(rows)); else localStorage.removeItem(DRAFTS + key);
     } catch { memory.set(key, rows); return false; }
     return true;
   }
@@ -140,10 +140,13 @@ export function commentsUi(app) {
   }
 
   // ---------- marks ----------
-  function paint() {
+  function unmark() {
     for (const x of marked) { x.classList.remove("mdnote"); if (!x.className) x.removeAttribute("class"); }
     marks = []; marked = [];
     if (canPaint) { CSS.highlights.delete("mdnote"); CSS.highlights.delete("mddraft"); }
+  }
+  function paint() {
+    unmark();
     count();
     // Not on paper and not in shared HTML; and if the text is ahead of the preview, that is drawn again in a moment.
     if (!key || root.classList.contains("printing") || !el.preview.getClientRects().length || app.rendered() !== text()) return;
@@ -154,9 +157,10 @@ export function commentsUi(app) {
     for (const c of all) {
       const m = find(c);
       if (!m) continue;
+      if (m.range && !canPaint) m.els = find({ ...c, of: -1 }).els;
       marks.push({ c, ...m });
       if (m.range && canPaint) (c.id ? done : half).push(m.range);
-      else for (const x of m.range ? find({ ...c, of: -1 }).els : m.els) { x.classList.add("mdnote"); marked.push(x); }
+      else for (const x of m.els) { x.classList.add("mdnote"); marked.push(x); }
     }
     if (!canPaint) return;
     for (const [name, ranges] of [["mdnote", done], ["mddraft", half]]) if (ranges.length) {
@@ -397,5 +401,5 @@ export function commentsUi(app) {
   document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
   window.addEventListener("pagehide", pause);
 
-  return { open, moved, follow, back, isOpen: () => !el.sheet.hidden };
+  return { open, moved, follow, back, paint, unmark, isOpen: () => !el.sheet.hidden };
 }
