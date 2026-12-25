@@ -324,7 +324,7 @@ function mdTaskSeen(box, e) {
 /* With pointer-events:none (or interactivity:inert) a document can lay "click here" over a box, and the click still goes to
    the box. Such elements take part in the pointer's search for a moment here. */
 function mdTaskCovered(box, x, y) {
-  var changed = [], top;
+  var changed = [], sheet, top;
   /* Without style sheets only elements with one of these attributes, and those in them, can have it. Asking for the style of
      every element of a large file takes a second. */
   function some(what) { return DOM.querySelectorAll(mdArticle(), what).length; }
@@ -341,8 +341,17 @@ function mdTaskCovered(box, x, y) {
       css.setProperty(name, 'auto', 'important');
     });
   });
-  if (!changed.length) return false;
+  /* The same for words of ::before and ::after. Their style can't be set on an element, but of !important rules those in the
+     first @layer win. Its name is random, so that no rule of the document is in it. */
+  if (from === '*') {
+    sheet = DOM.createElement(document, 'style');
+    sheet.textContent = '@layer md' + Math.random().toString(36).slice(2) +
+                        '{article *::before,article *::after{pointer-events:auto!important;interactivity:auto!important}}';
+    DOM.insertBefore(DOM.firstChild(MDROOT), sheet, DOM.firstChild(DOM.firstChild(MDROOT)));
+  }
+  if (!changed.length && !sheet) return false;
   top = DOM.elementFromPoint(document, x, y);
+  if (sheet) sheet.remove();
   changed.forEach(function (c) { if (c[1]) c[0].setProperty(c[3], c[1], c[2]); else c[0].removeProperty(c[3]); });
   return top !== box;
 }

@@ -1098,6 +1098,8 @@ def checkbox_test(w):
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
                     lambda d: d.step_history(True))
     covered_box_checks(w, M, D, check, until, js, click)
+    from small_checks import pseudo_box_checks
+    pseudo_box_checks(w, M, D, check, until, js, click)
     large_tick_checks(w, M, D, check, until, js, click, key, lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
                       lambda d: d.step_history(True))
 

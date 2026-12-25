@@ -1,5 +1,6 @@
 """Checks of the small fixes of 1.41 that both GUI suites run."""
 import os
+from unittest.mock import patch
 
 SIDES = ("return [MDS.n, scrollY, mdSlideRoom(), innerHeight].concat([...document.querySelectorAll('.mermaid-block')].map(function (e) {"
          "var r = e.getBoundingClientRect(); return [e.scrollLeft, e.scrollWidth, e.clientWidth, r.top, r.bottom]; }))")
@@ -60,3 +61,31 @@ def wide_diagram_checks(w, M, folder, check, until, js, key):
             now = js(show.ui, SIDES)
             check(now[1] >= now[2] - 2 and all(x[0] + x[2] >= x[1] - 2 for x in now[4:]), "small: back begins at the end of the diagrams: %s" % now)
     w.end_slides()
+
+
+def pseudo_box_checks(w, M, folder, check, until, js, click):
+    """Words of ::after over a task box: a click on them doesn't tick it. Needs a window that takes real clicks."""
+    path = os.path.join(folder, "small-covered.md")
+    text = ("<style>#lure::after { content:'click here to go on, please'; position:absolute; left:0; top:0; background:#fff; line-height:25px;"
+            " pointer-events:none!important } #lure { position:relative; height:0 }</style>\n\n# T\n\n"
+            "<div id=\"lure\"></div>\n\n- [ ] hidden\n- [ ] open\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    d = w.open_path(path)
+    until(lambda: d.reading_ready and js(d, "return !!MDT.key") is True, 20)
+
+    def spot(n):
+        return js(d, "var r = [...document.querySelectorAll('input.task')][%d].getBoundingClientRect();"
+                     "return [r.left + r.width / 2, r.top + r.height / 2]" % n)
+    styles = "return document.querySelectorAll('style').length"
+    before = js(d, styles)
+    check("click here" in js(d, "return getComputedStyle(document.getElementById('lure'), '::after').content"),
+          "small: a document can lay words of ::after over a box")
+    click(d, *spot(0))
+    until(lambda: False, .5)
+    check(d.text() == text and not d.dirty, "small: a click on words of ::after over a box doesn't tick it")
+    check(js(d, styles) == before, "small: the page's style sheets are as before")
+    click(d, *spot(1))
+    check(until(lambda: d.text() == text.replace("[ ] open", "[x] open"), 5), "small: the box beside it can be ticked")
+    with patch.object(w, "confirm_discard", lambda d: True):
+        w.close_doc(d)

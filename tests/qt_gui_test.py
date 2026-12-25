@@ -200,6 +200,8 @@ def checkbox_test(w):
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
                     lambda d: d.editor.undo())
     covered_box_checks(w, M, D, check, until, js, click)
+    from small_checks import pseudo_box_checks
+    pseudo_box_checks(w, M, D, check, until, js, click)
     large_tick_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
                       lambda d: d.editor.undo())
 
