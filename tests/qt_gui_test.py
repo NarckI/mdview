@@ -877,6 +877,18 @@ colour_checks(M, w, D, check, lambda d: d.editor.appendPlainText("more"), until,
               lambda d, line, column: [n for a, b, n in d.hl_lines.get(line, []) if a <= column < b])
 from single_window_checks import single_window_checks
 single_window_checks(w, M, SRC, "qt", D, check, until)
+from stdin_checks import stdin_checks
+
+
+def suggested(d):
+    names = []
+    with patch.object(QFileDialog, "getSaveFileName", lambda *a: names.append(a[2]) or ("", "")):
+        w.ask_save_name(d)
+    return names[0]
+
+
+stdin_checks(w, M, SRC, "qt", D, check, until, js, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
+             lambda d: d.editor.undo(), suggested)
 from disk_change_checks import disk_change_checks
 disk_change_checks(w, D, check, lambda d: d.editor.insertPlainText("more"),
                    lambda d: w.tabs.tabText(w.tabs.indexOf(d.splitter)))

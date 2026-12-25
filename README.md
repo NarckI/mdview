@@ -101,6 +101,9 @@ Windows and macOS (or on Linux with `--qt`) the same app runs on Qt (PySide6 + Q
   or the header-bar arrows); middle-click or `Ctrl+click` a link to open it in a new tab. Web links open in your browser
 - One window: opening another file (from the file manager or with `mdview file.md`) adds a tab to the window that is
   already open. `mdview -n file.md` opens a separate window, and so does `--edit`, which returns when you close it
+- Read what a command prints: `some-command | mdview -` opens it in a tab, as soon as the command has finished. Handy for
+  the answers of an AI tool in a terminal. The tab is named after the first heading and is an unsaved document:
+  `Ctrl+S` asks where to keep it. Relative links and images start in the shell's folder. The limit is 64 MB
 - Tabs: open several files at once, switch with `Ctrl+Tab` in most-recently-used order (like Alt+Tab).
   A tab in the background shows ○ when its file changed on disk since you last looked at it. Open the tab and the mark goes away
 - Starts with a blank document when launched without a file. `Ctrl+N` (or **New**) opens another blank tab; the first
