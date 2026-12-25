@@ -285,6 +285,8 @@ plus a small native plugin for files. It is one document at a time rather than t
   quote, indent); Enter continues lists. On tablets and in landscape (840 px+) the editor and preview are side by side.
 - Tap a heading in **☰ → Outline** to jump there. The app remembers your place when you reopen the same file URI.
 - Edit ↔ preview keeps your place. Find in the preview and find/replace in the editor (match case, regex).
+  A regular expression that takes too long is stopped with a message. **All** is one undo step, in long files too.
+- Lists or quotes nested more than about 50 to 100 deep show their innermost part as text.
 - Saves back to the same file when the app that provided it allows it, otherwise offers **Save a copy**. Unsaved
   changes are kept as a draft and offered back if the app is closed.
 - Choose **☰ → Print or save as PDF…** to print the rendered document or select **Save as PDF** in Android’s print dialog.

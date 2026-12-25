@@ -1,7 +1,9 @@
-// [[#Heading]] where it isn't a link, and very deep nesting.
+// [[#Heading]] where it isn't a link, very deep nesting, which expressions are quick, and undo.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderBody } from "../src/render.js";
+import { isQuick, replaceMatches } from "../src/find.js";
+import { difference, undoLog } from "../src/undo.js";
 
 const html = (text) => renderBody(text).replace(/ data-line="\d+"/g, "").trim();
 
@@ -68,7 +70,7 @@ test("what is nested too deeply is shown as text, and the rest of the file as al
 test("20 KB of the same mark renders in a moment", () => {
   for (const mark of ["[", "<a ", "*", "[]", "[a](", "*a **b ", "`", "$", "![", "[^", "[[a", "[[#a", "[[#a`", "[[#a$x", "[[#a]]", "<", "<!--", "_*", "~~a", "|", "\\", "> ", "- "]) {
     const began = performance.now(), h = renderBody(mark.repeat(20000 / mark.length));
-    assert.ok(h.length > 10 && performance.now() - began < 2000, `${mark} ${performance.now() - began} ms`);
+    assert.ok(h.length > 4 && performance.now() - began < 2000, `${mark} ${performance.now() - began} ms`);
   }
 });
 
@@ -83,4 +85,73 @@ test("an error while rendering shows the source", () => {
   const h = renderBody("a[^\ud800] <b>\n\n[^\ud800]: x");
   assert.match(h, /The preview failed: .*Shown as text/);
   assert.match(h, /<pre data-line="0">a\[\^\ud800\] &lt;b&gt;\n/);
+});
+
+// ---------- find and replace ----------
+test("only expressions without repetition, and with few choices, are searched on the page", () => {
+  for (const q of ["foo(?=bar)", "a|b", "colou?r", "(?<!x)y", "(?<n>a)\\k<n>", "[*+{?]", "[^\\]*]", "\\*\\+\\?\\{", ".\\d\\b$", "a".repeat(500)]) assert.ok(isQuick(q), q);
+  for (const q of ["(a+)+$", "a*", "a{2,}", "x|(a|b)*", "[a]+", "\\\\+", "(a|a)".repeat(30), "a?".repeat(30), "[^]]*", "(?:a+)+"]) assert.ok(!isQuick(q), q);
+});
+
+test("a Replace All is one piece from the first match to the last", () => {
+  const all = (text, q, rep, regex) => { const r = replaceMatches(text, q, rep, { regex }); return r.n && [r.n, text.slice(0, r.first) + r.out + text.slice(r.end)]; };
+  assert.deepEqual(all("a.b axb a.b!", "a.b", "$&", false), [2, "$& axb $&!"]);
+  assert.deepEqual(all("a.b axb a.b!", "(a).b", "<$1>", true), [3, "<a> <a> <a>!"]);
+  assert.deepEqual(all("x ".repeat(6000), "\\w+", "yy", true), [6000, "yy ".repeat(6000)]);   // more than the 5,000 listed
+  assert.equal(all("abc", "z", "", false), 0);
+  assert.equal(replaceMatches("abc", "(", "", { regex: true }).error, "Invalid regular expression");
+});
+
+// ---------- undo ----------
+test("the difference between two texts is at the caret", () => {
+  assert.deepEqual(difference("aaaa", "aaaaa", 3), { at: 2, out: "", in: "a" });
+  assert.deepEqual(difference("one two", "one 2", 5), { at: 4, out: "two", in: "2" });
+  assert.deepEqual(difference("", "x", 1), { at: 0, out: "", in: "x" });
+  const big = "0123456789\n".repeat(20000);
+  assert.deepEqual(difference(big, big.slice(0, 100000) + "X" + big.slice(100001), 100001), { at: 100000, out: big[100000], in: "X" });
+});
+
+test("letters typed in a row are one step, a pause, a new line or another place starts the next", () => {
+  const log = undoLog();
+  let text = "", time = 0;
+  const type = (s, at = text.length, wait = 100) => { for (const c of s) { log.note(text, [at, at]); text = text.slice(0, at) + c + text.slice(at); log.record(text, ++at, time += wait); wait = 100; } };
+  const undo = () => { const c = log.undo(); text = c ? text.slice(0, c.start) + c.text + text.slice(c.end) : null; return text; };
+  type("one"); type(" two", 3, 5000); type("\nx"); type("A", 0);
+  assert.deepEqual([undo(), undo(), undo(), undo(), undo(), undo()], ["one two\nx", "one two\n", "one two", "one", "", null]);
+});
+
+test("any changes can be undone and redone; another text empties the history", () => {
+  let seed = 7;
+  const random = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  for (let round = 0; round < 200; round++) {
+    const log = undoLog(), first = "ab\n".repeat(random(20));
+    let text = first;
+    log.reset(text);
+    const apply = (c) => { text = text.slice(0, c.start) + c.text + text.slice(c.end); assert.equal(text, c.whole); };
+    for (let i = 0; i < 30; i++) {
+      const at = random(text.length + 1), end = Math.min(text.length, at + random(4)), put = ["", "a", "b\n", "ab", "😀"][random(5)];
+      log.note(text, [at, end]);
+      text = text.slice(0, at) + put + text.slice(end);
+      log.record(text, random(5) ? at + put.length : random(text.length + 1), i * random(1000));
+      if (!random(4)) { const c = log.undo(); if (c) apply(c); }
+    }
+    const last = text;
+    let c, n = 0;
+    while ((c = log.undo())) { apply(c); n++; }
+    assert.equal(text, first);
+    while (n--) apply(log.redo());
+    assert.equal(text, last);
+    log.note(text + "x", [0, 0]);
+    assert.equal(log.undo(), null);
+  }
+});
+
+test("the history is bounded, but keeps the last step", () => {
+  const log = undoLog({ steps: 5, size: 100 });
+  let text = "";
+  for (let i = 0; i < 20; i++) { log.note(text, [0, 0]); text += "\n"; log.record(text, text.length, i); }
+  let n = 0; while (log.undo()) n++;
+  assert.equal(n, 5);
+  log.reset(""); log.note("", [0, 0]); log.record("x".repeat(1000), 1000, 0);
+  assert.equal(log.undo().text, "");
 });

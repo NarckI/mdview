@@ -90,9 +90,8 @@ md.block.ruler.before("reference", "footnote_def", (state, startLine, endLine, s
 }, { alt: ["paragraph", "reference"] });
 md.inline.ruler.before("link", "footnote_ref", (state, silent) => {
   if (state.src.charCodeAt(state.pos) !== 0x5b || state.src.charCodeAt(state.pos + 1) !== 0x5e) return false;
-  const m = state.src.slice(state.pos).match(/^\[\^([^\]\s]+)\]/);
-  const notes = state.env.footnotes;
-  if (!m || !notes || !(m[1] in notes)) return false;
+  const notes = state.env.footnotes, m = notes && state.src.slice(state.pos).match(/^\[\^([^\]\s]+)\]/);
+  if (!m || !(m[1] in notes)) return false;
   if (!silent) {
     const order = state.env.fnOrder || (state.env.fnOrder = []);
     let n = order.indexOf(m[1]);
@@ -434,44 +433,7 @@ export function parseRelease(data) {
     notes: String(data.body || "").trim(), download: apk ? apk.browser_download_url : null };
 }
 
-// Plain-text search used by the editor's find/replace. Returns [[start, end], ...].
-export function findAll(text, query, { regex = false, caseSensitive = false, limit = 5000 } = {}) {
-  if (!query) return { matches: [] };
-  let re;
-  try {
-    re = new RegExp(regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "gu" : "giu");
-  } catch (e) {
-    return { matches: [], error: "Invalid regular expression" };
-  }
-  const matches = [];
-  let m;
-  while ((m = re.exec(text))) {
-    if (m[0].length === 0) {   // a whole character on: from inside an emoji the "u" flag goes back to its start
-      re.lastIndex = m.index + (text.codePointAt(m.index) > 0xffff ? 2 : 1);
-      continue;
-    }
-    matches.push([m.index, m.index + m[0].length]);
-    if (matches.length >= limit) return { matches, more: true, re };
-  }
-  return { matches, re };
-}
-
-// What a regex replacement gives for the match at a position: like String.replace, but the pattern still sees the
-// text around the match (lookahead, lookbehind, \b, ^).
-export function replacer(text, re, replacement) {
-  const at = new RegExp(re.source, re.flags.replace("g", "y"));
-  return (start) => {
-    at.lastIndex = start;
-    const m = at.exec(text);
-    if (!m) return null;
-    return replacement.replace(/\$(?:([$&`'])|<([^>]*)>|(\d\d?))/g, (all, sign, name, digits) => {
-      if (sign) return sign === "$" ? "$" : sign === "&" ? m[0] : sign === "`" ? text.slice(0, start) : text.slice(start + m[0].length);
-      if (name !== undefined) return m.groups ? m.groups[name] ?? "" : all;
-      for (const n of [digits, digits[0]]) if (+n > 0 && +n < m.length) return (m[+n] ?? "") + digits.slice(n.length);
-      return all;
-    });
-  };
-}
+export { findAll, replacer } from "./find.js";
 
 export function recentPositions(records, place) {
   return [place, ...records.filter(p => p.uri !== place.uri)].slice(0, 200);
