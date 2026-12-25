@@ -57,7 +57,10 @@ md.block.ruler.before("reference", "footnote_def", (state, startLine, endLine, s
     while (l < j) { lines.push(""); l++; }
   }
   const notes = state.env.footnotes || (state.env.footnotes = Object.create(null));   // no "constructor" key
-  if (!(m[1] in notes)) notes[m[1]] = lines.join("\n");
+  if (!(m[1] in notes)) {
+    notes[m[1]] = lines.join("\n");
+    (state.env.fnLines ||= Object.create(null))[m[1]] = [startLine, l];
+  }
   state.line = l;
   return true;
 }, { alt: ["paragraph", "reference"] });
@@ -88,12 +91,13 @@ function footnoteList(env) {
     const inner = md.render(env.footnotes[label], { footnotes: Object.create(null) }).replace(/ data-line="\d+"/g, "");
     const back = ` <a class="footnote-backref" href="#fnref:${encodeURIComponent(label)}">&#8617;</a>`;
     const html = /<\/p>\s*$/.test(inner) ? inner.replace(/<\/p>\s*$/, back + "</p>\n") : inner + back;
-    return `<li id="${escapeHtml("fn:" + label)}">${html}</li>\n`;
+    const lines = env.lines ? ` data-lines="${env.lines}:${env.fnLines[label].join("-")}"` : "";
+    return `<li id="${escapeHtml("fn:" + label)}"${lines}>${html}</li>\n`;
   });
   return `<div class="footnote">\n<hr>\n<ol>\n${items.join("")}</ol>\n</div>\n`;
 }
-function renderMd(src) {
-  const env = {};
+function renderMd(src, lines) {
+  const env = { lines };
   const html = md.render(src, env);
   return html + footnoteList(env);
 }
@@ -229,18 +233,33 @@ md.core.ruler.push("data_line", (state) => {
     if (t.map && t.type === "fence" && t.level === 0) t.attrSet("data-line", String(t.map[0]));
   }
 });
+// data-lines="key:first-end" on every block that has an element, nested ones too (list items, table rows, footnotes):
+// its source lines, 0-based, end not included, without blank lines at the end. Only if the caller gives a key, which it
+// checks: raw HTML in a document can contain the attribute as well (see render in app.js).
+md.core.ruler.push("data_lines", (state) => {
+  const { lines } = state.env;
+  if (!lines) return;
+  const src = state.src.split("\n");
+  for (const t of state.tokens) {
+    if (!t.map || t.nesting < 0 || t.type === "inline") continue;
+    let [first, end] = t.map;
+    while (end > first + 1 && !(src[end - 1] || "").trim()) end--;
+    t.attrSet("data-lines", `${lines}:${first}-${end}`);
+  }
+});
 // The language of a fence, like the desktop: of "js title=...", "rust,ignore", "js{1,3}" and "{.python ...}" only the name.
 const fenceLang = (info) => info.trim().match(/^(?:\{ *(?=\.))?\.?([\p{L}\p{N}_#.+-]*)/u)[1].toLowerCase();
 const fence = md.renderer.rules.fence;
 md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
-  const line = tokens[idx].attrGet("data-line");
+  const line = tokens[idx].attrGet("data-line"), lines = tokens[idx].attrGet("data-lines");
+  const at = (line !== null ? ` data-line="${line}"` : "") + (lines !== null ? ` data-lines="${lines}"` : "");
   const lang = tokens[idx].info = fenceLang(tokens[idx].info);
   if (lang === "math" || lang === "mermaid") {   // a display formula / a diagram (see app.js renderMath, renderMermaid)
     const cls = lang === "math" ? "math-block" : "mermaid-block";
-    return `<div class="${cls}"${line !== null ? ` data-line="${line}"` : ""}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;
+    return `<div class="${cls}"${at}>${escapeHtml(tokens[idx].content.replace(/\n$/, ""))}</div>\n`;
   }
   const html = fence(tokens, idx, opts, env, self);
-  return `<div class="wrap-code"${line !== null ? ` data-line="${line}"` : ""}>${html.replace(/ data-line="\d+"/, "")}</div>\n`;
+  return `<div class="wrap-code"${at}>${html.replace(/ data-line="\d+"/, "").replace(/ data-lines="[^"]*"/, "")}</div>\n`;
 };
 
 // GitHub heading ids (duplicates get -1, -2, ...).
@@ -314,15 +333,15 @@ export function frontMatter(text) {
   return [rows, end + 1];
 }
 
-export function renderBody(text, showFront = true) {
+export function renderBody(text, showFront = true, lines = "") {
   const fm = frontMatter(text);
-  if (!fm) return renderMd(wikilinksToAnchors(text));
+  if (!fm) return renderMd(wikilinksToAnchors(text), lines);
   const [rows, n] = fm;
   const cells = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
   const rest = text.split("\n").slice(n).join("\n");
   // blank lines in place of the front matter keep data-line equal to the source line
-  return (showFront ? `<table class="front-matter" data-line="0"><tbody>${cells}</tbody></table>\n` : "") +
-    renderMd("\n".repeat(n) + wikilinksToAnchors(rest));
+  return (showFront ? `<table class="front-matter" data-line="0"${lines ? ` data-lines="${lines}:0-${n}"` : ""}><tbody>${cells}</tbody></table>\n` : "") +
+    renderMd("\n".repeat(n) + wikilinksToAnchors(rest), lines);
 }
 
 // Version helpers for the update check (same rules as the desktop's version_tuple).

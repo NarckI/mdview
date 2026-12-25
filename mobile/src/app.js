@@ -471,7 +471,8 @@ function render(force) {
   if (!force && t === renderedText) return;
   renderedText = t;
   // Keep relative URLs inert until the folder provider supplies their bytes.
-  const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront), {
+  const key = "k" + Math.random().toString(36).slice(2);
+  const fragment = DOMPurify.sanitize(renderBody(t, settings.showFront, key), {
     RETURN_DOM_FRAGMENT: true, ADD_ATTR: ["data-line", "target"],
     FORBID_TAGS: ["style", "form"], FORBID_ATTR: ["srcset", "data-rel-src"],
     ...(doc.folder?.github ? {
@@ -480,6 +481,12 @@ function render(force) {
       FORBID_ATTR: ["srcset", "data-rel-src", "style", "background", "poster", "ping"],
     } : {}),
   });
+  // Which source lines an element shows: element.mdLines = [first, end]. Not set for raw HTML in the document.
+  for (const block of fragment.querySelectorAll("[data-lines]")) {
+    const [mine, range] = block.dataset.lines.split(":");
+    if (mine === key) block.mdLines = range.split("-").map(Number);
+    block.removeAttribute("data-lines");
+  }
   for (const img of fragment.querySelectorAll("img[src]")) {
     const src = img.getAttribute("src").trim();
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
