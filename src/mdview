@@ -322,9 +322,12 @@ function mdTaskSeen(box, e) {
    take part in the pointer's search for a moment here. */
 function mdTaskCovered(box, x, y) {
   var changed = [], top;
-  /* Without style sheets only these can have it, and there is no need to ask for the style of every element of a large file. */
-  var from = DOM.querySelectorAll(mdArticle(), 'style, link, set, animate').length ? '*' :
-             '[style], [style] *, [pointer-events], [pointer-events] *';
+  /* Without style sheets only elements with one of these attributes, and those in them, can have it. Asking for the style of
+     every element of a large file takes a second. */
+  function some(what) { return DOM.querySelectorAll(mdArticle(), what).length; }
+  var from = some('style, link, set, animate') ? '*' : some('[style], [pointer-events]') ?
+             '[style], [style] *, [pointer-events], [pointer-events] *' : '';
+  if (!from) return false;
   Array.prototype.forEach.call(DOM.querySelectorAll(mdArticle(), from), function (el) {
     if (getComputedStyle(el).pointerEvents !== 'none') return;
     var d = Object.getOwnPropertyDescriptor((el instanceof SVGElement ? SVGElement : HTMLElement).prototype, 'style'), css;
