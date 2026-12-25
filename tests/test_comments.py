@@ -255,6 +255,21 @@ class Relocation(unittest.TestCase):
             c, = M.relocate_comments([c], "\n".join(lines))
             self.assertEqual((c.line, c.end, c.stale), (8, 9, False), typed)
 
+    def test_tick_in_a_quote_or_footnote_between_equal_lines(self):
+        same = "same\n\n" * 4
+        for start in ("> - ", ">> 1. ", "> > * ", "[^1]: - ", "- > - "):
+            line = start + "[ ] Buy the milk"
+            text = f"{same}{line}\n\n{same}"
+            ticked = text.replace("[ ]", "[x]")
+            for old, new in ((text, ticked), (ticked, text)):
+                with self.subTest(start=start, old="[x]" in old):
+                    n = old.split("\n").index(line if old is text else line.replace("[ ]", "[x]"))
+                    c = M.make_comment((), add(n, n + 1), old)
+                    (c,) = M.relocate_comments([c], new)
+                    self.assertEqual((c.line, c.stale), (n, False))
+                    (c,) = M.relocate_comments([c], new.replace("Buy the milk", "Call the bank"))
+                    self.assertTrue(c.stale)
+
     def test_edited(self):
         long = "Move ten users first, wait one week, then move the rest of them."
         for passage, new in ((long, "Move five users first, wait two weeks, then move the rest of them."),
