@@ -107,8 +107,9 @@ class Lines(unittest.TestCase):
             line += chunk.count("\n") + 1
         lines = text.split("\n")
         self.assertGreater(len(chunks), 4)
-        self.assertEqual([lines[n] for n, _ in seen if n is not None], ["- [ ] =t%d[^1]" % n for n in range(6)])
-        self.assertIn((None, "note"), seen)   # drawn with the last piece, so its line isn't known there
+        self.assertEqual([lines[n] for n, _ in seen if n < len(lines)], ["- [ ] =t%d[^1]" % n for n in range(6)])
+        note, words = seen[-1]   # drawn with the last piece: the lines after the text (see note_line)
+        self.assertEqual((words, lines[M.note_line(chunks, note - len(lines) - 1)]), ("note", "    - [x] note"))
 
 
 class Marks(unittest.TestCase):

@@ -1815,7 +1815,7 @@ class ReadingExtras(DocxAssertions, unittest.TestCase):
         render = M.chunk_renderer(chunks, "", True)
         for i in range(len(chunks)):
             render(i, i)
-        check(chunks[0].replace("Alpha", "New"), [0, 4])
+        check(chunks[0].replace("Alpha", "New"), [4])   # the text of a note is drawn with the last piece
         check(chunks[0].replace("Intro", "Intro[^a]"), [0, 1, 2, 4])
         check("New[^b]\n\n[^b]: Beta\n\n" + chunks[0].replace("Intro", "Start"), [0, 1, 2, 4])
 
