@@ -325,7 +325,7 @@ def life_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, t
     check(want == [2, 3] and turned(show, 3), "slides: no key is lost while a slide is on its way: %s" % want)
     rel = {"version": "99.0.0", "notes": "", "page": "https://example.org/", "download": None}
     with patch.object(w, "release", rel, create=True):
-        on = ui.parents(lambda: (w.info("Up to date"), getattr(w, "show_update", None) or w.show_release)[1]())
+        on = ui.parents(lambda: (type(w).info(w, "Up to date"), getattr(w, "show_update", None) or w.show_release)[1]())
     check(on == [show.ui, show.ui], "slides: messages about updates are on them, not behind: %s" % on)
     ui.key(show, "Esc")
     w.set_editing(False)

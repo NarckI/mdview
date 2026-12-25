@@ -75,7 +75,7 @@ adb("install", APK, check=True)
 old = version()
 adb("shell", "am", "start", "-W", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT",
     "'# kept through the update'", "-n", PKG + "/.MainActivity", check=True)
-end, allowed, started = time.time() + 120, 0, False
+end, allowed, started, asked = time.time() + 150, 0, False, time.time()
 while version() == old:
     if time.time() > end:
         fail("not updated in time")
@@ -105,6 +105,13 @@ while version() == old:
         started = True
     elif pill and (not started or allowed):
         tap(pill[3], "pill")
+    elif not started and time.time() - asked > 25:   # no answer from GitHub: the app asks again when it comes back to the front
+        asked = time.time()
+        limit = subprocess.run(["curl", "-s", "-m", "10", "https://api.github.com/rate_limit"], capture_output=True).stdout.decode()
+        print("no update offered; requests this machine has left at GitHub:", re.findall(r'"core":\s*\{[^}]*?"remaining":\s*(\d+)', limit), flush=True)
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        time.sleep(1)
+        adb("shell", "am", "start", "-n", PKG + "/.MainActivity")
     elif allowed and not adb("shell", "pidof", PKG).strip():   # some Android versions stop the app here
         adb("shell", "am", "start", "-n", PKG + "/.MainActivity")
     time.sleep(2)
