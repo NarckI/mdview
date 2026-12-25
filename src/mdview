@@ -9495,10 +9495,10 @@ class SlideDeck:
         self.starts = [slide.start for slide in self.slides]
         if rows is None:
             rows = heading_rows(render_body(text, show_front=False) if body is None else body, tree, text)
-        self.ids = [(row[3], row[2]) for row in rows]
-        self.ids.sort(key=lambda row: row[0])
+        rows = sorted(rows, key=lambda row: row[3])
+        self.id_lines, self.ids = [row[3] for row in rows], [row[2] for row in rows]
         self.places = {}   # {id: slide}
-        for line, slug in self.ids:
+        for line, slug in zip(self.id_lines, self.ids):
             self.places.setdefault(slug, self.at_line(line))
         source, notes, _ = scan_notes(text, True)
         self.lines = source.split("\n")   # without the footnotes, on the same lines
@@ -9544,8 +9544,8 @@ class SlideDeck:
         source = "\n".join(self.lines[slide.first:slide.end])
         source = "\n\n".join([source, *self.used_notes(source)])
         refs = "\n".join(self.used_refs(source))
-        a, b = (bisect.bisect_left(self.ids, line, key=lambda row: row[0]) for line in (slide.start, slide.end))
-        ids = [slug for _, slug in self.ids[a:b]]
+        a, b = (bisect.bisect_left(self.id_lines, line) for line in (slide.start, slide.end))
+        ids = self.ids[a:b]
         if len(source) <= 1.5 * self.chunk:
             pieces = [render_body(source + "\n\n" + refs, False)]
         else:
@@ -12748,6 +12748,7 @@ def run(argv, server=None):
                 return False
             if not d.dirty:
                 return True
+            self.end_slides()   # the question would be hidden behind them
             self.select(d)
             name = d.title()
             dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.QUESTION,
@@ -15306,6 +15307,7 @@ def run_qt(argv, single=False):
                 return False
             if not d.dirty:
                 return True
+            self.end_slides()   # the question would be hidden behind them
             self.select(d)
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
