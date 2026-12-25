@@ -9454,7 +9454,6 @@ def slide_spans(text, tree=None):
     fm = front_matter(text)
     if tree is None:
         tree = scan_tree(text, show_front=False)[0]
-
     formulas = "$$" in text
 
     def in_formula(k):   # a line of $$...$$ can look like a rule, or like what makes a heading of the line above
