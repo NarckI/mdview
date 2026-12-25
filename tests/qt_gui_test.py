@@ -178,6 +178,7 @@ def leftovers_test(w):
 
 def checkbox_test(w):
     from checkbox_checks import checkbox_checks
+    from large_tick_checks import large_tick_checks
     from leftovers_checks import covered_box_checks
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
@@ -199,6 +200,8 @@ def checkbox_test(w):
     checkbox_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
                     lambda d: d.editor.undo())
     covered_box_checks(w, M, D, check, until, js, click)
+    large_tick_checks(w, M, D, check, until, js, click, key, lambda d, text: QTextCursor(d.editor.document()).insertText(text),
+                      lambda d: d.editor.undo())
 
 
 def slideshow_test(w):

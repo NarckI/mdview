@@ -258,8 +258,8 @@ def large_checks(w, M, check, until, js, open_md, ask, tick, on, settled, key, i
     with patch.object(M, "LARGE_CHARS", 100), patch.object(M, "CHUNK_CHARS", 60):
         d = open_md("boxes-big.md", text)
         check(d.large and not d.ready and len(d.chunks) > 5, "large tasks: opened without the editor")
-        check(ask(d, "return T.all().filter(function (b) { return b.disabled; }).length") == 1,
-              "large tasks: only a footnote's box, whose line isn't known, can't be ticked")
+        check(ask(d, "return T.all().filter(function (b) { return b.disabled; }).length") == 0,
+              "large tasks: every box can be ticked, also in a footnote")
         js(d, "document.querySelectorAll('section.mdchunk').forEach(function (s) { s.firstChild.mark = 1; }); window.scrollTo(0, 100); return 1")
         for n in (2, 3):
             tick(d, "task %d" % n)
