@@ -2101,13 +2101,14 @@ function wire() {
     App.addListener("resume", checkDisk);   // also after split screen, where the page was never hidden
     App.addListener("pause", () => { if (isDirty()) writeDraft(); });
     MdFile.addListener("pickerAnswer", pickerAnswer);
-    MdFile.addListener("fileOpened", async (f) => {
-      arrived++;
-      if (f && (typeof f.text === "string" || f.error) && await confirmLeave()) openIncoming(f);
-    });
+    MdFile.addListener("fileOpened", fileOpened);
   }
 }
 
+async function fileOpened(f) {
+  arrived++;
+  if (f && (typeof f.text === "string" || f.error) && await confirmLeave()) openIncoming(f);
+}
 // A file from "Open with" / "Share" (text shared without a file opens as a new, unsaved document).
 function openIncoming(f) {
   if (!f) return;
@@ -2232,7 +2233,7 @@ async function start() {
 window.mdviewTest = {
   shareDoc, snapshotHtml,
   simulateCrashRestart: incoming => launch({ crashed: true }, incoming),
-  MdFile, confirmLeave, checkDisk, onBack,
+  MdFile, confirmLeave, checkDisk, onBack, fileOpened, pickerAnswer,
   ...(__PLAY__ ? {} : { MdUpdate, checkUpdates, maybeCheck }),
   building: () => !!building, wholePage,
   showDoc, setMode, doc, render, nextChange, openFind, runFind, goFind, findState, save, settings: () => settings,
