@@ -125,6 +125,30 @@ function renderMd(src, lines) {
   const html = md.render(src, env);
   return html + footnoteList(env);
 }
+// The HTML of renderBody in parts, for the preview of a large file (pieces.js): a part ends between two blocks of the
+// document, after about `size` characters of the text. first, end: its lines; html(): together exactly that HTML, each
+// made when it is asked for; raw: there is HTML in it that the document wrote, which may leave an element open.
+export function renderParts(text, showFront, lines, size) {
+  const [front, src] = splitFront(text, showFront, lines), env = { lines, tasks: lines && [lines, 0] };
+  const tokens = md.parse(src, env), parts = [];
+  let from = 0, first = 0, raw = false, line = 0, at = 0, start = 0;   // the part being filled; line begins at src[at]
+  const end = (to, last) => {
+    const a = from, before = parts.length ? "" : front;
+    parts.push({ first, end: last, raw, html: () => before + md.renderer.render(tokens.slice(a, to), md.options, env) });
+    [from, first, raw, start] = [to, last, false, at];
+  };
+  tokens.forEach((t, i) => {
+    if (t.map && t.level === 0 && t.nesting >= 0) {
+      for (; line < t.map[0]; line++) at = src.indexOf("\n", at) + 1;
+      if (at - start >= size && i > from) end(i, line);
+    }
+    raw ||= t.type === "html_block" || !!t.children?.some((x) => x.type === "html_inline" && !x.content.startsWith('<input type="checkbox" class="task"'));
+  });
+  end(tokens.length, Infinity);
+  const last = parts[parts.length - 1], html = last.html;
+  last.html = () => html() + footnoteList(env);
+  return parts;
+}
 
 // [[Note]], [[folder/Note#Heading]], [[Note|label]], like the desktop's WikiLink (same expression). Not ![[embeds]],
 // [[1]](url), [[1]][ref], x[[i]] or shell tests ([[ -f x ]]). In a table markdown-it has already made "\|" a "|".
@@ -406,14 +430,18 @@ export function renderBody(text, showFront = true, lines = "") {
   }
 }
 function renderText(text, showFront, lines) {
+  const [front, src] = splitFront(text, showFront, lines);
+  return front + renderMd(src, lines);
+}
+function splitFront(text, showFront, lines) {   // the table of the front matter, the text below it
   const fm = frontMatter(text);
-  if (!fm) return renderMd(text, lines);
+  if (!fm) return ["", text];
   const [rows, n] = fm;
   const cells = rows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
   const rest = text.split("\n").slice(n).join("\n");
   // blank lines in place of the front matter keep data-line equal to the source line
-  return (showFront ? `<table class="front-matter" data-line="0"${lines ? ` data-lines="${lines}:0-${n}"` : ""}><tbody>${cells}</tbody></table>\n` : "") +
-    renderMd("\n".repeat(n) + rest, lines);
+  return [showFront ? `<table class="front-matter" data-line="0"${lines ? ` data-lines="${lines}:0-${n}"` : ""}><tbody>${cells}</tbody></table>\n` : "",
+    "\n".repeat(n) + rest];
 }
 
 // Version helpers for the update check (same rules as the desktop's version_tuple).
