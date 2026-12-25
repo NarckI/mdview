@@ -217,8 +217,16 @@ def slideshow_test(w):
         QTest.mouseClick(show.ui.view.focusProxy(), Qt.MouseButton.LeftButton, pos=QPoint(round(x), round(y)))
         pump(0.02)
 
+    def parents(call):
+        from PySide6.QtWidgets import QMessageBox
+        from unittest.mock import patch
+        seen = []
+        with patch.object(QMessageBox, "exec", lambda box: seen.append(box.parent()) or 0):
+            call()
+        return seen
+
     slideshow_checks(w, M, D, check, until, js, SimpleNamespace(
-        key=key, click=click, full=lambda show: show.ui.isFullScreen(),
+        key=key, click=click, full=lambda show: show.ui.isFullScreen(), parents=parents,
         edit=lambda d, text: QTextCursor(d.editor.document()).insertText(text),
         crash=lambda show: os.kill(show.ui.page.renderProcessPid(), 9)))
 

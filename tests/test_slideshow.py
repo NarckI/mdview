@@ -96,6 +96,13 @@ class Deck(unittest.TestCase):
         self.assertEqual(ids, re.findall(r'<h2 id="([^"]*)"', M.render_body(text)))
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_raw_headings_with_an_id(self):
+        text = '# T\n\n<h2 id="raw">Raw</h2>\n\n## A\n\n<h2>Plain</h2>\n\n<h2 class="x">No id</h2>\n\n## B\n\n## A\n\n## C\n'
+        deck = M.SlideDeck(text)
+        starts = [text.split("\n")[s.first] for s in deck.slides]
+        self.assertEqual([starts[deck.find(x)] for x in ("t", "raw", "a", "b", "a-1", "c")], ["# T", "# T", "## A", "## B", "## A", "## C"])
+        self.assertEqual([re.findall(r'^<h2 id="([^"]*)"', shown(deck, n), re.M)[-1] for n in (2, 3, 4)], ["b", "a-1", "c"])
+
     def test_place(self):
         deck = M.SlideDeck("# A\n\ntext\n\n---\n\n# B\n\n---\n\n---\n\n# C\n")
         self.assertEqual([deck.at_line(k) for k in (0, 3, 4, 6, 7, 8, 10, 12, 99)], [0, 0, 1, 1, 1, 1, 2, 2, 2])

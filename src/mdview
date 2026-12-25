@@ -1605,10 +1605,10 @@ body > .md-slide-count { position:fixed; right:0; bottom:0; padding:.3em .9em; b
 """
 
 SLIDE_JS = """
-/* n: the slide in the page, want: the one Python was asked for, whole: all of its pieces are here, place: where to stay
+/* n: the slide in the page, want: the one Python was asked for, asked: it is on its way, whole: all of its pieces are here, place: where to stay
    while pictures and diagrams come in ('top', 'end', an element, or null once the user scrolled), turn: counts the slides
    shown, tabbed: the user moved the focus with Tab (a document can take the focus with autofocus). */
-var MDS = {n: -1, want: -1, count: 0, zoom: 1, whole: true, many: false, place: 'top', turn: 0, tabbed: false, bar: null,
+var MDS = {n: -1, want: -1, asked: false, count: 0, zoom: 1, whole: true, many: false, place: 'top', turn: 0, tabbed: false, bar: null,
            libs: [], down: null, x: null, y: null, idle: 0, frame: 0};
 function mdSlidePost(m) {
   var w = window.webkit, h = w && w.messageHandlers && w.messageHandlers.slide;
@@ -1622,7 +1622,8 @@ function mdSlides(count, zoom, libs) {   /* libs: what later slides need, to hav
 /* Show slide n, or its first piece. place: 'top', 'end' or ['id of a heading']. */
 function mdSlide(n, html, whole, place) {
   mdStatus('');
-  MDS.n = MDS.want = n; MDS.turn++; MDS.tabbed = false; MDS.many = !whole; MDS.whole = whole;
+  if (!MDS.asked || n === MDS.want) { MDS.want = n; MDS.asked = false; }   /* else keys were faster than this slide */
+  MDS.n = n; MDS.turn++; MDS.tabbed = false; MDS.many = !whole; MDS.whole = whole;
   mdArticle().textContent = '';
   MDS.bar.textContent = (n + 1) + ' / ' + MDS.count;
   mdSlideAdd(html);
@@ -1729,7 +1730,7 @@ function mdSlideGo(n, place) {
     if (n === MDS.n) { MDS.place = place; mdSlideFit(); }
     return;
   }
-  MDS.want = n;
+  MDS.want = n; MDS.asked = true;
   mdSlidePost({op: 'go', n: n, end: place === 'end'});
 }
 /* A key, or a click. Forward and back scroll a slide that is taller than the screen before they turn it. */
@@ -1753,7 +1754,7 @@ function mdSlideTo(id) {
   el = mdTarget(id) || mdTarget(h);
   if (el) { mdUnfold(el); MDS.place = el; mdSlideFit(); }
   else if (/^(top)?$/i.test(id)) mdSlideGo(0, 'top');
-  else mdSlidePost({op: 'to', id: id});
+  else { MDS.asked = false; mdSlidePost({op: 'to', id: id}); }
 }
 /* The part after # of a link to a place in this document, or null. */
 function mdSlideLink(a) {
@@ -8282,7 +8283,7 @@ def heading_rows(body, tree, text=None):
                 yield line
             elif kind == "html" and text_lines:
                 block = "\n".join(text_lines[line:nodes[k + 1][0] if k + 1 < len(nodes) else None])
-                yield from [line] * len(re.findall(r"<h([1-6])>.*?</h\1>", block, re.S))
+                yield from [line] * len(re.findall(r'<h([1-6])(?: id="[^"]*")?>.*?</h\1>', block, re.S))
             if kids:
                 yield from lines(kids)
 
@@ -8650,6 +8651,7 @@ class ReadingDoc:
     headings = ()
     heading_lines = ()
     reading_line = 0
+    caret_opened = None   # the line of the caret when the editor was opened
     pending_place = None
     reading_ready = updating_preview = False
     preview_missed = False   # edits or a reload came while the page was still loading (see page_ready)
@@ -10421,7 +10423,9 @@ class ReadingWindow:
         fm = front_matter(text)
         if not "".join(text.split("\n")[fm[1] if fm else 0:]).strip():
             return self.message(NO_SLIDES)
-        self.slides = Slideshow(self, d, self.caret_line(d) if self.editing() else int(d.reading_line + 0.03))
+        # The caret counts once it was moved: a file that is only looked at in the editor has it at its start or end.
+        caret = self.caret_line(d) if self.editing() else None
+        self.slides = Slideshow(self, d, int(d.reading_line + 0.03) if caret in (None, d.caret_opened) else caret)
 
     def end_slides(self, d=None):
         """End the slideshow, if there is one (of tab d)."""
@@ -11797,7 +11801,7 @@ def run(argv, server=None):
                 self.open_uri(uri)
 
         def info(self, text, secondary=""):
-            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.INFO,
+            dlg = Gtk.MessageDialog(parent=self.front_window(), modal=True, message_type=Gtk.MessageType.INFO,
                                     buttons=Gtk.ButtonsType.OK, text=text)
             if secondary:
                 dlg.format_secondary_text(secondary)
@@ -12889,6 +12893,7 @@ def run(argv, server=None):
                     width = self.get_default_size()[0]
                 d.paned.set_position(max(300, width // 2))
                 d.editor.grab_focus()
+                d.caret_opened = self.caret_line(d)
             else:
                 d.editor_sw.hide()
             self.show_save(d)
@@ -13306,7 +13311,7 @@ def run(argv, server=None):
         def show_release(self):
             rel = self.release
             auto = can_install(rel)
-            dlg = Gtk.MessageDialog(parent=self, modal=True, message_type=Gtk.MessageType.INFO,
+            dlg = Gtk.MessageDialog(parent=self.front_window(), modal=True, message_type=Gtk.MessageType.INFO,
                                     text=f"mdview {rel['version']} is available. You have {VERSION}.")
             notes = rel["notes"]
             notes = (notes[:900] + ("..." if len(notes) > 900 else "")) if notes else ""
@@ -13341,6 +13346,7 @@ def run(argv, server=None):
             if getattr(self, "installing", None):
                 self.installing.present()
                 return
+            self.end_slides()
             dlg = Gtk.Dialog(title="Updating mdview", transient_for=self, modal=False)
             dlg.set_default_size(420, -1)
             box = dlg.get_content_area()
@@ -15337,7 +15343,7 @@ def run_qt(argv, single=False):
             QMessageBox.critical(self.front_window(), "mdview", text)
 
         def info(self, text, secondary=""):
-            box = QMessageBox(QMessageBox.Icon.Information, "mdview", text, QMessageBox.StandardButton.Ok, self)
+            box = QMessageBox(QMessageBox.Icon.Information, "mdview", text, QMessageBox.StandardButton.Ok, self.front_window())
             box.setInformativeText(secondary)
             box.exec()
 
@@ -15831,6 +15837,7 @@ def run_qt(argv, single=False):
                 d.editor.setFocus()
                 if d.ready and (d.hl_missed or not d.hl_lines):
                     d.schedule_highlight(50)
+                d.caret_opened = self.caret_line(d)
             else:
                 d.editor.hide()
             self.show_save(d)
@@ -16194,7 +16201,7 @@ def run_qt(argv, single=False):
             rel = self.release
             if not rel:
                 return
-            box = QMessageBox(self)
+            box = QMessageBox(self.front_window())
             box.setIcon(QMessageBox.Icon.Information)
             box.setWindowTitle("Update available")
             box.setText(f"mdview {rel['version']} is available. You have {VERSION}.")
@@ -16246,6 +16253,7 @@ def run_qt(argv, single=False):
             if getattr(self, "installing", None):
                 self.installing.raise_()
                 return
+            self.end_slides()
             try:
                 dest = update_file(rel)
                 out = open(dest + ".part", "wb")

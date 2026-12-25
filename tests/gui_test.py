@@ -1137,11 +1137,17 @@ def slideshow_test(w):
             real(win, *args)
         return full_screen
 
+    def parents(call):
+        seen = []
+        with patch.object(Gtk.MessageDialog, "run", lambda dlg: seen.append(dlg.get_transient_for()) or Gtk.ResponseType.CANCEL):
+            call()
+        return seen
+
     methods = ("fullscreen", "fullscreen_on_monitor")   # the second one if the main window is on the screen
     with patch.multiple(Gtk.Window, **{n: spy(getattr(Gtk.Window, n)) for n in methods}):
         slideshow_checks(w, M, D, check, until, js, SimpleNamespace(
-            key=key, click=lambda show, x, y: click_at(show.ui.view, x, y), full=full,
-            edit=lambda d, text: d.buffer.insert(d.buffer.get_start_iter(), text),
+            key=key, click=lambda show, x, y: click_at(show.ui.view, x, y), full=full, parents=parents,
+            edit=lambda d, text: (d.buffer.place_cursor(d.buffer.get_start_iter()), d.buffer.insert_at_cursor(text)),
             crash=lambda show: show.ui.view.terminate_web_process()))
 
 

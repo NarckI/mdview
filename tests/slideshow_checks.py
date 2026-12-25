@@ -1,7 +1,8 @@
 """Checks of the full-screen slideshow that both GUI suites run.
 
 ui: what the suites do differently: key(show, name) and click(show, x, y) send real events to the window of the
-slideshow, full(show) tells whether it asked to be full screen, edit(d, text) types at the start of the editor."""
+slideshow, full(show) tells whether it asked to be full screen, edit(d, text) types at the start of the editor,
+parents(call) gives the windows that the dialogs are on which call() opens."""
 import os
 from unittest.mock import patch
 
@@ -294,7 +295,8 @@ def life_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, t
     d = open_md("slides-life.md", "# One\n\n# Two\n")
     w.set_editing(True)
     ui.edit(d, "# New\n\n")
-    show = start(1)   # the slide with the caret
+    show = start(1)
+    check(at(show) == 1, "slides: they start where the caret was moved to")
     ui.key(show, "Home")
     check(turned(show, 0) and "New" in text(show) and len(show.deck) == 3, "slides: unsaved edits are shown")
     ui.key(show, "Esc")
@@ -309,6 +311,24 @@ def life_checks(w, M, check, until, js, ui, write, open_md, start, at, turned, t
     check(turned(show, 2) and "Two" in text(show), "slides: the file changed meanwhile, they go on")
     ui.key(show, "Esc")
     check(w.slides is None and until(lambda: js(d, "return 1") == 1, 5), "slides: and closing them is fine")
+
+    d = open_md("slides-read.md", "\n\n".join("# Part %d\n\n" % i + "words\n\n" * 60 for i in range(4)))
+    js(d, "document.querySelectorAll('h1')[1].scrollIntoView(); return 1")
+    until(lambda: d.reading_line > 100, 5)
+    w.set_editing(True)
+    until(lambda: False, .5)
+    show = start(1)
+    check(at(show) == 1, "slides: with the editor just opened they start at the place that was read: %s" % at(show))
+    # An older slide can come in when keys have already asked for a later one.
+    want = js(show.ui, "mdSlide(0, '<p>a</p>', true, 'top'); mdSlideDo('next', 'Right'); mdSlideDo('next', 'Right');"
+                       "mdSlide(1, '<p>b</p>', true, 'top'); var w = MDS.want; mdSlideDo('next', 'Right'); return [w, MDS.want]")
+    check(want == [2, 3] and turned(show, 3), "slides: no key is lost while a slide is on its way: %s" % want)
+    rel = {"version": "99.0.0", "notes": "", "page": "https://example.org/", "download": None}
+    with patch.object(w, "release", rel, create=True):
+        on = ui.parents(lambda: (w.info("Up to date"), getattr(w, "show_update", None) or w.show_release)[1]())
+    check(on == [show.ui, show.ui], "slides: messages about updates are on them, not behind: %s" % on)
+    ui.key(show, "Esc")
+    w.set_editing(False)
 
     open_md("slides-other.md", "# Other\n")
     d = open_md("slides-close.md", "# One\n\n# Two\n")
