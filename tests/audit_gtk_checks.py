@@ -165,6 +165,17 @@ def gtk_page_checks(w, M, folder, check, until, js, insert):
         until(lambda: d.reading_ready)
         w.close_doc(d)
     check(count and until(lambda: web_processes() <= count, 5), "closing a tab ends its web process")
+    d = w.open_path(str(path))
+    until(lambda: d.reading_ready)
+    count = web_processes()
+    for _ in range(2):
+        w.actions["slideshow"]()
+        show = w.slides
+        shown_slides = until(lambda: show.loaded, 10)
+        w.end_slides()
+        check(shown_slides and until(lambda: web_processes() <= count, 5), "ending a slideshow ends its web process")
+    check(not w.slides and d.reading_ready and not d.page_lost, "and leaves the page of the document alone")
+    w.close_doc(d)
 
     def shown():
         return str(js(d, "return document.querySelector('article').textContent"))

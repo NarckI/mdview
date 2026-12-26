@@ -11727,7 +11727,8 @@ def run(argv, server=None):
             self.preview_id = self.hl_id = 0
             self.render_gen += 1   # stops a background render of a large file
             self.drop_live()
-            self.paned.destroy()   # ends the web process of the page: the signal handlers keep this object alive
+            self.paned.destroy()
+            self.view.terminate_web_process()   # destroying it isn't enough since WebKitGTK 2.54: the signal handlers keep it alive
 
         # ---------- editor colouring ----------
         def apply_palette(self, dark):
@@ -12255,7 +12256,11 @@ def run(argv, server=None):
 
         def end(self):
             self.hide()
-            GLib.idle_add(self.destroy)   # not now: this can be called by a signal of the page
+
+            def close():
+                self.destroy()
+                self.view.terminate_web_process()   # as in dispose() of a document
+            GLib.idle_add(close)   # not now: this can be called by a signal of the page
 
     class Viewer(ReadingWindow, Gtk.Window):
         def __init__(self):
