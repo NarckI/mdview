@@ -311,6 +311,20 @@ class Pieces(unittest.TestCase):
         self.assertEqual(M.split_chunks(text, 1), [f"a\n\n  {F}js x=1\n  b\n\nc\n  {F}\n",
                                                    f"d\n\n1. e\n\n   {F}\n   f\n\n   <div>\n\n   {F}\n", "g\n", "h"])
 
+    def test_text_put_in_front_of_a_list(self):
+        rest = "\n\n".join("para %d" % k for k in range(20))
+        for start, new in (("2. b", "1. a\n\n"), ("2. b", "\n1. a\n\n"), ("- b", "- a\n\n"), ("    code", "- a\n\n"), ("> b", "> a\n\n")):
+            p, q, n = self.diff(f"{start}\n\n{rest}", f"{new}{start}\n\n{rest}")
+            self.assertEqual((p, q), (0, n - 1), start)     # the old first piece is made again, the others stay
+        self.diff("2. b\n\n" + rest, "text\n\n2. b\n\n" + rest)
+
+    def test_a_piece_that_starts_with_a_line_of_spaces(self):
+        for spaces in ("    ", "\t", " "):
+            text = f"para 1\n\n{spaces}\npara 2\n\npara 3"
+            self.assertGreater(len(M.split_chunks(text, 1)), 1)
+            self.diff("para 1", text)
+            self.assertEqual(squeeze(whole_html(f"{spaces}\npara 2")), squeeze(whole_html("\npara 2")))
+
     def test_typing_a_fence(self):
         rest = "\n\n".join("para %d" % k for k in range(20))
         old = f"a\n\nb\n\n{rest}\n\n{F}\nc\n{F}\n\nd\n\ne"

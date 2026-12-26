@@ -3124,6 +3124,7 @@ def render_body(text, front=True, show_front=True, notes=None, tasks=None, marks
                 extension.makeFootnoteRefId(label, found=True)
         if not notes.tail:
             md.treeprocessors.deregister("footnote")
+    text = re.sub(r"\A[ \t]+(?=\n)", "", text)   # Markdown sees a first line of only spaces as code, but not a later one
     try:
         body = md.convert(text)
     except RecursionError:   # something nests deeper than DEEPEST stops
@@ -4600,6 +4601,8 @@ def chunk_diff(old, text, size=None):
         epos += len(old[len(old) - q]) + 1
         q -= 1
 
+    if q == len(old):             # text was put in front of the first chunk, which may start with anything (a list item)
+        on()
     filled = re.compile(r"^.*\S.*", re.M)
     while p:
         first = filled.search(text, pos)
